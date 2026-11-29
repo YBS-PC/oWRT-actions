@@ -1,15 +1,15 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 11 Nov 2026 12:00:00 +0000
-Subject: [PATCH] forkop-mod 1.0.17: вызовы ucode-функций до объявления и
- prerm для apk
+Subject: [PATCH] forkop-mod: вызовы ucode-функций до объявления и prerm для
+ apk
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
 ucode связывает имя функции в момент её объявления. Если функция A
 вызывает функцию B, объявленную ниже в том же файле, A получает null и
-падает с «left-hand side is not a function». В 1.0.17 таких мест 13.
+падает с «left-hand side is not a function». Таких мест 14.
 Три места в singbox/generator.uc (исключённые устройства и восстановление
 входа OpenConnect) автор исправил сам в 1.0.11, uci_core в
 config/validator.uc — в 1.0.14, dns_action_server_tag в
@@ -27,6 +27,10 @@ singbox/generator.uc — в 1.0.15; остальные на месте:
   server/service.uc      safe_filename_string
   diagnostics/runtime.uc remember_probe_delay — задержки узлов группы
                          Xray (remember_group_probe)
+  service/lifecycle.uc   log_message — сообщение после сброса соединений
+                         FakeIP (drop_stale_fakeip_connections) при
+                         старте: исключение прерывает старт до перехвата
+                         трафика самого роутера
 
 Проверено на файлах 1.0.13: «strategy_test.uc start» запускает
 проверку стратегий и падает на ответе («access to undeclared variable
@@ -40,20 +44,20 @@ status_view» в start_test) вместо {"success": true, "message":
 ниже list_update_if_due, start_test — ниже status_view). После патча
 вызовов до объявления нет (кроме filter() в routing/list_cache.uc: там
 вызов до объявления берёт встроенную filter() ucode с тем же
-результатом). Проверено на 1.0.17 с ucode 8592205 (как в OpenWrt 25.12):
-все 80 модулей компилируются (ucode -c).
+результатом). Проверено с ucode 8592205 (как в OpenWrt 25.12): все 81
+модуль компилируется (ucode -c).
 
 prerm: с apk (OpenWrt 25.12+) тело Package/forkop/prerm встраивается в
 общий /bin/sh-скрипт pre-deinstall, поэтому ucode-код там — синтаксическая
 ошибка, и «apk del forkop» падал. Переписан на POSIX sh, логика прежняя.
 
-Тесты проекта (1.0.17, ucode 8592205): без патча проходят 87 из 89, с
-патчем 86; провалы те же, кроме package_lifecycle — он требует ucode в
-prerm, именно это и исправлено.
+Тесты проекта (ucode 8592205): 94 из 94 и без патча, и с патчем — места
+выше тестами не покрыты.
 
-Перевыпуск для 1.0.17: код патча прежний, у автора изменились
-Makefile, components/updates.uc, nft/apply.uc и service/state.uc
-(сверка по index).
+Перевыпуск: добавлен перенос log_message в service/lifecycle.uc (новый
+вызов до объявления у автора); остальной код патча прежний, у автора
+изменились Makefile, components/updates.uc, nft/apply.uc и
+service/state.uc (сверка по index).
 ---
  forkop/Makefile                                    | 12 ++--
  forkop/files/usr/lib/components/action.uc          |  8 ++-
@@ -63,12 +67,13 @@ Makefile, components/updates.uc, nft/apply.uc и service/state.uc
  .../usr/lib/providers/byedpi/strategy_test.uc      | 80 +++++++++++-----------
  forkop/files/usr/lib/server/service.uc             | 20 +++---
  forkop/files/usr/lib/service/initd.uc              | 28 ++++----
+ forkop/files/usr/lib/service/lifecycle.uc          | 10 +--
  forkop/files/usr/lib/service/state.uc              | 18 ++---
  forkop/files/usr/lib/service/ui.uc                 | 42 ++++++------
- 10 files changed, 152 insertions(+), 148 deletions(-)
+ 11 files changed, 157 insertions(+), 153 deletions(-)
 
 diff --git a/forkop/Makefile b/forkop/Makefile
-index dbe58820..e405eb05 100644
+index 7ad0e8f0..b7a0325a 100644
 --- a/forkop/Makefile
 +++ b/forkop/Makefile
 @@ -40,12 +40,12 @@ define Build/Compile
@@ -124,7 +129,7 @@ index 5210a316..45f91c8c 100644
  function install_package_sing_box(action, tiny) {
      let package_name = tiny ? "sing-box-tiny" : "sing-box";
 diff --git a/forkop/files/usr/lib/components/updates.uc b/forkop/files/usr/lib/components/updates.uc
-index 98d9d4ad..5d0137f2 100644
+index 56221e31..a4ef9725 100644
 --- a/forkop/files/usr/lib/components/updates.uc
 +++ b/forkop/files/usr/lib/components/updates.uc
 @@ -2496,6 +2496,10 @@ function finish_list_update(ok) {
@@ -256,10 +261,10 @@ index 6dfbce10..9f04f86d 100644
      let base_url = clash_api_url();
      let test_url = latency_test_url();
 diff --git a/forkop/files/usr/lib/nft/apply.uc b/forkop/files/usr/lib/nft/apply.uc
-index 380f51e2..43acc7e3 100644
+index e106adad..4ad9c147 100644
 --- a/forkop/files/usr/lib/nft/apply.uc
 +++ b/forkop/files/usr/lib/nft/apply.uc
-@@ -2520,11 +2520,6 @@ function apply_hostname_key(value) {
+@@ -2583,11 +2583,6 @@ function apply_hostname_key(value) {
      return value;
  }
  
@@ -271,7 +276,7 @@ index 380f51e2..43acc7e3 100644
  function apply_lease_paths() {
      return [
          "/tmp/dhcp.leases",
-@@ -2587,6 +2582,11 @@ function apply_ips_from_lease_name(name) {
+@@ -2650,6 +2645,11 @@ function apply_ips_from_lease_name(name) {
      return index.name_to_ips[wanted];
  }
  
@@ -479,8 +484,36 @@ index a52bcbf7..d994fe6e 100644
  function runtime_status_object() {
      let data = command_output_from_args([ BIN_PATH, "get_status" ]);
      try {
+diff --git a/forkop/files/usr/lib/service/lifecycle.uc b/forkop/files/usr/lib/service/lifecycle.uc
+index 21c19ea9..38dbd3f9 100644
+--- a/forkop/files/usr/lib/service/lifecycle.uc
++++ b/forkop/files/usr/lib/service/lifecycle.uc
+@@ -209,6 +209,11 @@ function stop_sing_box_service() {
+     return command_status_from_args([ "/etc/init.d/sing-box", "stop" ]);
+ }
+ 
++function log_message(message, level) {
++    level = as_string(level || "info");
++    command_success_from_args([ "logger", "-t", SERVICE_NAME, "[" + level + "] " + as_string(message) ]);
++}
++
+ function drop_stale_fakeip_connections() {
+     if (engine.is_xray_primary())
+         return;
+@@ -280,11 +285,6 @@ function ensure_dir(path) {
+     return path == "" || fs.mkdir(path, 0755) || fs.stat(path) != null;
+ }
+ 
+-function log_message(message, level) {
+-    level = as_string(level || "info");
+-    command_success_from_args([ "logger", "-t", SERVICE_NAME, "[" + level + "] " + as_string(message) ]);
+-}
+-
+ function lifecycle_env() {
+     return {
+         FORKOP_CONFIG_NAME: CONFIG_NAME,
 diff --git a/forkop/files/usr/lib/service/state.uc b/forkop/files/usr/lib/service/state.uc
-index f1335678..6dc56bc0 100644
+index cfe5678e..dd277677 100644
 --- a/forkop/files/usr/lib/service/state.uc
 +++ b/forkop/files/usr/lib/service/state.uc
 @@ -286,6 +286,15 @@ function lock_dir_write_owner(lock_dir, owner_pid) {
