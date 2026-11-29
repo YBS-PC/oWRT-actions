@@ -387,7 +387,6 @@ cp /etc/apk/repositories.d/distfeeds.list.bak /etc/apk/repositories.d/distfeeds.
 |------|------|
 | `sing-box.tar.gz`, `sing-box` | `/usr/bin/sing-box` (сервис sing-box останавливается). Если стоит пакет `sing-box-forkop` (ядро forkop 2.x), не ставится: forkop на другом sing-box не запускается, файл остаётся в `/root/apps` |
 | `AdGuardHome` | `/usr/bin/AdGuardHome` (сервис останавливается) |
-| `speedtest.tar.gz`, `speedtest` | `/usr/bin/speedtest` |
 
 Исходный файл удаляется только после успешной установки.
 
