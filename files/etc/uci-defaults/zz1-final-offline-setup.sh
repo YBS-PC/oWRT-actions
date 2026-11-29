@@ -311,16 +311,6 @@ elif [ -f /root/apps/sing-box.tar.gz ]; then
     fi
 fi
 
-if [ -f /root/apps/speedtest.tar.gz ]; then
-    if run_cmd "Распаковка speedtest" tar -xzf /root/apps/speedtest.tar.gz -C /tmp/ \
-       && run_cmd "Копирование speedtest" cp /tmp/speedtest /usr/bin/speedtest; then
-        run_cmd "Права speedtest" chmod +x /usr/bin/speedtest
-        rm -f /root/apps/speedtest.tar.gz /tmp/speedtest
-    else
-        log_err "speedtest не установлен, архив сохранён"
-    fi
-fi
-
 # Установка неархивированных локальных пакетов
 if [ -f /root/apps/sing-box ] && [ ! -f /usr/share/sing-box-forkop/version ]; then
     [ -x /etc/init.d/sing-box ] && run_cmd "Остановка sing-box" /etc/init.d/sing-box stop
@@ -338,12 +328,6 @@ if [ -f /root/apps/AdGuardHome ]; then
     run_cmd "Копирование AdGuardHome" cp /root/apps/AdGuardHome /usr/bin/AdGuardHome
     run_cmd "Права AdGuardHome" chmod +x /usr/bin/AdGuardHome
     rm /root/apps/AdGuardHome
-fi
-
-if [ -f /root/apps/speedtest ]; then
-    run_cmd "Копирование speedtest" cp /root/apps/speedtest /usr/bin/speedtest
-    run_cmd "Права speedtest" chmod +x /usr/bin/speedtest
-    rm /root/apps/speedtest
 fi
 
 # Закрепление пакетов с подменённым бинарником
