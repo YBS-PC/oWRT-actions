@@ -16,10 +16,10 @@ test_apply_tcp_tuning_persists_and_cleans_bbr_conf also checks the qdisc
 in the file.
 
 diff --git a/src/net_stack.rs b/src/net_stack.rs
-index 404f0685..5c854c3a 100644
+index 83f633bc..5e13f035 100644
 --- a/src/net_stack.rs
 +++ b/src/net_stack.rs
-@@ -6698,22 +6698,19 @@ async fn apply_tcp_tuning_with_paths(
+@@ -6857,25 +6857,19 @@ async fn apply_tcp_tuning_with_paths(
                  let _ = std::fs::remove_file(conf_path);
              }
          } else {
@@ -28,8 +28,11 @@ index 404f0685..5c854c3a 100644
 +            // for forwarded traffic, and BBR paces with any qdisc since Linux
 +            // 4.13. An fq set by an older build is replaced.
              if is_linux {
--                try_modprobe_quiet("sch_fq").await;
--                let cur_qdisc = read_sysctl_fast("net.core.default_qdisc").await;
+-                let mut cur_qdisc = read_sysctl_fast("net.core.default_qdisc").await;
+-                if cur_qdisc != "fq" {
+-                    try_modprobe_quiet("sch_fq").await;
+-                    cur_qdisc = read_sysctl_fast("net.core.default_qdisc").await;
+-                }
 -                if cur_qdisc == "fq" || apply_sysctl_kv("net.core.default_qdisc", "fq").await {
 -                    chosen_qdisc = "fq";
 -                } else if cur_qdisc != "fq_codel" {
@@ -48,7 +51,7 @@ index 404f0685..5c854c3a 100644
              if let Some(parent) = conf_path.parent()
                  && !parent.as_os_str().is_empty()
              {
-@@ -7750,6 +7747,7 @@ fd001122334455660000000000000001 05 40 00 80   br-lan
+@@ -7918,6 +7912,7 @@ fd001122334455660000000000000001 05 40 00 80   br-lan
          apply_tcp_tuning_with_paths(&on, &conf, &avail).await;
          let written = std::fs::read_to_string(&conf).expect("bbr conf exists");
          assert!(written.contains("net.ipv4.tcp_congestion_control=bbr"));

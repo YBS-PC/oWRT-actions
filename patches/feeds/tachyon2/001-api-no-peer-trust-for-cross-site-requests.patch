@@ -28,7 +28,7 @@ authentication on nothing changes.
 New test: test_foreign_browser_request.
 
 diff --git a/src/api.rs b/src/api.rs
-index 8e4fe34f..a87e9f16 100644
+index 5711f4ae..f0d8300a 100644
 --- a/src/api.rs
 +++ b/src/api.rs
 @@ -381,6 +381,7 @@ async fn handle_conn(
@@ -76,7 +76,7 @@ index 8e4fe34f..a87e9f16 100644
          return send_json(&mut stream, 401, &json!({"error": "unauthorized"})).await;
      }
  
-@@ -2911,8 +2915,9 @@ async fn handle_auth_status(
+@@ -2924,8 +2928,9 @@ async fn handle_auth_status(
      local_ipc_hdr: &str,
      peer_ip: &str,
      local_ip: Option<std::net::IpAddr>,
@@ -87,7 +87,7 @@ index 8e4fe34f..a87e9f16 100644
      let (auth_enabled, auth_mode, stored_admin) = {
          let d = state.data.read().await;
          (
-@@ -3565,12 +3570,72 @@ fn is_tailscale_peer_trusted(
+@@ -3578,12 +3583,72 @@ fn is_tailscale_peer_trusted(
      }
  }
  
@@ -160,7 +160,7 @@ index 8e4fe34f..a87e9f16 100644
  ) -> bool {
      if !local_ipc_hdr.is_empty()
          && !state.local_ipc_token.is_empty()
-@@ -3601,7 +3666,7 @@ async fn is_authenticated(
+@@ -3614,7 +3679,7 @@ async fn is_authenticated(
              return true;
          }
      }
@@ -169,7 +169,7 @@ index 8e4fe34f..a87e9f16 100644
          if let Some(peer_addr) = parse_peer_ip(peer_ip) {
              if is_tailscale_ip_addr(peer_addr) {
                  let ts_zone = has_tailscale_firewall_zone();
-@@ -4343,6 +4408,74 @@ fn rollback_config_history_boxed<'a>(
+@@ -4356,6 +4421,74 @@ fn rollback_config_history_boxed<'a>(
  mod tests {
      use super::*;
  
