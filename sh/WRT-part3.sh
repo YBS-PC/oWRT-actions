@@ -750,8 +750,6 @@ if [ "$VARIANT" == "crystal_clear" ]; then
     rm -f "./files/usr/bin/sing-box"
     rm -f "./files/usr/bin/AdGuardHome"
     echo "   > Cleaned up binary files (if any were present)"
-    # Удаляем тяжелые файлы
-    rm -f "./files/root/apps/speedtest.tar.gz"
     # Удаляем основной скрипт настройки
     rm -f "./files/etc/uci-defaults/zz1-final-offline-setup.sh"
     # Вычищаем пакеты из конфига
@@ -774,8 +772,6 @@ if [ "$VARIANT" == "switch" ]; then
     rm -f "./files/usr/bin/sing-box"
     rm -f "./files/usr/bin/AdGuardHome"
     echo "   > Cleaned up binary files (if any were present)"
-    # Удаляем тяжелые файлы
-    rm -f "./files/root/apps/speedtest.tar.gz"
     # Удаляем основной скрипт настройки
     # rm -f "./files/etc/uci-defaults/zz1-final-offline-setup.sh"
     # Вычищаем пакеты из конфига
@@ -1068,8 +1064,6 @@ fi
 if [ "$ZZ" != "true" ]; then
     echo "   > zz1: скрипт первой настройки не кладём"
     rm -f ./files/etc/uci-defaults/zz1-final-offline-setup.sh
-    # speedtest ставит только zz1 — без него архив бесполезен
-    rm -f ./files/root/apps/speedtest.tar.gz
 fi
 
 # =========================================================
