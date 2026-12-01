@@ -129,6 +129,7 @@ option user 'root'
 option group 'root'
 ```
 - Создаются группа и пользователь `adguardhome` (uid/gid 853), если их нет
+- `/etc/adguardhome/adguardhome.yaml`, если бинарник AGH ветки 0.x, а конфиг записан веткой 1.x (`schema_version: 35`): номер схемы возвращается на 34 (схемы отличаются только номером), прежний файл — `adguardhome.yaml.schema35`. Без этого AGH 0.x с таким конфигом не запускается
 - `/etc/init.d/adguardhome`: `--logfile syslog` (или `/var/AdGuardHome.log` прежних версий) → `--logfile /tmp/log/AdGuardHome.log` — журнал в файл, а не в syslog
 - `/etc/config/adguardhome`: `list jail_mount_rw '/tmp/log'` — каталог журнала доступен для записи из песочницы ujail
 - `/etc/adguardhome/adguardhome.yaml` — upstream DNS зависит от варианта (yaml правится, только если он есть: на чистой прошивке без сохранённых настроек он появляется после мастера AGH, и zz1 пишет в лог адрес, который нужно указать; настройки варианта ниже выставляются и без yaml):
@@ -391,7 +392,7 @@ cp /etc/apk/repositories.d/distfeeds.list.bak /etc/apk/repositories.d/distfeeds.
 Исходный файл удаляется только после успешной установки.
 
 **Закрепление пакетов с подменённым бинарником.** Скачанный при сборке sing-box (`sb` = версия, extended,
-podkop-engine) и AdGuard Home (`agh` = latest), как и бинарники из `/root/apps/`, лежат поверх пакета из
+podkop-engine) и AdGuard Home (`agh` = latest или номер выпуска), как и бинарники из `/root/apps/`, лежат поверх пакета из
 фида: пакет в базе своей версии, а `/usr/bin` — другой. `apk upgrade` поставил бы новый пакет и вернул бинарник
 фида. Поэтому, если `sing-box version` / `AdGuardHome --version` не совпадает с версией пакета `sing-box` /
 `adguardhome`, пакет закрепляется на установленной версии:
