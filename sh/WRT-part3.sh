@@ -710,7 +710,7 @@ fi
 if [ "$VARIANT" == "clear" ]; then
     echo ">>> [Variant: $VARIANT] Performing aggressive cleanup..."
     # sing-box в clear не нужен (job setup ставит sb=no). Бинарник AdGuard Home
-    # (agh=latest) остаётся: AdGuard Home в clear решает поле agh.
+    # (agh=latest или номер выпуска) остаётся: AdGuard Home в clear решает поле agh.
     rm -f "./files/usr/bin/sing-box"
     echo "   > Cleaned up binary files (if any were present)"
     # Вычищаем пакеты из конфига
