@@ -7,7 +7,7 @@
 #   устройство  rb5009 | nanopi-r6s | nanopi-r5s | slateax | ax59u | brume2
 #   вариант     homeproxy | rehomeproxy | podkop | netshift | forkop | forkop-mod |
 #               tachyon | tachyon2 | passwall | xray | v2raya | clear | crystal_clear | switch
-#   agh         no | feed | latest
+#   agh         no | feed | latest | 0.107.80    номер — бинарник этого выпуска поверх пакета
 #   sb          default | no | feed | 1.12.x | 1.13.x | 1.14.x | latest | extended |
 #               hiddify | podkop-engine | podkop-engine-full |
 #               forkop-base | forkop-full | forkop-tiny
@@ -32,18 +32,18 @@
 # две одинаковые сборки) останавливает запуск в job setup; в сообщении — номер
 # строки. Основной workflow при правке этого файла менять не нужно.
 #
-# устройство  вариант       agh     sb             ytb      zz    patches  feeds
-nanopi-r6s    homeproxy     feed    extended       false    true  true     true
-nanopi-r6s    podkop        feed    podkop-engine  false    true  true     true
-nanopi-r6s    netshift      feed    extended       false    true  true     true
-nanopi-r6s    forkop        feed    forkop-base    false    true  true     true
-nanopi-r6s    tachyon       feed    default        false    true  true     true
-nanopi-r6s    tachyon2      feed    default        false    true  true     true
-nanopi-r6s    rehomeproxy   feed    hiddify        false    true  true     true
-nanopi-r6s    rehomeproxy   feed    default        default  true  true     true
-nanopi-r6s    forkop-mod    feed    default        default  true  true     true
-rb5009        clear         no      no             false    true  true     true
-rb5009        switch        no      no             false    true  true     true
+# устройство  вариант       agh       sb             ytb      zz    patches  feeds
+nanopi-r6s    homeproxy     0.107.80  extended       false    true  true     true
+nanopi-r6s    podkop        0.107.80  podkop-engine  false    true  true     true
+nanopi-r6s    netshift      0.107.80  extended       false    true  true     true
+nanopi-r6s    forkop        0.107.80  forkop-base    false    true  true     true
+nanopi-r6s    tachyon       0.107.80  default        false    true  true     true
+nanopi-r6s    tachyon2      0.107.80  default        false    true  true     true
+nanopi-r6s    rehomeproxy   0.107.80  hiddify        false    true  true     true
+nanopi-r6s    rehomeproxy   0.107.80  default        default  true  true     true
+nanopi-r6s    forkop-mod    0.107.80  default        default  true  true     true
+rb5009        clear         no        no             false    true  true     true
+rb5009        switch        no        no             false    true  true     true
 
 # Запасные строки (выключены):
 #nanopi-r6s   homeproxy     latest  latest              true   true  false  true   # без патчей
