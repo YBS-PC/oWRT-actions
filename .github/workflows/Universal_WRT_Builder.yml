@@ -59,7 +59,7 @@ on:
           - openwrt-25.12
 
       agh:
-        description: 'AdGuard Home * (feed или latest — ставится везде, кроме crystal_clear и switch; latest — свежий бинарник)'
+        description: 'AdGuard Home * (feed, latest или номер выпуска — ставится везде, кроме crystal_clear и switch; latest и номер — бинарник выпуска поверх пакета)'
         required: true
         type: choice
         default: 'no'
@@ -67,6 +67,7 @@ on:
           - 'no'
           - 'feed'
           - 'latest'
+          - '0.107.80'
 
       sb:
         description: 'Ядро * (default — рекомендуемое для варианта, feed — sing-box из фида, иначе — скачать выбранное)'
@@ -227,7 +228,7 @@ jobs:
         run: |
 
 
-          # Поля строки матрицы: agh (no|feed|latest), sb (no|feed|1.12.x..latest|extended|hiddify|podkop-engine[-full]|
+          # Поля строки матрицы: agh (no|feed|latest|номер выпуска), sb (no|feed|1.12.x..latest|extended|hiddify|podkop-engine[-full]|
           # forkop-base|-full|-tiny|tiny; default setup заменяет ядром варианта, остаётся только у tachyon и tachyon2), ytb (default|true|false|zapret2|byedpi),
           # zz, patches, feeds (true — фиды репозитория пакетов), base (use_base_commit); dpi (zapret2|byedpi|no) выводит setup из ytb.
           # В combo значения — из config/combo.txt, поля формы не действуют.
@@ -323,7 +324,7 @@ jobs:
             # Допустимые значения — те же, что в полях формы выше (при изменении формы поправить и здесь).
             COMBO_FILE="config/combo.txt"
             V_VARIANT="homeproxy rehomeproxy podkop netshift forkop forkop-mod tachyon tachyon2 passwall xray v2raya clear crystal_clear switch"
-            V_AGH="no feed latest"
+            V_AGH="no feed latest 0.107.80"
             V_SB="default no feed 1.12.x 1.13.x 1.14.x latest extended hiddify podkop-engine podkop-engine-full forkop-base forkop-full forkop-tiny"
             V_YTB="default true false zapret2 byedpi"
             V_BOOL="true false"
@@ -541,19 +542,25 @@ jobs:
         echo "=========================================="
 
     - name: Download AdGuardHome
-      # Только agh=latest. Для crystal_clear/switch job setup уже
+      # agh=latest или номер выпуска. Для crystal_clear/switch job setup уже
       # привёл agh к "no", поэтому отдельная проверка варианта не нужна.
-      if: matrix.agh == 'latest'
+      if: matrix.agh != 'no' && matrix.agh != 'feed'
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        AGH_SEL: ${{ matrix.agh }}
       run: |
         # AdGuardHome
         AGH_REPO="AdguardTeam/AdGuardHome"
         AGH_ASSET="AdGuardHome_linux_arm64.tar.gz"
-        # Последний стабильный тег — git ls-remote с сортировкой по версии; архив и суммы — по этому тегу.
-        AGH_TAG=$(git ls-remote --tags --refs "https://github.com/${AGH_REPO}.git" 2>/dev/null \
-            | awk '{print $2}' | sed 's|refs/tags/||' \
-            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+        # latest — последний стабильный тег (git ls-remote, сортировка по версии), иначе тег
+        # выбранного выпуска; архив и суммы — по этому тегу.
+        if [ "$AGH_SEL" = "latest" ]; then
+            AGH_TAG=$(git ls-remote --tags --refs "https://github.com/${AGH_REPO}.git" 2>/dev/null \
+                | awk '{print $2}' | sed 's|refs/tags/||' \
+                | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+        else
+            AGH_TAG="v${AGH_SEL}"
+        fi
         if [ -z "$AGH_TAG" ]; then
             echo ">>> WARNING: не удалось определить последний релиз AdGuardHome. Skipping."
             echo ">>> AdGuardHome from OpenWrt feed/package will be used instead."
@@ -1164,7 +1171,7 @@ jobs:
             no)     SUM_AGH="нет (убирается из прошивки)" ;;
             feed)   SUM_AGH="пакет из фида" ;;
             latest) SUM_AGH="пакет из фида + свежий бинарник" ;;
-            *)      SUM_AGH="${{ matrix.agh }}" ;;
+            *)      SUM_AGH="пакет из фида + бинарник ${{ matrix.agh }}" ;;
         esac
         case "${{ matrix.sb }}" in
             no)   SUM_SB="нет (убирается из прошивки)" ;;
