@@ -332,7 +332,7 @@ fi
 
 # Закрепление пакетов с подменённым бинарником
 # Скачанный при сборке sing-box (sb=версия, extended, podkop-engine) и
-# AdGuard Home (agh=latest) лежат поверх пакета из фида: пакет в базе своей
+# AdGuard Home (agh=latest или номер выпуска) лежат поверх пакета из фида: пакет в базе своей
 # версии, а /usr/bin — другой. apk upgrade (opkg upgrade) поставил бы новый
 # пакет из репозитория и вернул бинарник фида: пропали бы extended и патчи
 # podkop-engine (вместе с его init-скриптом), AGH откатился бы. Поэтому пакет,
@@ -1028,6 +1028,24 @@ if [ -x "/usr/bin/AdGuardHome" ] && [ -f "/etc/config/adguardhome" ]; then
         commit adguardhome
 EOF
     _RC=$?; [ $_RC -eq 0 ] && log_ok "UCI adguardhome применён" || log_err "Ошибка uci batch AdGuardHome (exit: $_RC)"
+
+    # Конфиг новее бинарника (agh = номер выпуска старше пакета, или откат):
+    # ветка 1.x пишет schema_version 35, бинарник 0.x такой конфиг не читает
+    # и не запускается. Схема 35 отличается от 34 только номером (переход
+    # 34→35 меняет поля лишь при запуске с --no-etc-hosts, init OpenWrt его
+    # не передаёт), поэтому номер возвращается на 34. Прежний файл —
+    # adguardhome.yaml.schema35. Другие сочетания не трогаются.
+    _agh_yaml=/etc/adguardhome/adguardhome.yaml
+    _agh_ver=$(/usr/bin/AdGuardHome --version 2>/dev/null | awk 'NR == 1 {sub(/^v/, "", $NF); print $NF}')
+    if [ -f "$_agh_yaml" ] && [ "${_agh_ver%%.*}" = 0 ] && grep -q '^schema_version: 35$' "$_agh_yaml"; then
+        cp -p "$_agh_yaml" "$_agh_yaml.schema35"
+        if sed -i 's/^schema_version: 35$/schema_version: 34/' "$_agh_yaml" \
+           && grep -q '^schema_version: 34$' "$_agh_yaml"; then
+            log_ok "adguardhome.yaml: схема 35 → 34 для AdGuard Home $_agh_ver (копия — $_agh_yaml.schema35)"
+        else
+            log_err "adguardhome.yaml: не удалось сменить схему 35 → 34 — AdGuard Home $_agh_ver может не запуститься"
+        fi
+    fi
 
     mkdir -p /usr/lib/lua/luci/controller   # в образе 25.12 каталога нет
     cat << 'EOF' > /usr/lib/lua/luci/controller/adguardhome_net.lua
