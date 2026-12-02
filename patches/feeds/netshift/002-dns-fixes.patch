@@ -9,7 +9,7 @@ Subject: [PATCH 2/2] netshift: DNS - SRV/PTR/TXT past FakeIP, diagnostics for
   A/AAAA, so other query types for the same domains (SRV, PTR, TXT,
   MX ...) go on to the DNS sections, the pool and the final server.
   Before, sing-box answered nothing and clients waited for a timeout
-  (checked with sing-box 1.12.22, 1.14.2 and 1.14.4).
+  (checked with sing-box).
 - check_dns_available: a server "host:port[/path]" or "[v6]:port" is
   passed to dig as @host -p port. "@host:port" never resolves, so the
   diagnostics reported such a DNS/bootstrap server as unavailable
@@ -20,10 +20,10 @@ Subject: [PATCH 2/2] netshift: DNS - SRV/PTR/TXT past FakeIP, diagnostics for
   test_dns_servers_check runs the function on its own and checks them).
 ---
 diff --git a/netshift/files/usr/bin/netshift b/netshift/files/usr/bin/netshift
-index dc8614b..b050b6d 100755
+index cc7962a..4632c4c 100755
 --- a/netshift/files/usr/bin/netshift
 +++ b/netshift/files/usr/bin/netshift
-@@ -5497,6 +5497,10 @@ sing_box_configure_dns() {
+@@ -6110,6 +6110,10 @@ sing_box_configure_dns() {
      config_foreach configure_ipv6_real_dns_rule "section"
      config=$(sing_box_cm_add_dns_route_rule "$config" "$SB_FAKEIP_DNS_SERVER_TAG" "$SB_FAKEIP_DNS_RULE_TAG")
      config=$(sing_box_cm_patch_dns_route_rule "$config" "$SB_FAKEIP_DNS_RULE_TAG" "rewrite_ttl" "$rewrite_ttl")
@@ -34,7 +34,7 @@ index dc8614b..b050b6d 100755
      service_domains=$(comma_string_to_json_array "$FAKEIP_TEST_DOMAIN,$CHECK_PROXY_IP_DOMAIN")
      # The service domains have a rule of their own, apart from the rule-sets: since sing-box 1.14 a
      # rule-set of several rules (the community list "discord") next to "domain" in one rule is an
-@@ -5505,6 +5509,7 @@ sing_box_configure_dns() {
+@@ -6118,6 +6122,7 @@ sing_box_configure_dns() {
      # (prune_fakeip_dns_rule_without_lists) when none is.
      config=$(sing_box_cm_add_dns_route_rule "$config" "$SB_FAKEIP_DNS_SERVER_TAG" "$SB_FAKEIP_SERVICE_DNS_RULE_TAG")
      config=$(sing_box_cm_patch_dns_route_rule "$config" "$SB_FAKEIP_SERVICE_DNS_RULE_TAG" "rewrite_ttl" "$rewrite_ttl")
@@ -42,7 +42,7 @@ index dc8614b..b050b6d 100755
      config=$(sing_box_cm_patch_dns_route_rule "$config" "$SB_FAKEIP_SERVICE_DNS_RULE_TAG" "domain" "$service_domains")
  
      # After the FakeIP rule: a domain that is also in a proxy/VPN list stays on its
-@@ -8582,28 +8587,48 @@ check_dns_available() {
+@@ -9268,28 +9273,48 @@ check_dns_available() {
          display_dns_server="dns.nextdns.io/$masked_path"
      fi
  
@@ -96,7 +96,7 @@ index dc8614b..b050b6d 100755
              dns_status=1
          fi
      else
-@@ -8622,7 +8647,9 @@ check_dns_available() {
+@@ -9308,7 +9333,9 @@ check_dns_available() {
  
      # Check bootstrap DNS server
      if [ -n "$bootstrap_dns_server" ]; then
