@@ -10,10 +10,9 @@ Content-Transfer-Encoding: 8bit
 ucode связывает имя функции в момент её объявления. Если функция A
 вызывает функцию B, объявленную ниже в том же файле, A получает null и
 падает с «left-hand side is not a function». Таких мест 14.
-Три места в singbox/generator.uc (исключённые устройства и восстановление
-входа OpenConnect) автор исправил сам в 1.0.11, uci_core в
-config/validator.uc — в 1.0.14, dns_action_server_tag в
-singbox/generator.uc — в 1.0.15; остальные на месте:
+Часть мест автор исправил сам (в singbox/generator.uc — исключённые
+устройства, восстановление входа OpenConnect и dns_action_server_tag; в
+config/validator.uc — uci_core); остальные на месте:
 
   providers/byedpi/strategy_test.uc
                          status_view — проверка стратегий ByeDPI
@@ -32,11 +31,11 @@ singbox/generator.uc — в 1.0.15; остальные на месте:
                          старте: исключение прерывает старт до перехвата
                          трафика самого роутера
 
-Проверено на файлах 1.0.13: «strategy_test.uc start» запускает
+Проверено: «strategy_test.uc start» запускает
 проверку стратегий и падает на ответе («access to undeclared variable
 status_view» в start_test) вместо {"success": true, "message":
 "started"}; с патчем отвечает как задумано. list_update_if_missing,
-которую 1.0.11 переписал для интервала «Никогда», при любом другом
+переписанная автором для интервала «Никогда», при любом другом
 интервале и кэше списков во флеше вызывает list_update_if_due,
 объявленную ниже.
 
@@ -44,20 +43,20 @@ status_view» в start_test) вместо {"success": true, "message":
 ниже list_update_if_due, start_test — ниже status_view). После патча
 вызовов до объявления нет (кроме filter() в routing/list_cache.uc: там
 вызов до объявления берёт встроенную filter() ucode с тем же
-результатом). Проверено с ucode 8592205 (как в OpenWrt 25.12): все 81
-модуль компилируется (ucode -c).
+результатом). Проверено с ucode 8592205 (как в OpenWrt 25.12): все 82
+модуля компилируются (ucode -c).
 
 prerm: с apk (OpenWrt 25.12+) тело Package/forkop/prerm встраивается в
 общий /bin/sh-скрипт pre-deinstall, поэтому ucode-код там — синтаксическая
 ошибка, и «apk del forkop» падал. Переписан на POSIX sh, логика прежняя.
 
-Тесты проекта (ucode 8592205): 94 из 94 и без патча, и с патчем — места
-выше тестами не покрыты.
+Тесты проекта (ucode 8592205): с патчем и без него результаты одинаковы,
+из 95 проходят 94; installer_owner.sh падает в обоих случаях (сторож по
+времени в среде проверки). Места выше тестами не покрыты.
 
-Перевыпуск: добавлен перенос log_message в service/lifecycle.uc (новый
-вызов до объявления у автора); остальной код патча прежний, у автора
-изменились Makefile, components/updates.uc, nft/apply.uc и
-service/state.uc (сверка по index).
+Перевыпуск: код патча прежний; у автора изменились
+components/updates.uc, diagnostics/runtime.uc и service/lifecycle.uc —
+перенесены строки index и номера строк.
 ---
  forkop/Makefile                                    | 12 ++--
  forkop/files/usr/lib/components/action.uc          |  8 ++-
@@ -129,7 +128,7 @@ index 5210a316..45f91c8c 100644
  function install_package_sing_box(action, tiny) {
      let package_name = tiny ? "sing-box-tiny" : "sing-box";
 diff --git a/forkop/files/usr/lib/components/updates.uc b/forkop/files/usr/lib/components/updates.uc
-index 56221e31..a4ef9725 100644
+index 3e40293b..10be8a39 100644
 --- a/forkop/files/usr/lib/components/updates.uc
 +++ b/forkop/files/usr/lib/components/updates.uc
 @@ -2496,6 +2496,10 @@ function finish_list_update(ok) {
@@ -201,7 +200,7 @@ index 56221e31..a4ef9725 100644
      service_state_success([ "run-pending-reload-if-requested", PENDING_RELOAD_FILE, SERVICE_INIT ]);
  }
 diff --git a/forkop/files/usr/lib/diagnostics/runtime.uc b/forkop/files/usr/lib/diagnostics/runtime.uc
-index 6dfbce10..9f04f86d 100644
+index 7283c2df..52e04be5 100644
 --- a/forkop/files/usr/lib/diagnostics/runtime.uc
 +++ b/forkop/files/usr/lib/diagnostics/runtime.uc
 @@ -2144,6 +2144,27 @@ function clash_proxy_document(base_url, auth, tag) {
@@ -485,10 +484,10 @@ index a52bcbf7..d994fe6e 100644
      let data = command_output_from_args([ BIN_PATH, "get_status" ]);
      try {
 diff --git a/forkop/files/usr/lib/service/lifecycle.uc b/forkop/files/usr/lib/service/lifecycle.uc
-index 21c19ea9..38dbd3f9 100644
+index 95fdf8b7..37dfbab5 100644
 --- a/forkop/files/usr/lib/service/lifecycle.uc
 +++ b/forkop/files/usr/lib/service/lifecycle.uc
-@@ -209,6 +209,11 @@ function stop_sing_box_service() {
+@@ -210,6 +210,11 @@ function stop_sing_box_service() {
      return command_status_from_args([ "/etc/init.d/sing-box", "stop" ]);
  }
  
@@ -500,7 +499,7 @@ index 21c19ea9..38dbd3f9 100644
  function drop_stale_fakeip_connections() {
      if (engine.is_xray_primary())
          return;
-@@ -280,11 +285,6 @@ function ensure_dir(path) {
+@@ -281,11 +286,6 @@ function ensure_dir(path) {
      return path == "" || fs.mkdir(path, 0755) || fs.stat(path) != null;
  }
  
