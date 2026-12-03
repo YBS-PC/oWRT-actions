@@ -1,4 +1,4 @@
-b2e0be4b46ec0fd43394c081fa7c50657af14011
+71822e3aced7cdb3f153f9b523eca6e46a14c029
 # openwrt/luci, ветка openwrt-25.12: коммит, с которого сняты патчи этой папки.
 # Пакет luci-theme-bootstrap берётся из фида LuCI выпуска (OpenWrt или ImmortalWrt),
 # галочка use_base_commit на него не действует. Патчи переносят исправления из

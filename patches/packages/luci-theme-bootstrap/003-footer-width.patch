@@ -17,7 +17,7 @@ The same change is in LuCI master.
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/htdocs/luci-static/bootstrap/cascade.css b/htdocs/luci-static/bootstrap/cascade.css
-index c1b214fc..384b1354 100644
+index 21aa9ddf..7148b91d 100644
 --- a/htdocs/luci-static/bootstrap/cascade.css
 +++ b/htdocs/luci-static/bootstrap/cascade.css
 @@ -1371,8 +1371,8 @@ footer {
