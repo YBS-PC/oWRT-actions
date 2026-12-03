@@ -25,16 +25,17 @@ echo ">>>>>>>>> WRT-part2 start. Использование: после feeds up
 # в $GITHUB_ENV.
 # --------------------------------------------------------------------------
 
-# resolve_latest_tag <git-url> -> печатает x.y.z либо ничего
+# resolve_latest_tag <git-url> [старший номер] -> печатает x.y.z либо ничего.
+# Со старшим номером (например 1) — только теги этой линии x.*.*.
 resolve_latest_tag() {
-    local _repo="$1" _api _ver _auth=()
+    local _repo="$1" _re="^${2:-[0-9]+}\.[0-9]+\.[0-9]+$" _api _ver _auth=()
 
     # Основной путь: ls-remote. sed срезает refs/tags/ и ведущую v,
     # grep отбрасывает нечисловые теги (nightly, 1.4.1-rc1) — Makefile'ы
     # forkop и tachyon падают с $(error), если версия не в формате x.y.z.
     _ver=$(git ls-remote --tags --refs "$_repo" 2>/dev/null \
         | awk '{print $2}' | sed 's|refs/tags/||; s|^v||' \
-        | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+        | grep -E "$_re" | sort -V | tail -n1)
 
     if [ -z "$_ver" ]; then
         _api=$(echo "$_repo" | sed 's|https://github.com/||; s|\.git$||')
@@ -42,14 +43,14 @@ resolve_latest_tag() {
         _ver=$(curl -sL --max-time 15 "${_auth[@]}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${_api}/tags" 2>/dev/null \
-            | grep -m1 '"name"' | sed 's/.*: "\(.*\)",/\1/; s/^v//' \
-            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$')
+            | grep '"name"' | sed 's/.*: "\(.*\)",/\1/; s/^v//' \
+            | grep -E "$_re" | sort -V | tail -n1)
     fi
 
     [ -n "$_ver" ] && printf '%s\n' "$_ver"
 }
 
-# variant_version <имя фида> <git-url> -> x.y.z для пакета варианта.
+# variant_version <имя фида> <git-url> [старший номер] -> x.y.z для пакета варианта.
 # С коммитом из BASE (галочка use_base_commit, VARIANT_COMMIT) — последний тег x.y.z,
 # который входит в этот коммит: scripts/feeds клонирует такой фид целиком,
 # теги в клоне есть. Без коммита (или если в истории тегов нет) — последний
@@ -58,14 +59,14 @@ variant_version() {
     local _name="$1" _repo="$2" _ver=""
     if [ -n "$VARIANT_COMMIT" ] && [ -e "feeds/$_name/.git" ]; then
         _ver=$(git -C "feeds/$_name" tag --merged HEAD 2>/dev/null | sed 's|^v||' \
-            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+            | grep -E "^${3:-[0-9]+}\.[0-9]+\.[0-9]+$" | sort -V | tail -n1)
         if [ -n "$_ver" ]; then
             echo "  (тег $_ver входит в коммит $VARIANT_COMMIT)" >&2
         else
             echo "  (в истории коммита $VARIANT_COMMIT нет тегов x.y.z, беру последний тег репозитория)" >&2
         fi
     fi
-    [ -n "$_ver" ] || _ver=$(resolve_latest_tag "$_repo")
+    [ -n "$_ver" ] || _ver=$(resolve_latest_tag "$_repo" "$3")
     [ -n "$_ver" ] && printf '%s\n' "$_ver"
 }
 
@@ -104,9 +105,11 @@ if [[ "$VARIANT" == "tachyon" ]]; then
     # (dev -> PKG_VERSION=0.0.0, иное -> $(error)). Версия видна в LuCI
     # tachyon и в его проверке обновлений. Теги автора — и «1.7.9», и
     # «v1.3.13»: resolve_latest_tag срезает v и сортирует по версии.
+    # Фид — ветка legacy (линия 1.x), а теги v2.* в том же репозитории
+    # относятся к tachyon 2 (вариант tachyon2): берутся только теги 1.*.
     TACHYON_REPO=$(awk '$1 ~ /^src-git/ && $2 == "tachyon" { print $3; exit }' feeds.conf.default 2>/dev/null | sed 's/[;^].*//')
     [ -n "$TACHYON_REPO" ] || TACHYON_REPO="https://github.com/Dushnilin/tachyon.git"
-    TACHYON_VER=$(variant_version tachyon "$TACHYON_REPO")
+    TACHYON_VER=$(variant_version tachyon "$TACHYON_REPO" 1)
     if [ -n "$TACHYON_VER" ]; then
         export_build_var TACHYON_VERSION "$TACHYON_VER"
         echo "✓ tachyon: $TACHYON_VER ($TACHYON_REPO)"
