@@ -183,9 +183,9 @@ env:
 
   FORKOP_FEED_MOD: "forkopmod https://github.com/Gavr1024/forkop-mod.git;main"
 
-  # Фид tachyon, конфиг /etc/config/tachyon; версия — из тегов (TACHYON_VERSION).
+  # Фид tachyon — ветка legacy (линия 1.x; в main у автора теперь tachyon 2), конфиг /etc/config/tachyon; версия — из тегов 1.x.
   # tachyon с sb=default — его ядро по умолчанию в образе (артефакт шифруется); иначе ядра в образе нет (sb=no).
-  TACHYON_FEED: "tachyon https://github.com/Dushnilin/tachyon.git;main"
+  TACHYON_FEED: "tachyon https://github.com/Dushnilin/tachyon.git;legacy"
 
   # tachyon 2 (ветка 2.0): исходники на Rust без пакета OpenWrt — фид только для исходников и патчей
   # (patches/feeds/tachyon2); бинарник и пакет tachyon собирает WRT-part3.sh. Ядро — как у tachyon.
