@@ -16,8 +16,9 @@ Requires: 001-check-fixes-ip-version-outbound-check
 - HTTP providers: the IP version (option qtype) applies to them too
   (curl --ipv4/--ipv6; default IPv4). qtype 2 makes an IPv4 and an IPv6
   request and shows both addresses.
-- curl got only --connect-timeout (now also --max-time), the proxy
-  without user and password, and the URL in double quotes. The proxy
+- curl got only one time limit (now --connect-timeout and --max-time,
+  as in main.lua), the proxy without user and password, and the URL in
+  double quotes. The proxy
   string of the daemon is used (with authentication), values are
   single-quoted.
 - More HTTP(S) providers; a provider with url6 uses a separate address
@@ -36,7 +37,7 @@ Requires: 001-check-fixes-ip-version-outbound-check
   of 1 s.
 
 diff --git a/internet-detector/files/usr/lib/lua/internet-detector/modules/mod_public_ip.lua b/internet-detector/files/usr/lib/lua/internet-detector/modules/mod_public_ip.lua
-index 10e0415c..df422c1c 100644
+index 7ae6096f..df422c1c 100644
 --- a/internet-detector/files/usr/lib/lua/internet-detector/modules/mod_public_ip.lua
 +++ b/internet-detector/files/usr/lib/lua/internet-detector/modules/mod_public_ip.lua
 @@ -23,11 +23,14 @@ local Module = {
@@ -454,7 +455,7 @@ index 10e0415c..df422c1c 100644
 -function Module:httpRequest(url)
 -	local retCode = 1, data
 -	local curl    = string.format(
--		'%s%s%s --connect-timeout %s %s "%s"; printf "\n$?";',
+-		'%s%s%s --max-time %s %s "%s"; printf "\n$?";',
 +function Module:httpRequest(url, family, headers)
 +	local retCode, data = 1, nil
 +	local sc   = self.config.serviceConfig

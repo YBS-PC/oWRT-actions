@@ -27,7 +27,7 @@ Requires: 001-check-fixes-ip-version-outbound-check 002-public-ip-dns-ipv6-provi
 - Russian translation of the new strings.
 
 diff --git a/luci-app-internet-detector/htdocs/luci-static/resources/view/internet-detector.js b/luci-app-internet-detector/htdocs/luci-static/resources/view/internet-detector.js
-index 5e0dd2cf..7efbf7cc 100644
+index a81c3959..4dda09c4 100644
 --- a/luci-app-internet-detector/htdocs/luci-static/resources/view/internet-detector.js
 +++ b/luci-app-internet-detector/htdocs/luci-static/resources/view/internet-detector.js
 @@ -60,6 +60,154 @@ document.head.append(E('style', {'type': 'text/css'},
@@ -182,9 +182,9 @@ index 5e0dd2cf..7efbf7cc 100644
 +	return E('div', { 'class': 'id-cards' }, cards);
 +}
 +
- const btnStyleEnabled  = 'btn cbi-button-save';
- const btnStyleDisabled = 'btn cbi-button-reset';
- const btnStyleApply    = 'btn cbi-button-apply';
+ const btnStyleEnabled  = 'btn cbi-button-positive';
+ const btnStyleDisabled = 'btn cbi-button-negative';
+ const btnStyleApply    = 'btn cbi-button-action';
 @@ -168,32 +316,61 @@ return view.extend({
  	appStatus              : 'stoped',
  	initStatus             : null,

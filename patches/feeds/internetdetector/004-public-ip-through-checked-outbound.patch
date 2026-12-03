@@ -35,7 +35,7 @@ Without check-in (other Clash API address, homeproxy without patch 023,
 another check type) the requests go as before.
 
 diff --git a/internet-detector/files/usr/lib/lua/internet-detector/main.lua b/internet-detector/files/usr/lib/lua/internet-detector/main.lua
-index cafb8e24..c35f87ba 100644
+index 53fae8c0..9e2a96f7 100644
 --- a/internet-detector/files/usr/lib/lua/internet-detector/main.lua
 +++ b/internet-detector/files/usr/lib/lua/internet-detector/main.lua
 @@ -90,6 +90,12 @@ local InternetDetector = {
@@ -210,7 +210,7 @@ index df422c1c..7f66199b 100644
  			end
  		end
 diff --git a/luci-app-internet-detector/htdocs/luci-static/resources/view/internet-detector.js b/luci-app-internet-detector/htdocs/luci-static/resources/view/internet-detector.js
-index 7efbf7cc..af7554ae 100644
+index 4dda09c4..5c1c5f87 100644
 --- a/luci-app-internet-detector/htdocs/luci-static/resources/view/internet-detector.js
 +++ b/luci-app-internet-detector/htdocs/luci-static/resources/view/internet-detector.js
 @@ -156,7 +156,7 @@ function idErrorText(code) {

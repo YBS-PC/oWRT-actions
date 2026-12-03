@@ -5,11 +5,11 @@ Subject: [PATCH] internet-detector: check fixes, IP version, sing-box outbound c
 
 Fixes of the daemon (main.lua):
 
-- URL test: curl got only --connect-timeout. A connection that is
-  accepted at once (a local proxy, a transparent redirect) and then
-  hangs blocked the instance for good: the status stayed as it was, in
-  the "Web UI only" mode the instance did not even stop. Now --max-time
-  is twice the connection timeout (at least 3 s).
+- URL test: the author limits the whole request by --max-time equal to
+  the connection timeout, so an answer that comes later than that
+  through a slow proxy or TLS handshake counts as a failure. Now
+  --connect-timeout is the connection timeout and --max-time is twice
+  it (at least 3 s), the same as in the public IP module.
 - URL test: the HTTP code was taken from the first header line. Through
   an HTTP proxy that is the answer of the proxy ("200 Connection
   established"). Now the code comes from curl (-w %{http_code}).
@@ -51,7 +51,7 @@ starts it with the new settings (before, the page kept the instances
 alive with the old settings).
 
 diff --git a/internet-detector/files/usr/lib/lua/internet-detector/main.lua b/internet-detector/files/usr/lib/lua/internet-detector/main.lua
-index 6ff4c7f9..cafb8e24 100644
+index 5ec58d2f..53fae8c0 100644
 --- a/internet-detector/files/usr/lib/lua/internet-detector/main.lua
 +++ b/internet-detector/files/usr/lib/lua/internet-detector/main.lua
 @@ -27,7 +27,7 @@ local InternetDetector = {
@@ -297,7 +297,7 @@ index 6ff4c7f9..cafb8e24 100644
 -function InternetDetector:httpRequest(url)
 -	local retCode = 1, data
 -	local curl = string.format(
--		'%s%s%s --connect-timeout %s %s "%s"; printf "\n$?";',
+-		'%s%s%s --max-time %s %s "%s"; printf "\n$?";',
 -		self.curlExec,
 -		self.serviceConfig.iface and (" --interface " .. self.serviceConfig.iface) or "",
 -		self.proxyString,
