@@ -16,10 +16,10 @@ test_apply_tcp_tuning_persists_and_cleans_bbr_conf also checks the qdisc
 in the file.
 
 diff --git a/src/net_stack.rs b/src/net_stack.rs
-index 54886682..4507a586 100644
+index 7e8c4f97..3e6c3c68 100644
 --- a/src/net_stack.rs
 +++ b/src/net_stack.rs
-@@ -7008,25 +7008,19 @@ async fn apply_tcp_tuning_with_paths(
+@@ -7174,25 +7174,19 @@ async fn apply_tcp_tuning_with_paths(
                  let _ = std::fs::remove_file(conf_path);
              }
          } else {
@@ -51,7 +51,7 @@ index 54886682..4507a586 100644
              if let Some(parent) = conf_path.parent()
                  && !parent.as_os_str().is_empty()
              {
-@@ -8164,6 +8158,7 @@ fd001122334455660000000000000001 05 40 00 80   br-lan
+@@ -8355,6 +8349,7 @@ fd001122334455660000000000000001 05 40 00 80   br-lan
          apply_tcp_tuning_with_paths(&on, &conf, &avail).await;
          let written = std::fs::read_to_string(&conf).expect("bbr conf exists");
          assert!(written.contains("net.ipv4.tcp_congestion_control=bbr"));
