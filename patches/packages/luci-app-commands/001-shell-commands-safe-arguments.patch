@@ -44,7 +44,7 @@ ucode builtins; the built scripts run by dash keep "$(reboot)", "|",
 
 diff --git a/ucode/commands.uc b/ucode/commands.uc
 new file mode 100644
-index 0000000..3d26fdf
+index 0000000..26a91d1
 --- /dev/null
 +++ b/ucode/commands.uc
 @@ -0,0 +1,209 @@
