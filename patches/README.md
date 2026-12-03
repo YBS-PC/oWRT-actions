@@ -91,18 +91,18 @@
 | `feeds/bandixplus/` | [timsaya/openwrt-bandix-plus](https://github.com/timsaya/openwrt-bandix-plus) | [`fba9704`](https://github.com/timsaya/openwrt-bandix-plus/commit/fba9704300f2900451e00a1645e11b1f179204b8) | 21.10.2026 |
 | `feeds/forkop/` | [ushan0v/forkop](https://github.com/ushan0v/forkop) | [`129d303`](https://github.com/ushan0v/forkop/commit/129d303e6cc879e9edc4e13c50b1f37637e69554) | 02.11.2026 |
 | `feeds/forkopmod/` | [Gavr1024/forkop-mod](https://github.com/Gavr1024/forkop-mod) | [`47b721d`](https://github.com/Gavr1024/forkop-mod/commit/47b721d7f334a5ee0bad521b23349c671a5995c8) | 01.12.2026 |
-| `feeds/internetdetector/` | [gSpotx2f/luci-app-internet-detector](https://github.com/gSpotx2f/luci-app-internet-detector) | [`e265fcc`](https://github.com/gSpotx2f/luci-app-internet-detector/commit/e265fcc8a9d9fd359f29fd0188ab2da3ce1438fa) | 09.10.2026 |
+| `feeds/internetdetector/` | [gSpotx2f/luci-app-internet-detector](https://github.com/gSpotx2f/luci-app-internet-detector) | [`9841b91`](https://github.com/gSpotx2f/luci-app-internet-detector/commit/9841b91e434304f2121109c2d2c4fd4b17676ee1) | 02.12.2026 |
 | `feeds/luciappbandix/` | [timsaya/luci-app-bandix](https://github.com/timsaya/luci-app-bandix) | [`108369b`](https://github.com/timsaya/luci-app-bandix/commit/108369b8da05f01296a3ed0210a2ab60809712e5) | 27.10.2026 |
 | `feeds/luciappbandixplus/` | [timsaya/luci-app-bandix-plus](https://github.com/timsaya/luci-app-bandix-plus) | [`c4f002f`](https://github.com/timsaya/luci-app-bandix-plus/commit/c4f002f74f3a0f4aeb79fb5d35f5a7bbd3392a1f) | 21.10.2026 |
 | `feeds/luciappxray/` | [yichya/luci-app-xray](https://github.com/yichya/luci-app-xray) | [`4d5a6fd`](https://github.com/yichya/luci-app-xray/commit/4d5a6fd7fc4d2fbbcd7f70f1319da06b91ec1d56) | 22.09.2026 |
 | `feeds/netshift/` | [yandexru45/netshift](https://github.com/yandexru45/netshift) | [`95cbcc5`](https://github.com/yandexru45/netshift/commit/95cbcc5f259390a2904775ea7c0ea0844e1d3afb) | 30.11.2026 |
-| `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`73964c0`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/73964c0cc6e7adddfa96a728515c5a7eb936dd0c) | 01.12.2026 |
+| `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`07d5968`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/07d5968bea8a984a79bb744b8d1540ce3bfafbc1) | 03.12.2026 |
 | `feeds/podkop/` | [itdoginfo/podkop](https://github.com/itdoginfo/podkop) | [`c654bf5`](https://github.com/itdoginfo/podkop/commit/c654bf5da75309754e3fb63b9441981db65fff68) | 24.10.2026 |
-| `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon) | [`c45b1b5`](https://github.com/Dushnilin/tachyon/commit/c45b1b584a3e9d6adfe246cd934c1413f04049c2) | 01.12.2026 |
-| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `2.0` | [`5f81be1`](https://github.com/Dushnilin/tachyon/commit/5f81be19a65a8ea8ea6706227ad64709e050206c) | 02.12.2026 |
-| `packages/luci-app-commands/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`75a306d`](https://github.com/openwrt/luci/commit/75a306df84a020c57a631ef5b4c02ace56d93387) | 15.10.2026 |
+| `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `legacy` | [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) | 03.12.2026 |
+| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `2.0` | [`659417c`](https://github.com/Dushnilin/tachyon/commit/659417cf1b97f450b3b0b069be1dc50c460dcf11) | 03.12.2026 |
+| `packages/luci-app-commands/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`71822e3`](https://github.com/openwrt/luci/commit/71822e3aced7cdb3f153f9b523eca6e46a14c029) | 03.12.2026 |
 | `packages/luci-app-filemanager/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`e969939`](https://github.com/openwrt/luci/commit/e969939b49167516e219d465df8030d98d443d67) | 31.10.2026 |
-| `packages/luci-theme-bootstrap/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`b2e0be4`](https://github.com/openwrt/luci/commit/b2e0be4b46ec0fd43394c081fa7c50657af14011) | 11.11.2026 |
+| `packages/luci-theme-bootstrap/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`71822e3`](https://github.com/openwrt/luci/commit/71822e3aced7cdb3f153f9b523eca6e46a14c029) | 03.12.2026 |
 | `packages/luci-app-homeproxy/` | [immortalwrt/homeproxy](https://github.com/immortalwrt/homeproxy) | [`fadaa67`](https://github.com/immortalwrt/homeproxy/commit/fadaa676104f59ff6ace480a780a258d846d0aec) | 02.10.2026 |
 | `packages/luci-app-re-homeproxy/` | [1andrevich/homeproxy-hiddify](https://github.com/1andrevich/homeproxy-hiddify) | [`a9e3596`](https://github.com/1andrevich/homeproxy-hiddify/commit/a9e359679e08b5642ae66b13dbcf647b382a9edc) | 04.07.2026 |
 | `src/youtubeUnblock/` | [Waujito/youtubeUnblock](https://github.com/Waujito/youtubeUnblock) | [`4a223b0`](https://github.com/Waujito/youtubeUnblock/commit/4a223b03508e564dace57c1a7f3fc6bc2636b8cd) | 08.04.2026 |
@@ -264,20 +264,19 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 ### internet-detector — `feeds/internetdetector/` (4)
 
 Фид [gSpotx2f/luci-app-internet-detector](https://github.com/gSpotx2f/luci-app-internet-detector)
-(internet-detector 1.7.4) подключается во всех сборках и берётся с HEAD
+(internet-detector 1.7.5) подключается во всех сборках и берётся с HEAD
 автора; `BASE` — для сверки. Если автор изменит файлы, которые правят
 патчи, сверка остановит любую сборку (при включённой галочке «Стоп, если
 патч устарел»), пока серия не перевыпущена.
 
-Патчи сняты с коммита [`e265fcc`](https://github.com/gSpotx2f/luci-app-internet-detector/commit/e265fcc8a9d9fd359f29fd0188ab2da3ce1438fa) от 09.10.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`9841b91`](https://github.com/gSpotx2f/luci-app-internet-detector/commit/9841b91e434304f2121109c2d2c4fd4b17676ee1) от 02.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **001. Проверки: исправления, версия IP, проверка выхода sing-box.**
-  - Проверка по URL: у curl был только `--connect-timeout`. Соединение,
-    которое принимается сразу (локальный прокси, прозрачное
-    перенаправление) и потом зависает, останавливало экземпляр навсегда:
-    статус не менялся, в режиме «Web UI only» экземпляр не завершался.
-    Теперь есть `--max-time` (вдвое больше таймаута соединения, не меньше
-    3 с). Код ответа берётся из curl (`-w %{http_code}`), а не из первой
+  - Проверка по URL: автор ограничивает весь запрос `--max-time`, равным
+    таймауту соединения, и ответ, пришедший позже через медленный прокси
+    или долгое согласование TLS, считается сбоем. Теперь
+    `--connect-timeout` — таймаут соединения, а `--max-time` — вдвое
+    больше (не меньше 3 с), как в модуле публичного IP. Код ответа берётся из curl (`-w %{http_code}`), а не из первой
     строки заголовков: через HTTP-прокси это был ответ самого прокси.
   - TCP: пробуются все адреса хоста по очереди, а не только первый.
   - Значения из UCI (хост, устройство, URL, логин и пароль прокси)
@@ -486,7 +485,7 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 
 Вариант `passwall`, фид [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2).
 
-Патчи сняты с коммита [`73964c0`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/73964c0cc6e7adddfa96a728515c5a7eb936dd0c) от 01.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`07d5968`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/07d5968bea8a984a79bb744b8d1540ce3bfafbc1) от 03.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **001. Соединения после перезапуска.** Пока passwall2 перезапускается,
   правил нет, и новые соединения из сети уходят напрямую. После запуска
@@ -549,7 +548,8 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 
 ### tachyon — `feeds/tachyon/` (3)
 
-Вариант `tachyon`, фид [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon) (1.8.9).
+Вариант `tachyon`, ветка `legacy` [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon) (1.9.0):
+линия 1.x; с 03.12.2026 в `main` у автора tachyon 2 (вариант `tachyon2`).
 С 1.8.0 tachyon работает только со своим ядром: sing-box он не запускает,
 а отдельные zapret, zapret2 и ByeDPI убраны — их настройки переводятся на
 desync ядра. С 1.8.1 при установке пакета на роутере он удаляет только
@@ -562,7 +562,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 нет, его ставит установщик tachyon. `ytb=default` у tachyon больше не
 ставит Zapret2.
 
-Патчи сняты с коммита [`c45b1b5`](https://github.com/Dushnilin/tachyon/commit/c45b1b584a3e9d6adfe246cd934c1413f04049c2) от 01.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) от 03.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **001. Удаление пакета.** Скрипт удаления tachyon написан на ucode, а
   сборка OpenWrt выполняет его как shell (apk — в своём скрипте удаления,
@@ -601,7 +601,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 ### tachyon 2 — `feeds/tachyon2/` (2)
 
 Вариант `tachyon2`: ветка `2.0` [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon)
-(2.0.0-rc.7). Это программа на Rust: служба и веб-панель в одном
+(2.0.0). Это программа на Rust: служба и веб-панель в одном
 бинарнике `/usr/bin/tachyon`, без ucode и UCI. Настройки лежат в
 `/etc/tachyon/tachyon.json` (прежний `/etc/config/tachyon` переносится туда
 один раз), панель работает на порту 1680, а в LuCI есть только пункт,
@@ -614,7 +614,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 на `no`. Обновление tachyon со страницы обновлений панели ставит пакет
 автора — уже без этих патчей.
 
-Патчи сняты с коммита [`5f81be1`](https://github.com/Dushnilin/tachyon/commit/5f81be19a65a8ea8ea6706227ad64709e050206c) от 02.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`659417c`](https://github.com/Dushnilin/tachyon/commit/659417cf1b97f450b3b0b069be1dc50c460dcf11) от 03.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **001. Доверие по адресу клиента.** Вход в панель по умолчанию включён
   (логин и пароль LuCI). Если его выключить (`panel_auth_enabled`), панель
@@ -979,7 +979,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 Во всех сборках: пакет `luci-app-commands` (Система → Пользовательские
 команды) из фида LuCI выпуска, OpenWrt или ImmortalWrt.
 
-Патчи сняты с коммита [`75a306d`](https://github.com/openwrt/luci/commit/75a306df84a020c57a631ef5b4c02ace56d93387) ветки `openwrt-25.12` от 15.10.2026 (файл `BASE`)
+Патчи сняты с коммита [`71822e3`](https://github.com/openwrt/luci/commit/71822e3aced7cdb3f153f9b523eca6e46a14c029) ветки `openwrt-25.12` от 03.12.2026 (файл `BASE`)
 и проверены также на `master` OpenWrt и на `openwrt-25.12` и `master`
 ImmortalWrt. Пакет из фида выпуска: галочка `use_base_commit` на него не
 действует, а сверка с исходниками не останавливает сборку — патч, который
@@ -1173,7 +1173,7 @@ ImmortalWrt. В OpenWrt 24.10 код другой, серия не ложитс�
 Во всех сборках: тема `luci-theme-bootstrap` из фида LuCI выпуска, OpenWrt
 или ImmortalWrt (в `openwrt-25.12` у обоих один и тот же код темы).
 
-Патчи сняты с коммита [`b2e0be4`](https://github.com/openwrt/luci/commit/b2e0be4b46ec0fd43394c081fa7c50657af14011) ветки `openwrt-25.12` от 11.11.2026 (файл `BASE`).
+Патчи сняты с коммита [`71822e3`](https://github.com/openwrt/luci/commit/71822e3aced7cdb3f153f9b523eca6e46a14c029) ветки `openwrt-25.12` от 03.12.2026 (файл `BASE`).
 Это исправления из `master` (`ee0674f`, `6006b34`, `ec33f41`), в ветку
 выпуска они не перенесены. Пакет из фида выпуска, как и
 `luci-app-commands`: `use_base_commit` на него не действует. На `master`
