@@ -65,7 +65,12 @@ jobs detached from rpcd (setsid) in /tmp/luci-filemanager: the page
 polls for the exit code and can stop the job (SIGTERM to its process
 group, also when Cancel comes before the job has started, and SIGKILL
 when it is still running about 4 s later; its directory is removed after
-that); finished jobs are removed after an hour.
+that); finished jobs are removed after an hour. The start script prints
+the job directory and closes its output before it starts the job: rpcd
+(libubox ustream) missed the end of the output of file.exec when the
+job still held it as the script ended, and answered only after its own
+timeout while the job ran (Delete of several items: "XHR request timed
+out", the items were deleted).
 
 Editor:
 - a link is edited and saved through its target; permissions, owner,
@@ -98,16 +103,17 @@ settings file, Back in the browser, the list not moving when items
 are selected, copied or cleared); no errors in the console. Cancel of
 a job (before and after it has started, a job that ignores SIGTERM) and
 the editor after a rename or move of a folder above the open file: in
-node with fs stubbed.
+node with fs stubbed. The start of a job: through ubus against rpcd and
+ubusd built from their sources, with busybox ash and setsid.
 ---
- .../resources/view/system/filemanager.js           | 5049 +++++++++++---------
- 1 file changed, 2684 insertions(+), 2365 deletions(-)
+ .../resources/view/system/filemanager.js           | 5053 +++++++++++---------
+ 1 file changed, 2688 insertions(+), 2365 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/system/filemanager.js b/htdocs/luci-static/resources/view/system/filemanager.js
-index b9e4d6f..27f09cb 100644
+index b9e4d6f..b3c137e 100644
 --- a/htdocs/luci-static/resources/view/system/filemanager.js
 +++ b/htdocs/luci-static/resources/view/system/filemanager.js
-@@ -4,2691 +4,3010 @@
+@@ -4,2691 +4,3014 @@
  'require ui';
  'require dom';
  'require rpc';
@@ -744,7 +750,10 @@ index b9e4d6f..27f09cb 100644
 + * in the browser and after 120 s in rpcd, a copy of a large folder takes
 + * longer. The job writes its exit code to <dir>/rc; the page polls for it.
 + * Finished jobs older than an hour and all jobs older than a day are removed
-+ * when the next one starts.
++ * when the next one starts. The script prints the job directory and closes
++ * its output before the job starts: when the job still held the pipes of
++ * file.exec as the script ended, rpcd missed their end and answered only
++ * after its own timeout (the page: "XHR request timed out").
 + */
 +const JOB_START = `
 +base=$1; shift
@@ -760,8 +769,9 @@ index b9e4d6f..27f09cb 100644
 +d=$(mktemp -d "$base/job-XXXXXX") || exit 1
 +mv "$d" "$d-$now" || exit 1
 +d=$d-$now
-+setsid /bin/sh -c 'd=$1; shift; export FM_JOB="$d"; echo $$ >"$d/pid"; "$@" >"$d/out" 2>"$d/err"; echo $? >"$d/rc.tmp"; mv "$d/rc.tmp" "$d/rc"' sh "$d" "$@" </dev/null >/dev/null 2>&1 &
 +echo "$d"
++exec </dev/null >/dev/null 2>&1
++setsid /bin/sh -c 'd=$1; shift; export FM_JOB="$d"; echo $$ >"$d/pid"; "$@" >"$d/out" 2>"$d/err"; echo $? >"$d/rc.tmp"; mv "$d/rc.tmp" "$d/rc"' sh "$d" "$@" &
 +`;
 +
 +/* triples: replace(0|1) source target */
