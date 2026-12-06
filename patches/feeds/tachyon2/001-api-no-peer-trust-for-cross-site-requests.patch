@@ -28,10 +28,10 @@ authentication on nothing changes.
 New test: test_foreign_browser_request.
 
 diff --git a/src/api.rs b/src/api.rs
-index 884d5c49..fe4e1065 100644
+index 6bc07eb6..694d12a8 100644
 --- a/src/api.rs
 +++ b/src/api.rs
-@@ -409,6 +409,7 @@ async fn handle_conn(
+@@ -417,6 +417,7 @@ async fn handle_conn(
  
      let token = extract_token(&head_str);
      let local_ipc_hdr = parse_header(&head_str, "x-tachyon-local-token").unwrap_or_default();
@@ -39,7 +39,7 @@ index 884d5c49..fe4e1065 100644
  
      // Serve 1:1 TypeScript LuCI SPA (`fe-app-tachyon`) or login page at `/`, `/tachyon*`, and `/cgi-bin/luci/admin/services/tachyon*`
      if method == "GET" {
-@@ -422,7 +423,7 @@ async fn handle_conn(
+@@ -430,7 +431,7 @@ async fn handle_conn(
                  )
              };
              if auth_enabled
@@ -48,7 +48,7 @@ index 884d5c49..fe4e1065 100644
              {
                  let html = ubus_bridge::serve_login_page(&ui_lang, &auth_mode);
                  return send_html(&mut stream, &html).await;
-@@ -493,7 +494,7 @@ async fn handle_conn(
+@@ -501,7 +502,7 @@ async fn handle_conn(
          if path == "/yacd" || path.starts_with("/yacd/") {
              let auth_enabled = state.data.read().await.settings.panel_auth_enabled;
              if auth_enabled
@@ -57,7 +57,7 @@ index 884d5c49..fe4e1065 100644
              {
                  return send_redirect(&mut stream, "/").await;
              }
-@@ -666,8 +667,16 @@ async fn handle_conn(
+@@ -690,8 +691,16 @@ async fn handle_conn(
          .await;
      }
      if method == "GET" && path == "/api/auth/status" {
@@ -76,7 +76,7 @@ index 884d5c49..fe4e1065 100644
      }
      if method == "POST" && (path == "/api/login" || path == "/login") {
          return handle_login(&mut stream, state, body, peer_ip).await;
-@@ -677,7 +686,7 @@ async fn handle_conn(
+@@ -701,7 +710,7 @@ async fn handle_conn(
      }
  
      // Authenticate session token, local IPC token, Agent API Bearer token, or trusted LAN/Tailscale peer (when auth is disabled)
@@ -85,7 +85,7 @@ index 884d5c49..fe4e1065 100644
          return send_json(&mut stream, 401, &json!({"error": "unauthorized"})).await;
      }
  
-@@ -3431,8 +3440,9 @@ async fn handle_auth_status(
+@@ -4911,8 +4920,9 @@ async fn handle_auth_status(
      local_ipc_hdr: &str,
      peer_ip: &str,
      local_ip: Option<std::net::IpAddr>,
@@ -96,7 +96,7 @@ index 884d5c49..fe4e1065 100644
      let (auth_enabled, auth_mode, stored_admin) = {
          let d = state.data.read().await;
          (
-@@ -4098,12 +4108,72 @@ fn is_tailscale_peer_trusted(
+@@ -5597,12 +5607,72 @@ fn is_tailscale_peer_trusted(
      }
  }
  
@@ -169,7 +169,7 @@ index 884d5c49..fe4e1065 100644
  ) -> bool {
      if !local_ipc_hdr.is_empty()
          && !state.local_ipc_token.is_empty()
-@@ -4134,7 +4204,7 @@ async fn is_authenticated(
+@@ -5633,7 +5703,7 @@ async fn is_authenticated(
              return true;
          }
      }
@@ -178,7 +178,7 @@ index 884d5c49..fe4e1065 100644
          if let Some(peer_addr) = parse_peer_ip(peer_ip) {
              if is_tailscale_ip_addr(peer_addr) {
                  let ts_zone = has_tailscale_firewall_zone();
-@@ -5060,6 +5130,74 @@ mod tests {
+@@ -7191,6 +7261,74 @@ mod tests {
          assert_eq!(discovery_router_name(&store), None);
      }
  
