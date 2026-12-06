@@ -1193,7 +1193,7 @@ EOF
             && log_ok "forkop 2.x: intercept_device_dns=0 (AGH видит клиентов), unmatched_dns_mode=router"
     elif [ "$_AGH_EXPECTED" = '127.0.0.42:53' ] && [ "$CURRENT_VARIANT" != "tachyon2" ]; then
         # Сами они перенастраивают dnsmasq на 127.0.0.42 (dont_touch_dhcp=0), а хозяин :53 — AGH.
-        # У tachyon2 UCI нет — та же настройка в его JSON (блок tachyon 2 ниже).
+        # У tachyon2 UCI нет — та же настройка в его tachyon.yaml (блок tachyon 2 ниже).
         # tachyon перехватывает DNS только устройств со своей секцией.
         uci -q set "$CURRENT_VARIANT".settings.dont_touch_dhcp='1' 2>/dev/null \
             && uci commit "$CURRENT_VARIANT" 2>/dev/null \
@@ -1263,7 +1263,7 @@ fi
 # что была с ntpd на homeproxy.
 for _pk in forkop tachyon podkop netshift; do
     [ -f "/etc/config/$_pk" ] || continue
-    # tachyon2: /etc/config/tachyon — только от прежней версии, настройки — в JSON (ниже)
+    # tachyon2: /etc/config/tachyon — только от прежней версии, настройки — в tachyon.yaml (ниже)
     [ "$_pk" = "tachyon" ] && [ "$CURRENT_VARIANT" = "tachyon2" ] && continue
     # forkop 2.x: опции нет, NTP-серверы роутера он сам резолвит через
     # bootstrap DNS, а трафик роутера в секции не берёт без пункта «Система»
@@ -1305,61 +1305,90 @@ if [ -x /usr/bin/youtubeUnblock ]; then
     done
 fi
 
-# tachyon 2 (вариант tachyon2): настройки — в /etc/tachyon/tachyon.json, UCI у
-# него нет (/etc/config/tachyon прежней версии он один раз переносит в этот
-# файл сам). Те же настройки, что у tachyon выше, ставятся в JSON:
+# tachyon 2 (вариант tachyon2): настройки — в /etc/tachyon/tachyon.yaml, UCI у
+# него нет (/etc/config/tachyon и tachyon.json прежних версий он сам переносит
+# в этот файл, копия JSON — в backup-pre-yaml). Те же настройки, что у tachyon
+# выше, ставятся в раздел router → settings:
 #   dont_touch_dhcp — при AdGuard Home: хозяин :53 — он, upstream
 #                     127.0.0.42:53 (блок AdGuardHome выше); без AGH tachyon
 #                     сам направляет dnsmasq на 127.0.0.42;
 #   exclude_ntp     — NTP мимо прокси;
 #   disable_quic    — при youtubeUnblock (почему — выше).
-# Файла ещё нет (первая загрузка без сохранённых настроек) — его создаёт сам
-# tachyon командой config_plan: она читает настройки (и переносит
-# /etc/config/tachyon, если он есть), печатает план и выходит, службу не
-# запускает. Правка — ucode (он есть в образе вместе с LuCI): меняются только
-# эти ключи раздела settings, остальное остаётся как есть. Служба держит
-# настройки в памяти и записала бы их поверх, поэтому при ручном запуске zz1
-# она останавливается на время записи (только если файл меняется); на первой
-# загрузке её ещё нет — tachyon стартует после uci-defaults.
+# Файла ещё нет (первая загрузка без сохранённых настроек) или остался
+# tachyon.json — файл создаёт сам tachyon командой config_plan: она читает
+# настройки (и переносит прежние), печатает план и выходит, службу не
+# запускает. Файл пишет tachyon: ключ раздела settings — строка «ключ:
+# значение» с отступом 4 пробела, раздел — до строки с меньшим отступом.
+# Правка — awk: меняются только эти строки, остальное остаётся как есть. Служба
+# держит настройки в памяти и записала бы их поверх, поэтому при ручном запуске
+# zz1 она останавливается на время записи (только если файл меняется); на
+# первой загрузке её ещё нет — tachyon стартует после uci-defaults.
 # Панель (порт listen_port, по умолчанию 1680) при выключенном входе
 # (panel_auth_enabled) пускает без пароля клиентов с частных адресов, а адреса
 # за WAN этого роутера тоже бывают частными. Правило
 # fw4 tachyon_panel_wan отклоняет этот порт из зоны wan; оно стоит первым из
 # правил, чтобы его не перекрыло правило, разрешающее вход с wan. Панель
 # открывается по адресу LAN.
-# tachyon2_settings <файл> <ключ=JSON>... — печатает файл с этими значениями
-# в settings. Код: 0 — что-то меняется, 1 — всё уже так, 2 — файл не разобран.
+# tachyon2_settings <файл> <ключ=значение>... — печатает файл с этими значениями
+# в router → settings. Код: 0 — что-то меняется, 1 — всё уже так, 2 — раздела нет.
 tachyon2_settings() {
-    ucode -e '
-        let fs = require("fs"), path = shift(ARGV), d;
-        try { d = json(fs.readfile(path)); } catch (e) { exit(2); }
-        if (type(d) != "object" || type(d.settings) != "object") exit(2);
-        let changed = false;
-        for (let kv in ARGV) {
-            let i = index(kv, "="), k = substr(kv, 0, i), v = json(substr(kv, i + 1));
-            if (d.settings[k] !== v) { d.settings[k] = v; changed = true; }
+    _t2_f=$1; shift
+    awk -v kv="$*" '
+        function rest(  i) {
+            for (i = 1; i <= n; i++) if (!(k[i] in seen)) { print "    " k[i] ": " v[k[i]]; seen[k[i]] = 1; ch = 1 }
         }
-        print(sprintf("%.J\n", d));
-        exit(changed ? 0 : 1);
-    ' "$@"
+        BEGIN {
+            n = split(kv, a, " ")
+            for (i = 1; i <= n; i++) { p = index(a[i], "="); k[i] = substr(a[i], 1, p - 1); v[k[i]] = substr(a[i], p + 1) }
+        }
+        st == 2 && $0 != "" && $0 !~ /^    / { rest(); st = 3 }
+        st == 2 && /^    [A-Za-z0-9_]+:/ {
+            key = $0; sub(/^ +/, "", key); sub(/:.*/, "", key)
+            if (key in v) {
+                seen[key] = 1; cur = $0; sub(/^[^:]*: */, "", cur)
+                if (cur != v[key]) { $0 = "    " key ": " v[key]; ch = 1 }
+            }
+        }
+        { print }
+        st == 1 && /^[^ ]/ { st = 0 }
+        st == 0 && $0 == "router:" { st = 1 }
+        st == 1 && $0 == "  settings:" { st = 2; found = 1 }
+        END { if (st == 2) rest(); exit found ? (ch ? 0 : 1) : 2 }
+    ' "$_t2_f"
+}
+# tachyon2_setting <файл> <ключ> — значение ключа из router → settings
+tachyon2_setting() {
+    awk -v key="$2" '
+        st == 2 && $0 != "" && $0 !~ /^    / { exit }
+        st == 2 && index($0, "    " key ":") == 1 { sub(/^[^:]*: */, ""); print; exit }
+        st == 1 && /^[^ ]/ { st = 0 }
+        st == 0 && $0 == "router:" { st = 1 }
+        st == 1 && $0 == "  settings:" { st = 2 }
+    ' "$1"
 }
 if [ "$CURRENT_VARIANT" = "tachyon2" ] && [ -x /usr/bin/tachyon ]; then
-    T2_JSON=/etc/tachyon/tachyon.json
-    if [ ! -s "$T2_JSON" ]; then
+    T2_CONF=/etc/tachyon/tachyon.yaml
+    if [ ! -s "$T2_CONF" ] || [ -f /etc/tachyon/tachyon.json ]; then
         mkdir -p /etc/tachyon
+        _t2_had=0; [ -s "$T2_CONF" ] && _t2_had=1
+        _t2_json=0; [ -f /etc/tachyon/tachyon.json ] && _t2_json=1
         TACHYON_DATA_DIR=/etc/tachyon /usr/bin/tachyon config_plan >/dev/null 2>&1
-        if [ -s "$T2_JSON" ]; then
-            log_ok "tachyon 2: создан $T2_JSON"
-        else
-            log_err "tachyon 2: не удалось создать $T2_JSON (tachyon config_plan)"
+        if [ ! -s "$T2_CONF" ]; then
+            log_err "tachyon 2: не удалось создать $T2_CONF (tachyon config_plan)"
+        elif [ -f /etc/tachyon/tachyon.json ]; then
+            log_info "tachyon 2: tachyon.json старше $T2_CONF, tachyon его не берёт"
+        elif [ "$_t2_json" = 1 ]; then
+            log_ok "tachyon 2: tachyon.json перенесён в $T2_CONF (копия — в backup-pre-yaml)"
+        elif [ "$_t2_had" = 0 ]; then
+            log_ok "tachyon 2: создан $T2_CONF"
         fi
     fi
     _t2_set="exclude_ntp=true"
     [ -x /usr/bin/AdGuardHome ] && _t2_set="$_t2_set dont_touch_dhcp=true"
     [ -x /usr/bin/youtubeUnblock ] && _t2_set="$_t2_set disable_quic=true"
-    if [ -s "$T2_JSON" ]; then
+    if [ -s "$T2_CONF" ]; then
         # shellcheck disable=SC2086  # пары ключ=значение — нарочно по словам
-        tachyon2_settings "$T2_JSON" $_t2_set >/dev/null 2>&1
+        tachyon2_settings "$T2_CONF" $_t2_set >/dev/null 2>&1
         _rc=$?
         if [ "$_rc" = 1 ]; then
             log_ok "tachyon 2: уже $_t2_set"
@@ -1368,19 +1397,19 @@ if [ "$CURRENT_VARIANT" = "tachyon2" ] && [ -x /usr/bin/tachyon ]; then
             /etc/init.d/tachyon running >/dev/null 2>&1 && _t2_run=1
             [ "$_t2_run" = 1 ] && run_cmd "Остановка tachyon" /etc/init.d/tachyon stop
             # shellcheck disable=SC2086
-            if tachyon2_settings "$T2_JSON" $_t2_set > "$T2_JSON.zz1" 2>/dev/null; [ -s "$T2_JSON.zz1" ] \
-               && cat "$T2_JSON.zz1" > "$T2_JSON"; then   # cat, а не mv: права файла остаются
+            if tachyon2_settings "$T2_CONF" $_t2_set > "$T2_CONF.zz1" 2>/dev/null; [ -s "$T2_CONF.zz1" ] \
+               && cat "$T2_CONF.zz1" > "$T2_CONF"; then   # cat, а не mv: права файла остаются
                 log_ok "tachyon 2: $_t2_set"
             else
-                log_err "tachyon 2: не удалось записать $T2_JSON"
+                log_err "tachyon 2: не удалось записать $T2_CONF"
             fi
-            rm -f "$T2_JSON.zz1"
+            rm -f "$T2_CONF.zz1"
             [ "$_t2_run" = 1 ] && run_cmd "Запуск tachyon" /etc/init.d/tachyon start
         else
-            log_err "tachyon 2: $T2_JSON не разобран, настройки не изменены"
+            log_err "tachyon 2: в $T2_CONF нет раздела router → settings, настройки не изменены"
         fi
     fi
-    _t2_port=$(ucode -e 'let d; try { d = json(require("fs").readfile(ARGV[0])); } catch (e) {} print(d?.settings?.listen_port ?? 1680);' "$T2_JSON" 2>/dev/null)
+    _t2_port=$(tachyon2_setting "$T2_CONF" listen_port 2>/dev/null)
     case "$_t2_port" in ''|*[!0-9]*) _t2_port=1680 ;; esac
     if uci -q show firewall | grep -q "^firewall\.[^.]*\.name='wan'$"; then
         _t2_fw=""
