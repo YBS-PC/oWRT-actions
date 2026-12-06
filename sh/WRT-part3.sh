@@ -927,7 +927,7 @@ if [ "${DPI_MODE:-no}" = "byedpi" ]; then
     echo 'CONFIG_PACKAGE_byedpi=y' >> ./.config
 fi
 
-# tachyon 2 (вариант tachyon2). У автора в ветке 2.0 нет пакета OpenWrt:
+# tachyon 2 (вариант tachyon2). У автора в ветке main нет пакета OpenWrt:
 # исходники на Rust и скрипт tools/build_openwrt_pkg.py, который собирает
 # пакеты .apk/.ipk его релизов. Исходники приходят фидом tachyon2 (workflow),
 # патчи patches/feeds/tachyon2 на них уже наложил part2. Здесь:
@@ -1040,7 +1040,7 @@ define Package/tachyon
 endef
 
 define Package/tachyon/description
-  Files of the tachyon 2 package built from the 2.0 branch sources.
+  Files of the tachyon 2 package built from the main branch sources.
 endef
 
 define Build/Compile
