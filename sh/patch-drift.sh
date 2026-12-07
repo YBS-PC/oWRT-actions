@@ -1,6 +1,6 @@
 #!/bin/bash
 #=================================================
-# Сверка исходников с патчами (подключается из WRT-part2.sh и WRT-part3.sh)
+# Сверка исходников с патчами (подключается из WRT-part2.sh, WRT-part3.sh и check-repo.sh)
 #
 # В каждом diff патча есть строка «index <хеш до>..<хеш после>»: <хеш до> —
 # git-хеш файла, на который патч написан. Если у автора файл с тех пор
@@ -56,6 +56,25 @@ patch_drift() {
                 echo "$_f"
             fi ;;
         esac
+    done
+}
+
+# patch_superseded <патч> <каталог пакета> — по строке на каждый файл из
+# «Supersedes:», версия которого у автора не из списка проверенных
+patch_superseded() {
+    local _path _hashes _cur _h _known
+    sed -n '/^diff --git /q; s/^Supersedes:[[:space:]]*//p' "$1" | while read -r _path _hashes; do
+        [ -n "$_path" ] || continue
+        if [ ! -f "$2/$_path" ]; then
+            echo "$_path (файла нет)"
+            continue
+        fi
+        _cur=$(git hash-object --no-filters -- "$2/$_path" 2>/dev/null)
+        _known=0
+        for _h in $_hashes; do
+            case "$_cur" in "$_h"*) _known=1 ;; esac
+        done
+        [ "$_known" = 1 ] || echo "$_path"
     done
 }
 

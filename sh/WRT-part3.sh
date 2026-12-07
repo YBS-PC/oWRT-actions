@@ -207,25 +207,6 @@ patch_build_if() {
     done
 }
 
-# patch_superseded <патч> <каталог пакета> — по строке на каждый файл из
-# «Supersedes:», версия которого у автора не из списка проверенных
-patch_superseded() {
-    local _path _hashes _cur _h _known
-    sed -n '/^diff --git /q; s/^Supersedes:[[:space:]]*//p' "$1" | while read -r _path _hashes; do
-        [ -n "$_path" ] || continue
-        if [ ! -f "$2/$_path" ]; then
-            echo "$_path (файла нет)"
-            continue
-        fi
-        _cur=$(git hash-object --no-filters -- "$2/$_path" 2>/dev/null)
-        _known=0
-        for _h in $_hashes; do
-            case "$_cur" in "$_h"*) _known=1 ;; esac
-        done
-        [ "$_known" = 1 ] || echo "$_path"
-    done
-}
-
 apply_package_patches() {
     local _dir _name _pkg _p _pp _patch _applied _present _failed _failed_names _ok
     local _f _q _tmp _later _still _rev _d _skipf _cond _other _req _missing _sup _feed _fc _base
@@ -938,7 +919,8 @@ fi
 #      релизах (служба, панель, пункт меню LuCI, /lib/upgrade/keep.d);
 #   3. файлы этого .ipk и его скрипт удаления (prerm) становятся пакетом
 #      tachyon в package/tachyon2: он ставится в образ как обычный пакет
-#      OpenWrt (виден в apk, удаляется «apk del tachyon»).
+#      OpenWrt (виден в apk, удаляется «apk del tachyon»); в его main.js к
+#      предупреждению о выключенном входе в панель дописывается пометка.
 # Скрипты установки автора не нужны: при сборке образа они сразу выходят,
 # службу включает сама сборка. Зависимости — команды, которые вызывает
 # tachyon, и модули ядра из его init-скрипта. Архитектуры mips не
@@ -1024,6 +1006,19 @@ if [ "$VARIANT" = "tachyon2" ]; then
                 || [ ! -f "$T2_TMP/ctl/prerm" ]; then
             echo "::error title=tachyon 2::В пакете автора нет /usr/bin/tachyon, /etc/init.d/tachyon или prerm"
             exit 1
+        fi
+        # Панель: к предупреждению автора о выключенном входе дописывается пометка о страницах
+        # сайтов (DNS rebinding). Текст — в собранном main.js; изменился — пакет без пометки.
+        T2_MAIN="$T2_PKG/files/root/www/luci-static/resources/view/tachyon/main.js"
+        if [ -f "$T2_MAIN" ] && python3 -I -c 'import sys; p, r0, r1, e0, e1 = sys.argv[1:]; s = open(p, encoding="utf-8").read(); done = r1 in s and e1 in s; ok = done or (s.count(r0) == 1 and s.count(e0) == 1); ok and not done and open(p, "w", encoding="utf-8").write(s.replace(r0, r0 + r1).replace(e0, e0 + e1)); sys.exit(0 if ok else 1)' \
+                "$T2_MAIN" \
+                "При отключённой защите любой клиент в локальной сети сможет открывать панель без ввода пароля." \
+                " Это касается и страниц сайтов в браузере на устройстве локальной сети: через подмену DNS (DNS rebinding) такая страница может читать и менять настройки панели." \
+                "When disabled, any client on the local network can open the panel without entering a password." \
+                " This includes pages of other sites opened in a browser on a local network device: through DNS rebinding such a page can read and change the panel settings."; then
+            echo "   > tachyon 2: пометка о DNS rebinding добавлена к предупреждению о выключенном входе"
+        else
+            echo "::notice title=tachyon 2::Текст предупреждения о выключенном входе в main.js изменился — пометка не добавлена"
         fi
         # Makefile: файлы — как в .ipk автора, prerm — его скрипт ($ для make удваивается)
         # shellcheck disable=SC2016  # $(...) — текст Makefile, не подстановка shell
