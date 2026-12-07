@@ -82,6 +82,13 @@
   `WRT-part3.sh` ставит immortalwrt/homeproxy (master) вместо копии из
   фида ImmortalWrt LuCI — в ветках релизов там старый код, на который
   патчи не ложатся.
+- **Проверка без сборки:** workflow **Check** (`sh/check-repo.sh`) после
+  загрузки файлов, раз в сутки и вручную накладывает каждую серию на
+  коммит из `BASE` и на последний коммит ветки автора — так же, как
+  сборка. Не легла на `BASE` — ошибка; не легла бы на последний код —
+  предупреждение (серию пора перевыпустить) с тем, что это значит для
+  сборки. Адрес и ветку он берёт из таблицы ниже (без `ветка …` — ветка
+  автора по умолчанию), поэтому у каждой серии в ней должна быть строка.
 
 Для каких коммитов авторов актуальны патчи (из файлов `BASE`):
 
@@ -99,7 +106,7 @@
 | `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`07d5968`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/07d5968bea8a984a79bb744b8d1540ce3bfafbc1) | 03.12.2026 |
 | `feeds/podkop/` | [itdoginfo/podkop](https://github.com/itdoginfo/podkop) | [`c654bf5`](https://github.com/itdoginfo/podkop/commit/c654bf5da75309754e3fb63b9441981db65fff68) | 24.10.2026 |
 | `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `legacy` | [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) | 03.12.2026 |
-| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`7cc924b`](https://github.com/Dushnilin/tachyon/commit/7cc924b97a0742e8bd1310515945f95840d9b885) | 06.12.2026 |
+| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`15c4d60`](https://github.com/Dushnilin/tachyon/commit/15c4d60884449204101240a56f019c18ec4758d9) | 07.12.2026 |
 | `packages/luci-app-commands/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`71822e3`](https://github.com/openwrt/luci/commit/71822e3aced7cdb3f153f9b523eca6e46a14c029) | 03.12.2026 |
 | `packages/luci-app-filemanager/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`e969939`](https://github.com/openwrt/luci/commit/e969939b49167516e219d465df8030d98d443d67) | 31.10.2026 |
 | `packages/luci-theme-bootstrap/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`71822e3`](https://github.com/openwrt/luci/commit/71822e3aced7cdb3f153f9b523eca6e46a14c029) | 03.12.2026 |
@@ -131,7 +138,7 @@
 
 ## Патчи по пакетам
 
-Всего 74 патча для 19 пакетов. Номер — порядок применения. Ссылки
+Всего 73 патча для 19 пакетов. Номер — порядок применения. Ссылки
 вида `#98` / `PR #103` — обсуждение и предложенное исправление в
 репозитории автора.
 
@@ -598,10 +605,10 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
   месте папки удаляется. На сборку образа не влияет: при сборке эти
   скрипты сразу выходят. *Всегда.*
 
-### tachyon 2 — `feeds/tachyon2/` (2)
+### tachyon 2 — `feeds/tachyon2/` (1)
 
 Вариант `tachyon2`: ветка `main` [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon)
-(2.0.1-rc.11). Это программа на Rust: служба и веб-панель в одном
+(2.0.1-rc.18). Это программа на Rust: служба и веб-панель в одном
 бинарнике `/usr/bin/tachyon`, без ucode и UCI. Настройки лежат в
 `/etc/tachyon/tachyon.yaml` (прежние `/etc/config/tachyon` и `tachyon.json`
 переносятся туда), панель работает на порту 1680, а в LuCI есть только пункт,
@@ -614,34 +621,16 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 на `no`. Обновление tachyon со страницы обновлений панели ставит пакет
 автора — уже без этих патчей.
 
-Патчи сняты с коммита [`7cc924b`](https://github.com/Dushnilin/tachyon/commit/7cc924b97a0742e8bd1310515945f95840d9b885) от 06.12.2026 (файл `BASE`): на нём серия ложится точно.
+Вход в панель по умолчанию включён (логин и пароль LuCI). Если его
+выключить (`panel_auth_enabled`), панель выполняет без входа запросы с
+адресов локальной сети, в том числе запросы страниц сайтов, открытых в
+браузере на устройстве этой сети (DNS rebinding). Патча на это нет, но
+`sh/WRT-part3.sh` дописывает об этом пометку к предупреждению панели при
+выключенном входе (строка в собранном `main.js` автора; если автор её
+изменит, пакет собирается без пометки, в журнале — `::notice`).
 
-- **001. Доверие по адресу клиента.** Вход в панель по умолчанию включён
-  (логин и пароль LuCI). Если его выключить (`panel_auth_enabled`), панель
-  выполняет без входа любой запрос с адреса loopback, частной сети,
-  link-local или Tailscale. Но это адрес клиента, а не страницы, которая
-  отправила запрос. Панель сама отклоняет `POST`, `PUT`, `PATCH` и
-  `DELETE`, у которых `Origin` (или `Referer`) указывает на другой узел,
-  чем `Host`, ответ на предварительный запрос CORS разрешает только
-  `cors_origins`, а `file.exec` запускает только разрешённые команды. Но
-  у запроса по имени другого сайта, которое после загрузки страницы
-  указывает на адрес роутера (DNS rebinding), `Origin` совпадает с `Host`.
-  Такая страница в браузере клиента локальной сети работает с API панели
-  как своя: читает `GET /api/backup` (все настройки), сохраняет настройки
-  и останавливает ядро. Запрос без `Origin` и `Referer` там тоже не проверяется.
-  Теперь по адресу не доверяется запросу, если выполнено хотя бы одно:
-  - браузер пометил его как отправленный другим сайтом
-    (`Sec-Fetch-Site: cross-site`);
-  - `Origin` — `null` или другой узел и порт, чем в `Host`;
-  - `Host` — доменное имя вне локальных. Локальные — это IP-адрес,
-    `localhost`, имя без точки, `.lan`, `.local`, `.home.arpa`,
-    `.internal`, `.ts.net`.
+Патчи сняты с коммита [`15c4d60`](https://github.com/Dushnilin/tachyon/commit/15c4d60884449204101240a56f019c18ec4758d9) от 07.12.2026 (файл `BASE`): на нём серия ложится точно.
 
-  Такому запросу нужен вход или токен агента, как запросу с публичного
-  адреса. Запросы без этих заголовков (команда `tachyon`, curl, скрипты) и
-  панель, открытая по адресу или локальному имени, работают как раньше.
-  При включённом входе ничего не меняется. Новый тест
-  `test_foreign_browser_request`. *Всегда.*
 - **002. Настройка «TCP BBR».** Включённая (по умолчанию), она загружала
   `sch_fq` и ставила `net.core.default_qdisc=fq` (`fq_codel` — только если
   `fq` недоступен). Теперь очередь — `fq_codel`, как по умолчанию в OpenWrt,
