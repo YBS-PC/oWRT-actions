@@ -103,6 +103,7 @@
 | `.github/workflows/Universal_WRT_Builder.yml` | сборка: job `setup` (матрица), `build`, `notify` (итог в Telegram) |
 | `.github/workflows/Cleanup.yml` | удаление старых запусков и артефактов |
 | `.github/workflows/Cleanup_All.yml` | удаление всех завершённых запусков (только вручную) |
+| `.github/workflows/Check.yml`, `sh/check-repo.sh` | проверка файлов и серий патчей (на `BASE` и на последнем коммите автора): после загрузки, раз в сутки, вручную; итог в Telegram |
 | `sh/WRT-part1.sh` … `part3.sh` | шаги сборки: подготовка, фиды и `.config`, сторонние пакеты и патчи |
 | `sh/feeds-from-repo.sh`, `patch-drift.sh`, `verify-sha256.sh` | фиды, сверка патчей с исходниками, проверка загрузок |
 | `config/WRT.config`, `config/conf/<устройство>` | общий и посекционный `.config`; правила записи — `config/config_rules.txt` |
@@ -175,6 +176,8 @@
   Комментарии в workflow — короткие (1–2 строки):
   подробности — в `docs/wrt-builder-reference.html`.
 - Патч: `git apply --check` на исходниках с коммита из `BASE`.
+- Всё сразу (как workflow Check, нужна сеть): `bash sh/check-repo.sh <каталог отчёта>`
+  на копии `origin/main` с изменёнными файлами.
 - Перечитать изменённые строки на соответствие правилам 2 и 3.
 - Изменение держать минимальным, стиль и язык комментариев — как в
   соседнем коде (по-русски). `README.md` в корне — по-английски.
