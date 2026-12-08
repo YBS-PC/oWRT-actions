@@ -151,7 +151,8 @@ done
 while read -r _s _r _b _c; do
     [ -d "patches/$_s" ] || warn "patches/README.md: в таблице есть $_s, а папки patches/$_s нет"
 done < "$WORK/map.txt"
-_tl=$(grep -m1 -oE 'Всего [0-9]+ патч[а-я]* для [0-9]+ пакет' patches/README.md)
+# Без диапазонов вроде [а-я]: в локали C.UTF-8 раннера grep их не принимает.
+_tl=$(grep -m1 -oE 'Всего [0-9]+ патч[^ ]* для [0-9]+ пакет' patches/README.md)
 _tn=$(echo "$_tl" | awk '{ print $2 }'); _tp=$(echo "$_tl" | awk '{ print $5 }')
 if [ "$_tn" != "$_total" ] || [ "$_tp" != "${#SERIES[@]}" ]; then
     warn "patches/README.md: «Всего ${_tn:-?} … для ${_tp:-?} пакетов», в папках — $_total патчей для ${#SERIES[@]}"
