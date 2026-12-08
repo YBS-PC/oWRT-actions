@@ -1,4 +1,4 @@
-e969939b49167516e219d465df8030d98d443d67
+397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33
 # openwrt/luci, ветка openwrt-25.12: коммит, с которого сняты патчи этой папки.
 # Пакет luci-app-filemanager берётся из фида LuCI выпуска (OpenWrt или ImmortalWrt), галочка
 # use_base_commit на него не действует. 001 переносит файлы из master, на master

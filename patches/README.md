@@ -94,7 +94,7 @@
 
 | Папка | Репозиторий | Коммит | Дата коммита |
 |---|---|---|---|
-| `feeds/bandix/` | [timsaya/openwrt-bandix](https://github.com/timsaya/openwrt-bandix) | [`0760d1f`](https://github.com/timsaya/openwrt-bandix/commit/0760d1f5b52d1a2317dfd171ab00fe6543a9a0c4) | 27.10.2026 |
+| `feeds/bandix/` | [timsaya/openwrt-bandix](https://github.com/timsaya/openwrt-bandix) | [`e9173f1`](https://github.com/timsaya/openwrt-bandix/commit/e9173f102306a447764b65a2a621bccd524c8c00) | 28.11.2026 |
 | `feeds/bandixplus/` | [timsaya/openwrt-bandix-plus](https://github.com/timsaya/openwrt-bandix-plus) | [`fba9704`](https://github.com/timsaya/openwrt-bandix-plus/commit/fba9704300f2900451e00a1645e11b1f179204b8) | 21.10.2026 |
 | `feeds/forkop/` | [ushan0v/forkop](https://github.com/ushan0v/forkop) | [`129d303`](https://github.com/ushan0v/forkop/commit/129d303e6cc879e9edc4e13c50b1f37637e69554) | 02.11.2026 |
 | `feeds/forkopmod/` | [Gavr1024/forkop-mod](https://github.com/Gavr1024/forkop-mod) | [`47b721d`](https://github.com/Gavr1024/forkop-mod/commit/47b721d7f334a5ee0bad521b23349c671a5995c8) | 01.12.2026 |
@@ -106,10 +106,10 @@
 | `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`07d5968`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/07d5968bea8a984a79bb744b8d1540ce3bfafbc1) | 03.12.2026 |
 | `feeds/podkop/` | [itdoginfo/podkop](https://github.com/itdoginfo/podkop) | [`c654bf5`](https://github.com/itdoginfo/podkop/commit/c654bf5da75309754e3fb63b9441981db65fff68) | 24.10.2026 |
 | `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `legacy` | [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) | 03.12.2026 |
-| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`15c4d60`](https://github.com/Dushnilin/tachyon/commit/15c4d60884449204101240a56f019c18ec4758d9) | 07.12.2026 |
-| `packages/luci-app-commands/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`71822e3`](https://github.com/openwrt/luci/commit/71822e3aced7cdb3f153f9b523eca6e46a14c029) | 03.12.2026 |
-| `packages/luci-app-filemanager/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`e969939`](https://github.com/openwrt/luci/commit/e969939b49167516e219d465df8030d98d443d67) | 31.10.2026 |
-| `packages/luci-theme-bootstrap/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`71822e3`](https://github.com/openwrt/luci/commit/71822e3aced7cdb3f153f9b523eca6e46a14c029) | 03.12.2026 |
+| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`f8ed9c7`](https://github.com/Dushnilin/tachyon/commit/f8ed9c7b0af877e3ad6ba623532dc205a5c494ac) | 08.12.2026 |
+| `packages/luci-app-commands/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
+| `packages/luci-app-filemanager/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
+| `packages/luci-theme-bootstrap/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
 | `packages/luci-app-homeproxy/` | [immortalwrt/homeproxy](https://github.com/immortalwrt/homeproxy) | [`fadaa67`](https://github.com/immortalwrt/homeproxy/commit/fadaa676104f59ff6ace480a780a258d846d0aec) | 02.10.2026 |
 | `packages/luci-app-re-homeproxy/` | [1andrevich/homeproxy-hiddify](https://github.com/1andrevich/homeproxy-hiddify) | [`a9e3596`](https://github.com/1andrevich/homeproxy-hiddify/commit/a9e359679e08b5642ae66b13dbcf647b382a9edc) | 04.07.2026 |
 | `src/youtubeUnblock/` | [Waujito/youtubeUnblock](https://github.com/Waujito/youtubeUnblock) | [`4a223b0`](https://github.com/Waujito/youtubeUnblock/commit/4a223b03508e564dace57c1a7f3fc6bc2636b8cd) | 08.04.2026 |
@@ -167,7 +167,7 @@
 Сборка с патчами берёт фид с коммита из `BASE` (`sh/WRT-part1.sh`), без
 патчей — с последнего коммита автора.
 
-Патчи сняты с коммита [`0760d1f`](https://github.com/timsaya/openwrt-bandix/commit/0760d1f5b52d1a2317dfd171ab00fe6543a9a0c4) от 27.10.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`e9173f1`](https://github.com/timsaya/openwrt-bandix/commit/e9173f102306a447764b65a2a621bccd524c8c00) от 28.11.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **001. Перезапуск после пересоздания интерфейса, только монитор
   трафика.** bandix подключает свои программы eBPF к интерфейсу один раз,
@@ -608,7 +608,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 ### tachyon 2 — `feeds/tachyon2/` (1)
 
 Вариант `tachyon2`: ветка `main` [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon)
-(2.0.1-rc.18). Это программа на Rust: служба и веб-панель в одном
+(2.0.1). Это программа на Rust: служба и веб-панель в одном
 бинарнике `/usr/bin/tachyon`, без ucode и UCI. Настройки лежат в
 `/etc/tachyon/tachyon.yaml` (прежние `/etc/config/tachyon` и `tachyon.json`
 переносятся туда), панель работает на порту 1680, а в LuCI есть только пункт,
@@ -629,7 +629,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 выключенном входе (строка в собранном `main.js` автора; если автор её
 изменит, пакет собирается без пометки, в журнале — `::notice`).
 
-Патчи сняты с коммита [`15c4d60`](https://github.com/Dushnilin/tachyon/commit/15c4d60884449204101240a56f019c18ec4758d9) от 07.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`f8ed9c7`](https://github.com/Dushnilin/tachyon/commit/f8ed9c7b0af877e3ad6ba623532dc205a5c494ac) от 08.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **002. Настройка «TCP BBR».** Включённая (по умолчанию), она загружала
   `sch_fq` и ставила `net.core.default_qdisc=fq` (`fq_codel` — только если
@@ -968,7 +968,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 Во всех сборках: пакет `luci-app-commands` (Система → Пользовательские
 команды) из фида LuCI выпуска, OpenWrt или ImmortalWrt.
 
-Патчи сняты с коммита [`71822e3`](https://github.com/openwrt/luci/commit/71822e3aced7cdb3f153f9b523eca6e46a14c029) ветки `openwrt-25.12` от 03.12.2026 (файл `BASE`)
+Патчи сняты с коммита [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) ветки `openwrt-25.12` от 05.12.2026 (файл `BASE`)
 и проверены также на `master` OpenWrt и на `openwrt-25.12` и `master`
 ImmortalWrt. Пакет из фида выпуска: галочка `use_base_commit` на него не
 действует, а сверка с исходниками не останавливает сборку — патч, который
@@ -1064,7 +1064,7 @@ ImmortalWrt. Пакет из фида выпуска: галочка `use_base_c
 Во всех сборках: пакет `luci-app-filemanager` (Система → Файловый
 менеджер) из фида LuCI выпуска, OpenWrt или ImmortalWrt.
 
-Патчи сняты с коммита [`e969939`](https://github.com/openwrt/luci/commit/e969939b49167516e219d465df8030d98d443d67) ветки `openwrt-25.12` от 31.10.2026 (файл `BASE`)
+Патчи сняты с коммита [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) ветки `openwrt-25.12` от 05.12.2026 (файл `BASE`)
 и проверены также на `master` OpenWrt и на `openwrt-25.12` и `master`
 ImmortalWrt. В OpenWrt 24.10 код другой, серия не ложится (предупреждение,
 пакет как у автора). Пакет из фида выпуска, как и `luci-app-commands`:
@@ -1166,7 +1166,7 @@ ImmortalWrt. В OpenWrt 24.10 код другой, серия не ложитс�
 Во всех сборках: тема `luci-theme-bootstrap` из фида LuCI выпуска, OpenWrt
 или ImmortalWrt (в `openwrt-25.12` у обоих один и тот же код темы).
 
-Патчи сняты с коммита [`71822e3`](https://github.com/openwrt/luci/commit/71822e3aced7cdb3f153f9b523eca6e46a14c029) ветки `openwrt-25.12` от 03.12.2026 (файл `BASE`).
+Патчи сняты с коммита [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) ветки `openwrt-25.12` от 05.12.2026 (файл `BASE`).
 Это исправления из `master` (`ee0674f`, `6006b34`, `ec33f41`), в ветку
 выпуска они не перенесены. Пакет из фида выпуска, как и
 `luci-app-commands`: `use_base_commit` на него не действует. На `master`
