@@ -102,11 +102,11 @@
 | `feeds/luciappbandix/` | [timsaya/luci-app-bandix](https://github.com/timsaya/luci-app-bandix) | [`108369b`](https://github.com/timsaya/luci-app-bandix/commit/108369b8da05f01296a3ed0210a2ab60809712e5) | 27.10.2026 |
 | `feeds/luciappbandixplus/` | [timsaya/luci-app-bandix-plus](https://github.com/timsaya/luci-app-bandix-plus) | [`c4f002f`](https://github.com/timsaya/luci-app-bandix-plus/commit/c4f002f74f3a0f4aeb79fb5d35f5a7bbd3392a1f) | 21.10.2026 |
 | `feeds/luciappxray/` | [yichya/luci-app-xray](https://github.com/yichya/luci-app-xray) | [`4d5a6fd`](https://github.com/yichya/luci-app-xray/commit/4d5a6fd7fc4d2fbbcd7f70f1319da06b91ec1d56) | 22.09.2026 |
-| `feeds/netshift/` | [yandexru45/netshift](https://github.com/yandexru45/netshift) | [`95cbcc5`](https://github.com/yandexru45/netshift/commit/95cbcc5f259390a2904775ea7c0ea0844e1d3afb) | 30.11.2026 |
-| `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`07d5968`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/07d5968bea8a984a79bb744b8d1540ce3bfafbc1) | 03.12.2026 |
+| `feeds/netshift/` | [yandexru45/netshift](https://github.com/yandexru45/netshift) | [`f9a0cba`](https://github.com/yandexru45/netshift/commit/f9a0cba143d40bfb7e37a72d602a523b8e4705b1) | 08.12.2026 |
+| `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`0c4c3b5`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/0c4c3b516ed78ef3856f115def9ac410660648d1) | 08.12.2026 |
 | `feeds/podkop/` | [itdoginfo/podkop](https://github.com/itdoginfo/podkop) | [`c654bf5`](https://github.com/itdoginfo/podkop/commit/c654bf5da75309754e3fb63b9441981db65fff68) | 24.10.2026 |
 | `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `legacy` | [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) | 03.12.2026 |
-| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`f8ed9c7`](https://github.com/Dushnilin/tachyon/commit/f8ed9c7b0af877e3ad6ba623532dc205a5c494ac) | 08.12.2026 |
+| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`095abe2`](https://github.com/Dushnilin/tachyon/commit/095abe2a3e0ed8d09b83e6c698e2ad0ed8b73193) | 09.12.2026 |
 | `packages/luci-app-commands/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
 | `packages/luci-app-filemanager/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
 | `packages/luci-theme-bootstrap/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
@@ -476,7 +476,7 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 
 Вариант `netshift`, фид [yandexru45/netshift](https://github.com/yandexru45/netshift).
 
-Патчи сняты с коммита [`95cbcc5`](https://github.com/yandexru45/netshift/commit/95cbcc5f259390a2904775ea7c0ea0844e1d3afb) от 30.11.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`f9a0cba`](https://github.com/yandexru45/netshift/commit/f9a0cba143d40bfb7e37a72d602a523b8e4705b1) от 08.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **001. Разбор ссылок.** Правильно читаются логин и пароль socks5 со
   спецсимволами и ссылки VLESS/Trojan с транспортом http (ссылки без
@@ -492,7 +492,7 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 
 Вариант `passwall`, фид [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2).
 
-Патчи сняты с коммита [`07d5968`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/07d5968bea8a984a79bb744b8d1540ce3bfafbc1) от 03.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`0c4c3b5`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/0c4c3b516ed78ef3856f115def9ac410660648d1) от 08.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **001. Соединения после перезапуска.** Пока passwall2 перезапускается,
   правил нет, и новые соединения из сети уходят напрямую. После запуска
@@ -608,7 +608,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 ### tachyon 2 — `feeds/tachyon2/` (1)
 
 Вариант `tachyon2`: ветка `main` [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon)
-(2.0.1). Это программа на Rust: служба и веб-панель в одном
+(2.0.2). Это программа на Rust: служба и веб-панель в одном
 бинарнике `/usr/bin/tachyon`, без ucode и UCI. Настройки лежат в
 `/etc/tachyon/tachyon.yaml` (прежние `/etc/config/tachyon` и `tachyon.json`
 переносятся туда), панель работает на порту 1680, а в LuCI есть только пункт,
@@ -629,7 +629,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 выключенном входе (строка в собранном `main.js` автора; если автор её
 изменит, пакет собирается без пометки, в журнале — `::notice`).
 
-Патчи сняты с коммита [`f8ed9c7`](https://github.com/Dushnilin/tachyon/commit/f8ed9c7b0af877e3ad6ba623532dc205a5c494ac) от 08.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`095abe2`](https://github.com/Dushnilin/tachyon/commit/095abe2a3e0ed8d09b83e6c698e2ad0ed8b73193) от 09.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **002. Настройка «TCP BBR».** Включённая (по умолчанию), она загружала
   `sch_fq` и ставила `net.core.default_qdisc=fq` (`fq_codel` — только если
