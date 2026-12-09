@@ -54,9 +54,8 @@ prerm: с apk (OpenWrt 25.12+) тело Package/forkop/prerm встраивае�
 из 95 проходят 94; installer_owner.sh падает в обоих случаях (сторож по
 времени в среде проверки). Места выше тестами не покрыты.
 
-Перевыпуск: код патча прежний; у автора изменились
-components/updates.uc, diagnostics/runtime.uc и service/lifecycle.uc —
-перенесены строки index и номера строк.
+Перевыпуск: код патча прежний; у автора изменился nft/apply.uc —
+перенесены строка index и номера строк.
 ---
  forkop/Makefile                                    | 12 ++--
  forkop/files/usr/lib/components/action.uc          |  8 ++-
@@ -260,10 +259,10 @@ index 7283c2df..52e04be5 100644
      let base_url = clash_api_url();
      let test_url = latency_test_url();
 diff --git a/forkop/files/usr/lib/nft/apply.uc b/forkop/files/usr/lib/nft/apply.uc
-index e106adad..4ad9c147 100644
+index 84df63b1..8160b9e9 100644
 --- a/forkop/files/usr/lib/nft/apply.uc
 +++ b/forkop/files/usr/lib/nft/apply.uc
-@@ -2583,11 +2583,6 @@ function apply_hostname_key(value) {
+@@ -2636,11 +2636,6 @@ function apply_hostname_key(value) {
      return value;
  }
  
@@ -275,7 +274,7 @@ index e106adad..4ad9c147 100644
  function apply_lease_paths() {
      return [
          "/tmp/dhcp.leases",
-@@ -2650,6 +2645,11 @@ function apply_ips_from_lease_name(name) {
+@@ -2703,6 +2698,11 @@ function apply_ips_from_lease_name(name) {
      return index.name_to_ips[wanted];
  }
  

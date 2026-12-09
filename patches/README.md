@@ -97,13 +97,13 @@
 | `feeds/bandix/` | [timsaya/openwrt-bandix](https://github.com/timsaya/openwrt-bandix) | [`e9173f1`](https://github.com/timsaya/openwrt-bandix/commit/e9173f102306a447764b65a2a621bccd524c8c00) | 28.11.2026 |
 | `feeds/bandixplus/` | [timsaya/openwrt-bandix-plus](https://github.com/timsaya/openwrt-bandix-plus) | [`fba9704`](https://github.com/timsaya/openwrt-bandix-plus/commit/fba9704300f2900451e00a1645e11b1f179204b8) | 21.10.2026 |
 | `feeds/forkop/` | [ushan0v/forkop](https://github.com/ushan0v/forkop) | [`129d303`](https://github.com/ushan0v/forkop/commit/129d303e6cc879e9edc4e13c50b1f37637e69554) | 02.11.2026 |
-| `feeds/forkopmod/` | [Gavr1024/forkop-mod](https://github.com/Gavr1024/forkop-mod) | [`47b721d`](https://github.com/Gavr1024/forkop-mod/commit/47b721d7f334a5ee0bad521b23349c671a5995c8) | 01.12.2026 |
+| `feeds/forkopmod/` | [Gavr1024/forkop-mod](https://github.com/Gavr1024/forkop-mod) | [`47afc15`](https://github.com/Gavr1024/forkop-mod/commit/47afc1534c4f90d13cee2d641df02aafbcff5584) | 09.12.2026 |
 | `feeds/internetdetector/` | [gSpotx2f/luci-app-internet-detector](https://github.com/gSpotx2f/luci-app-internet-detector) | [`9841b91`](https://github.com/gSpotx2f/luci-app-internet-detector/commit/9841b91e434304f2121109c2d2c4fd4b17676ee1) | 02.12.2026 |
 | `feeds/luciappbandix/` | [timsaya/luci-app-bandix](https://github.com/timsaya/luci-app-bandix) | [`108369b`](https://github.com/timsaya/luci-app-bandix/commit/108369b8da05f01296a3ed0210a2ab60809712e5) | 27.10.2026 |
 | `feeds/luciappbandixplus/` | [timsaya/luci-app-bandix-plus](https://github.com/timsaya/luci-app-bandix-plus) | [`c4f002f`](https://github.com/timsaya/luci-app-bandix-plus/commit/c4f002f74f3a0f4aeb79fb5d35f5a7bbd3392a1f) | 21.10.2026 |
 | `feeds/luciappxray/` | [yichya/luci-app-xray](https://github.com/yichya/luci-app-xray) | [`4d5a6fd`](https://github.com/yichya/luci-app-xray/commit/4d5a6fd7fc4d2fbbcd7f70f1319da06b91ec1d56) | 22.09.2026 |
 | `feeds/netshift/` | [yandexru45/netshift](https://github.com/yandexru45/netshift) | [`f9a0cba`](https://github.com/yandexru45/netshift/commit/f9a0cba143d40bfb7e37a72d602a523b8e4705b1) | 08.12.2026 |
-| `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`0c4c3b5`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/0c4c3b516ed78ef3856f115def9ac410660648d1) | 08.12.2026 |
+| `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`bc90b12`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/bc90b12dd2ca54b956b207973cddb75aa1b79def) | 09.12.2026 |
 | `feeds/podkop/` | [itdoginfo/podkop](https://github.com/itdoginfo/podkop) | [`c654bf5`](https://github.com/itdoginfo/podkop/commit/c654bf5da75309754e3fb63b9441981db65fff68) | 24.10.2026 |
 | `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `legacy` | [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) | 03.12.2026 |
 | `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`095abe2`](https://github.com/Dushnilin/tachyon/commit/095abe2a3e0ed8d09b83e6c698e2ad0ed8b73193) | 09.12.2026 |
@@ -247,9 +247,9 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 
 ### forkop-mod — `feeds/forkopmod/` (2)
 
-Вариант `forkop-mod`, фид [Gavr1024/forkop-mod](https://github.com/Gavr1024/forkop-mod) (1.0.19).
+Вариант `forkop-mod`, фид [Gavr1024/forkop-mod](https://github.com/Gavr1024/forkop-mod) (1.0.20).
 
-Патчи сняты с коммита [`47b721d`](https://github.com/Gavr1024/forkop-mod/commit/47b721d7f334a5ee0bad521b23349c671a5995c8) от 01.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`47afc15`](https://github.com/Gavr1024/forkop-mod/commit/47afc1534c4f90d13cee2d641df02aafbcff5584) от 09.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **001. Ошибки «left-hand side is not a function» и удаление через
   apk.** В 14 местах функции перенесены выше места, где их вызывают
@@ -492,7 +492,7 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 
 Вариант `passwall`, фид [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2).
 
-Патчи сняты с коммита [`0c4c3b5`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/0c4c3b516ed78ef3856f115def9ac410660648d1) от 08.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`bc90b12`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/bc90b12dd2ca54b956b207973cddb75aa1b79def) от 09.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **001. Соединения после перезапуска.** Пока passwall2 перезапускается,
   правил нет, и новые соединения из сети уходят напрямую. После запуска
