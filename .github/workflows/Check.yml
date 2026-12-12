@@ -5,9 +5,6 @@ name: Check
 on:
   push:
     branches: [main]
-  #schedule:
-    # Раз в сутки. Время — UTC.
-    #- cron: '47 3 * * *'
   workflow_dispatch:
 
 permissions:
@@ -68,7 +65,7 @@ jobs:
     - name: Telegram notification
       id: notify
       if: ${{ !cancelled() }}
-      # Вручную — всегда; по расписанию — если итог изменился; после загрузки — если есть ошибки или их больше нет.
+      # Вручную — всегда; после загрузки — если есть ошибки или их больше нет.
       env:
         TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
         TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -89,7 +86,6 @@ jobs:
         SEND=0
         case "$EVENT" in
           workflow_dispatch) SEND=1 ;;
-          schedule) [ "$HASH" = "$PREV_HASH" ] || SEND=1 ;;
           *) if [ "$NE" -gt 0 ] || { [ "${PREV_ERR:-0}" -gt 0 ] && [ "$HASH" != "$PREV_HASH" ]; }; then SEND=1; fi ;;
         esac
         echo "Ошибок: $NE, предупреждений: $NW; уведомление: $([ "$SEND" = 1 ] && echo да || echo нет)"
@@ -101,7 +97,6 @@ jobs:
 
         case "$EVENT" in
           push) WHEN="после загрузки файлов" ;;
-          schedule) WHEN="ежедневная" ;;
           *) WHEN="запуск вручную" ;;
         esac
         {
