@@ -5,9 +5,9 @@ name: Check
 on:
   push:
     branches: [main]
-  schedule:
+  #schedule:
     # Раз в сутки. Время — UTC.
-    - cron: '47 3 * * *'
+    #- cron: '47 3 * * *'
   workflow_dispatch:
 
 permissions:
