@@ -102,7 +102,7 @@
 | `feeds/luciappbandix/` | [timsaya/luci-app-bandix](https://github.com/timsaya/luci-app-bandix) | [`108369b`](https://github.com/timsaya/luci-app-bandix/commit/108369b8da05f01296a3ed0210a2ab60809712e5) | 27.10.2026 |
 | `feeds/luciappbandixplus/` | [timsaya/luci-app-bandix-plus](https://github.com/timsaya/luci-app-bandix-plus) | [`c4f002f`](https://github.com/timsaya/luci-app-bandix-plus/commit/c4f002f74f3a0f4aeb79fb5d35f5a7bbd3392a1f) | 21.10.2026 |
 | `feeds/luciappxray/` | [yichya/luci-app-xray](https://github.com/yichya/luci-app-xray) | [`4d5a6fd`](https://github.com/yichya/luci-app-xray/commit/4d5a6fd7fc4d2fbbcd7f70f1319da06b91ec1d56) | 22.09.2026 |
-| `feeds/netshift/` | [yandexru45/netshift](https://github.com/yandexru45/netshift) | [`f9a0cba`](https://github.com/yandexru45/netshift/commit/f9a0cba143d40bfb7e37a72d602a523b8e4705b1) | 08.12.2026 |
+| `feeds/netshift/` | [yandexru45/netshift](https://github.com/yandexru45/netshift) | [`0a0f761`](https://github.com/yandexru45/netshift/commit/0a0f761ad918fb60a2a6af1dafed588f7621c77b) | 12.12.2026 |
 | `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`bc90b12`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/bc90b12dd2ca54b956b207973cddb75aa1b79def) | 09.12.2026 |
 | `feeds/podkop/` | [itdoginfo/podkop](https://github.com/itdoginfo/podkop) | [`c654bf5`](https://github.com/itdoginfo/podkop/commit/c654bf5da75309754e3fb63b9441981db65fff68) | 24.10.2026 |
 | `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `legacy` | [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) | 03.12.2026 |
@@ -474,15 +474,14 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 
 ### netshift — `feeds/netshift/` (2)
 
-Вариант `netshift`, фид [yandexru45/netshift](https://github.com/yandexru45/netshift).
+Вариант `netshift`, фид [yandexru45/netshift](https://github.com/yandexru45/netshift) (0.9.13).
 
-Патчи сняты с коммита [`f9a0cba`](https://github.com/yandexru45/netshift/commit/f9a0cba143d40bfb7e37a72d602a523b8e4705b1) от 08.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`0a0f761`](https://github.com/yandexru45/netshift/commit/0a0f761ad918fb60a2a6af1dafed588f7621c77b) от 12.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **001. Разбор ссылок.** Правильно читаются логин и пароль socks5 со
-  спецсимволами и ссылки VLESS/Trojan с транспортом http (ссылки без
-  поля security автор с 16.10.2026 читает сам). Исправлен синтаксис для jq 1.7 (OpenWrt 24.10): без этого там не
-  работали подписки и TLS (в версии патча до 18.10.2026 при переносе пропала
-  скобка, и TLS не собирался ни на какой версии jq — исправлено). *Всегда.*
+  спецсимволами и ссылки VLESS/Trojan с транспортом http. Ссылки без
+  поля security и синтаксис для jq 1.7 (OpenWrt 24.10) автор исправил
+  сам, эти части из патча убраны. *Всегда.*
 - **002. DNS-исправления.** Подменные адреса FakeIP выдаются только на
   обычные запросы адреса (A/AAAA), остальные запросы (SRV, PTR, TXT, MX)
   получают настоящий ответ, а не тишину. Диагностика правильно

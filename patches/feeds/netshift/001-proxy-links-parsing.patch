@@ -2,7 +2,7 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 4 Oct 2026 19:17:57 +0000
 Subject: [PATCH 1/2] netshift: proxy links - socks5 credentials, http
- transport, jq 1.7 syntax
+ transport
 
 - socks5: user and password were split AFTER percent-decoding, so an
   escaped ':' moved into the wrong field ('us%3Aer:p%3Aass' became user
@@ -10,25 +10,20 @@ Subject: [PATCH 1/2] netshift: proxy links - socks5 credentials, http
   each half.
 - VLESS/Trojan "type=http" (h2): sing-box supports it, but netshift
   skips such links as an unknown transport. Reuses the VMess HTTP helper.
-- jq 1.7 (OpenWrt 24.10) syntax, which netshift claims to support:
-  * sing_box_cm_set_tls_for_outbound: "+" in the reality object value
-    (reality_mlkem) is a syntax error before jq 1.8 - no
-    TLS/Reality/Hysteria2 outbound could be built on 24.10;
-  * subscription batch: "reduce ... (...) as $resolved" needs
-    parentheses before jq 1.8 - every subscription failed on 24.10.
-  Both only add parentheses; output is identical on jq 1.8.
 
-The empty "security" (no TLS, as in Xray) is handled by the author and
-is no longer part of this patch.
+The empty "security" (no TLS, as in Xray) and the jq 1.7 syntax of the
+TLS/Reality object and the subscription batch are handled by the author
+(0.9.13) and are no longer part of this patch.
 
-Checked: all 287 jq programs of the backend (sh files) compile on jq 1.7
-and 1.8.1 with the patch; without it the TLS program and the
-subscription batch fail on jq 1.7. Link parsing was checked in busybox
-ash with both jq versions and `sing-box check`; the subscription program
-gives byte-identical output on jq 1.7 and 1.8.
+Checked on 0.9.13 in busybox ash with jq 1.7 and 1.8.1 through
+sing_box_cf_add_proxy_outbound: socks5 with '%3A' in the user and the
+password, with '%40' and without credentials; VLESS type=http and Trojan
+type=h2 become an http transport (before: no outbound); "sing-box check"
+passes. All 287 jq programs of the backend (sh files) compile on jq 1.7
+and 1.8.1 with the patch.
 ---
 diff --git a/netshift/files/usr/lib/sing_box_config_facade.sh b/netshift/files/usr/lib/sing_box_config_facade.sh
-index 9f0347da..99a9f670 100644
+index 3a27c6de..3c18755f 100644
 --- a/netshift/files/usr/lib/sing_box_config_facade.sh
 +++ b/netshift/files/usr/lib/sing_box_config_facade.sh
 @@ -159,10 +159,14 @@ sing_box_cf_add_proxy_outbound() {
@@ -49,7 +44,7 @@ index 9f0347da..99a9f670 100644
              fi
          fi
          config="$(sing_box_cm_add_socks_outbound \
-@@ -810,6 +814,17 @@ _add_outbound_transport() {
+@@ -907,6 +911,17 @@ _add_outbound_transport() {
              sing_box_cm_set_httpupgrade_transport_for_outbound "$config" "$outbound_tag" "$httpupgrade_path" "$httpupgrade_host"
          )
          ;;
@@ -67,50 +62,6 @@ index 9f0347da..99a9f670 100644
      xhttp | splithttp)
          # `splithttp` is the pre-rename name of the `xhttp` transport (sing-box
          # renamed it). Accept it as an alias and normalize to xhttp downstream:
-@@ -1170,7 +1185,10 @@ sing_box_cf_prepare_subscription_batch() {
-           ] as $kept
-         # Assign unique tags using a deterministic dedup pass. $state.used is a
-         # set (object) of tags already taken, seeded with the existing config tags.
--        | reduce range(0; ($kept | length)) as $i (
-+        # reduce is parenthesized before "as": jq 1.7 (OpenWrt 24.10) rejects
-+        # "reduce ... (...) as $x" with a syntax error, which broke every
-+        # subscription there.
-+        | (reduce range(0; ($kept | length)) as $i (
-             {used: ($existing | map({(.): true}) | add // {}), out: []};
-             . as $state
-             | $kept[$i] as $entry
-@@ -1217,7 +1235,7 @@ sing_box_cf_prepare_subscription_batch() {
-                       else . end
-                 )
-               }]
--          ) as $resolved
-+          )) as $resolved
-         | {
-             outbounds: [$resolved.out[].outbound],
-             tags: [$resolved.out[].tag],
-diff --git a/netshift/files/usr/lib/sing_box_config_manager.sh b/netshift/files/usr/lib/sing_box_config_manager.sh
-index 25a7984b..4e5789ff 100644
---- a/netshift/files/usr/lib/sing_box_config_manager.sh
-+++ b/netshift/files/usr/lib/sing_box_config_manager.sh
-@@ -1530,14 +1530,16 @@ sing_box_cm_set_tls_for_outbound() {
-                             }
-                         } else {} end)
-                         + (if $reality_public_key != "" then {
--                            reality: {
-+                            # Parenthesized: jq 1.7 (OpenWrt 24.10) does not
-+                            # accept a bare "+" in an object value.
-+                            reality: ({
-                                 enabled: true,
-                                 public_key: $reality_public_key,
-                                 short_id: $reality_short_id
-                             }
-                             + (if $reality_mlkem == "true" then {support_x25519mlkem768: true}
-                                elif $reality_mlkem == "false" then {support_x25519mlkem768: false}
--                               else {} end)
-+                               else {} end))
-                         } else {} end)
-                     )
-                 }
 -- 
 2.43.0
 
