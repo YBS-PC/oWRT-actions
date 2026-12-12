@@ -283,7 +283,7 @@ index de350bc..3648b87 100644
  	o.value('', _('none'));
  	o.value('packetaddr', _('packet addr (v2ray-core v5+)'));
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 4cabea1..b1a3878 100755
+index e86b633..aea8798 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -14,7 +14,7 @@ import { cursor } from 'uci';
@@ -561,7 +561,7 @@ index 4cabea1..b1a3878 100755
  			type: node.transport,
  			host: node.http_host || node.httpupgrade_host,
  			path: node.http_path || node.ws_path,
-@@ -1250,6 +1500,12 @@ const known_outbounds = [ 'block', 'direct', 'urltest',
+@@ -1363,6 +1613,12 @@ const known_outbounds = [ 'block', 'direct', 'fallback', 'urltest',
  	'socks', 'ssh', 'trojan', 'tuic', 'vless', 'vmess' ];
  const known_transports = [ 'grpc', 'http', 'httpupgrade', 'quic', 'ws' ];
  
@@ -621,7 +621,7 @@ index f964ba9..222d579 100644
 +};
 +/* Core features end */
 diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
-index 848f980..278ecdf 100755
+index 5e99ea6..2346f2c 100755
 --- a/root/etc/homeproxy/scripts/update_subscriptions.uc
 +++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
 @@ -72,17 +72,24 @@ const sing_features = ubus.call('luci.homeproxy', 'singbox_get_features', {}) ||

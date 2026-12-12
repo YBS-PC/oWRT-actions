@@ -1,0 +1,591 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 12:00:00 +0000
+Subject: [PATCH] feat(client): Fallback group for the main node and routing
+ nodes
+Requires: 013-missing-node-references 015-foreign-settings
+
+Besides URLTest (the fastest node) the main node and a routing node can
+be a Fallback group: nodes in order of priority, the first one that
+connects is used.
+
+- With a core that has the fallback outbound group (sing-box-extended)
+  it is that group. A node that fails to connect is skipped for
+  blacklist_timeout ("Skip a failed node for", 60 s by default) and the
+  connection goes on through the next one; after that time new
+  connections try the first node again. The group sees connection
+  failures only: a server that accepts the connection and passes no
+  traffic is not noticed (URLTest is for that).
+- The official sing-box has no such group, and the build tags do not
+  tell: the generator asks the core with "sing-box check" of a small
+  config, once per binary (size and mtime, cached in /var/run). Without
+  it the group becomes a URLTest group with the same members in the same
+  order and tolerance 50000: it takes the first one that passes the test
+  and keeps it until it fails, then the next one in order; it does not
+  go back to the first one by itself. The log says so.
+- Main node: "Fallback" with a list of nodes. Its item "URLTest" is the
+  URLTest group of the URLTest nodes, interval and tolerance fields
+  (shown for Fallback too), e.g. a node with a URLTest group of the
+  others behind it. Main UDP node "Same as main node" uses the group.
+- Routing node: "Fallback" with a list of nodes and other enabled
+  routing nodes (single nodes, URLTest or Fallback ones). Routing rules,
+  the default outbound and DNS servers pick it as any routing node, and
+  several routing nodes can be Fallback (homeproxy.js), as with URLTest.
+  A loop through Fallback lists and upstream outbounds is refused in the
+  form ("Recursive outbound detected!").
+- A node that is gone, a routing node that is off or gone and a node
+  type this homeproxy does not know are left out of the group with a log
+  line, as URLTest leaves out gone nodes (patches 013 and 015); with
+  none left the group blocks.
+- Subscription update: a Fallback main node is gone only when no item of
+  its list is left. Before, "fallback" was taken for a node name and the
+  main node was switched to the first node.
+- The URLTest tolerance fields take at most 50000: sing-box sums delay
+  and tolerance as uint16, so 65535 wraps around and the group takes the
+  last node instead of the first one (seen live).
+- Russian translation of the new strings.
+
+Without Fallback the generated configuration is byte-identical to before
+(main node, main URLTest, custom routing with URLTest; sing-box 1.14.9
+and 1.14.6-extended-2.7.4).
+
+Checked: the generator with 13 configurations (main node and routing
+nodes, the URLTest item, gone and repeated items, a disabled routing
+node, nesting, a routing node with a Fallback upstream, an unknown node
+type, a routing rule) on both cores, "sing-box check" passes; the gone
+check of the subscription update, 8 cases; the loop check and the
+depends patterns of the form in node. Live, two local upstreams, the
+first one stopped and started again: fallback - the first one while it
+works, the next one without a failed request while it is down, the
+first one again after the skip time; the URLTest replacement - the first
+one, one failed request, then the next one, kept after the first one is
+back.
+---
+ htdocs/luci-static/resources/homeproxy.js     |   2 +-
+ .../resources/view/homeproxy/client.js        | 117 ++++++++++++++--
+ po/ru/homeproxy.po                            |  67 +++++++++
+ root/etc/homeproxy/scripts/generate_client.uc | 131 ++++++++++++++++--
+ .../homeproxy/scripts/update_subscriptions.uc |  15 +-
+ 5 files changed, 311 insertions(+), 21 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/homeproxy.js b/htdocs/luci-static/resources/homeproxy.js
+index 369b3a4..1b10551 100644
+--- a/htdocs/luci-static/resources/homeproxy.js
++++ b/htdocs/luci-static/resources/homeproxy.js
+@@ -304,7 +304,7 @@ return baseclass.extend({
+ 		if (section_id) {
+ 			if (!value)
+ 				return _('Expecting: %s').format(_('non-empty value'));
+-			if (ucioption === 'node' && value === 'urltest')
++			if (ucioption === 'node' && (value === 'urltest' || value === 'fallback'))
+ 				return true;
+ 
+ 			let duplicate = false;
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 46aaac9..645f4f1 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -98,6 +98,35 @@ return view.extend({
+ 					String.format('[%s]', nodeaddr) : nodeaddr) + ':' + nodeport));
+ 		});
+ 
++		/* Fallback group: the fallback type of sing-box-extended, a URLTest
++		 * group in the same order with another core (see generate_client.uc) */
++		let fallback_help = _('A node is left only when connecting through it fails: a server that accepts the connection but passes no traffic is not noticed. After the skip time new connections try the first node again.') + '<br/>' +
++			_('Needs a core with the fallback group (sing-box-extended). With another core a URLTest group with these nodes in this order is used: it keeps the node in use until that one fails and does not return to the first one by itself.');
++
++		/* A routing node that leads back to start_id through Fallback nodes
++		 * and upstream outbounds */
++		let routing_loop = function(start_id, next_ids) {
++			let seen = {}, stack = [...next_ids];
++			while (stack.length) {
++				let id = stack.pop();
++				if (id === start_id)
++					return true;
++				if (seen[id])
++					continue;
++				seen[id] = true;
++
++				let res = uci.get(data[0], id);
++				if (res?.['.type'] !== 'routing_node')
++					continue;
++				if (res.node === 'fallback')
++					stack.push(...L.toArray(res.fallback_nodes));
++				if (res.outbound)
++					stack.push(res.outbound);
++			}
++
++			return false;
++		};
++
+ 		m = new form.Map('homeproxy', _('HomeProxy'),
+ 			_('The modern ImmortalWrt proxy platform for ARM64/AMD64.'));
+ 
+@@ -122,17 +151,42 @@ return view.extend({
+ 		o = s.taboption('routing', form.ListValue, 'main_node', _('Main node'));
+ 		o.value('nil', _('Disable'));
+ 		o.value('urltest', _('URLTest'));
++		o.value('fallback', _('Fallback'));
+ 		for (let i in proxy_nodes)
+ 			o.value(i, proxy_nodes[i]);
+ 		o.default = 'nil';
+ 		o.depends({'routing_mode': 'custom', '!reverse': true});
+ 		o.rmempty = false;
+ 
++		o = s.taboption('routing', hp.CBIStaticList, 'main_fallback_nodes', _('Fallback nodes'),
++			_('Nodes in order of priority: the first one that connects is used.') + '<br/>' +
++			_('URLTest: the URLTest group of the nodes below, e.g. as the last item.') + '<br/>' +
++			fallback_help);
++		o.value('urltest', _('URLTest'));
++		for (let i in proxy_nodes)
++			o.value(i, proxy_nodes[i]);
++		o.depends('main_node', 'fallback');
++		o.validate = function(section_id) {
++			let value = this.section.formvalue(section_id, 'main_fallback_nodes');
++			if (section_id && !value.length)
++				return _('Expecting: %s').format(_('non-empty value'));
++
++			return true;
++		}
++		o.rmempty = false;
++
++		o = s.taboption('routing', form.Value, 'main_fallback_blacklist_timeout', _('Skip a failed node for'),
++			_('In seconds. During this time the node is tried only when the next ones fail too.'));
++		o.datatype = 'uinteger';
++		o.placeholder = '60';
++		o.depends('main_node', 'fallback');
++
+ 		o = s.taboption('routing', hp.CBIStaticList, 'main_urltest_nodes', _('URLTest nodes'),
+ 			_('List of nodes to test.'));
+ 		for (let i in proxy_nodes)
+ 			o.value(i, proxy_nodes[i]);
+ 		o.depends('main_node', 'urltest');
++		o.depends('main_node', 'fallback');
+ 		o.rmempty = false;
+ 
+ 		o = s.taboption('routing', form.Value, 'main_urltest_interval', _('Test interval'),
+@@ -140,12 +194,15 @@ return view.extend({
+ 		o.datatype = 'uinteger';
+ 		o.placeholder = '180';
+ 		o.depends('main_node', 'urltest');
++		o.depends('main_node', 'fallback');
+ 
+ 		o = s.taboption('routing', form.Value, 'main_urltest_tolerance', _('Test tolerance'),
+-			_('The test tolerance in milliseconds.'));
+-		o.datatype = 'uinteger';
++			_('The test tolerance in milliseconds.') + '<br/>' +
++			_('Up to 50000: sing-box adds it to the delay in 16 bits, larger values wrap around.'));
++		o.datatype = 'range(0,50000)';
+ 		o.placeholder = '50';
+ 		o.depends('main_node', 'urltest');
++		o.depends('main_node', 'fallback');
+ 
+ 		o = s.taboption('routing', form.ListValue, 'main_udp_node', _('Main UDP node'));
+ 		o.value('nil', _('Disable'));
+@@ -171,8 +228,9 @@ return view.extend({
+ 		o.depends('main_udp_node', 'urltest');
+ 
+ 		o = s.taboption('routing', form.Value, 'main_udp_urltest_tolerance', _('Test tolerance'),
+-			_('The test tolerance in milliseconds.'));
+-		o.datatype = 'uinteger';
++			_('The test tolerance in milliseconds.') + '<br/>' +
++			_('Up to 50000: sing-box adds it to the delay in 16 bits, larger values wrap around.'));
++		o.datatype = 'range(0,50000)';
+ 		o.placeholder = '50';
+ 		o.depends('main_udp_node', 'urltest');
+ 
+@@ -454,6 +512,7 @@ return view.extend({
+ 		so = ss.option(form.ListValue, 'node', _('Node'),
+ 			_('Outbound node'));
+ 		so.value('urltest', _('URLTest'));
++		so.value('fallback', _('Fallback'));
+ 		for (let i in proxy_nodes)
+ 			so.value(i, proxy_nodes[i]);
+ 		so.validate = L.bind(hp.validateUniqueValue, this, data[0], 'routing_node', 'node');
+@@ -475,21 +534,21 @@ return view.extend({
+ 
+ 			return this.super('load', section_id);
+ 		}
+-		so.depends({'node': 'urltest', '!reverse': true});
++		so.depends({'node': /^(?!(urltest|fallback)$)./});
+ 		so.modalonly = true;
+ 
+ 		so = ss.option(form.ListValue, 'domain_strategy', _('Domain strategy'),
+ 			_('The domain strategy for resolving the domain name in the address.'));
+ 		for (let i in hp.dns_strategy)
+ 			so.value(i, hp.dns_strategy[i]);
+-		so.depends({'node': 'urltest', '!reverse': true});
++		so.depends({'node': /^(?!(urltest|fallback)$)./});
+ 		so.modalonly = true;
+ 
+ 		so = ss.option(widgets.DeviceSelect, 'bind_interface', _('Bind interface'),
+ 			_('The network interface to bind to.'));
+ 		so.multiple = false;
+ 		so.noaliases = true;
+-		so.depends({'outbound': '', 'node': /^((?!urltest$).)+$/});
++		so.depends({'outbound': '', 'node': /^(?!(urltest|fallback)$)./});
+ 		so.modalonly = true;
+ 
+ 		so = ss.option(form.ListValue, 'outbound', _('Outbound'),
+@@ -519,13 +578,15 @@ return view.extend({
+ 							conflict = true;
+ 					}
+ 				});
++				if (routing_loop(section_id, [value]))
++					conflict = true;
+ 				if (conflict)
+ 					return _('Recursive outbound detected!');
+ 			}
+ 
+ 			return true;
+ 		}
+-		so.depends({'node': 'urltest', '!reverse': true});
++		so.depends({'node': /^(?!(urltest|fallback)$)./});
+ 		so.editable = true;
+ 
+ 		so = ss.option(hp.CBIStaticList, 'urltest_nodes', _('URLTest nodes'),
+@@ -579,8 +640,9 @@ return view.extend({
+ 		so.modalonly = true;
+ 
+ 		so = ss.option(form.Value, 'urltest_tolerance', _('Test tolerance'),
+-			_('The test tolerance in milliseconds.'));
+-		so.datatype = 'uinteger';
++			_('The test tolerance in milliseconds.') + '<br/>' +
++			_('Up to 50000: sing-box adds it to the delay in 16 bits, larger values wrap around.'));
++		so.datatype = 'range(0,50000)';
+ 		so.placeholder = '50';
+ 		so.depends('node', 'urltest');
+ 		so.modalonly = true;
+@@ -596,6 +658,41 @@ return view.extend({
+ 			_('Interrupt existing connections when the selected outbound has changed.'));
+ 		so.depends('node', 'urltest');
+ 		so.modalonly = true;
++
++		so = ss.option(hp.CBIStaticList, 'fallback_nodes', _('Fallback nodes'),
++			_('Nodes and routing nodes (e.g. a URLTest one) in order of priority: the first one that connects is used.') + '<br/>' +
++			fallback_help);
++		so.load = function(section_id) {
++			delete this.keylist;
++			delete this.vallist;
++
++			uci.sections(data[0], 'routing_node', (res) => {
++				if (res['.name'] !== section_id && res.enabled === '1')
++					this.value(res['.name'], String.format('[%s] %s', _('Routing node'), res.label || res['.name']));
++			});
++			for (let i in proxy_nodes)
++				this.value(i, proxy_nodes[i]);
++
++			return this.super('load', section_id);
++		}
++		so.depends('node', 'fallback');
++		so.validate = function(section_id) {
++			let value = this.section.formvalue(section_id, 'fallback_nodes');
++			if (section_id && !value.length)
++				return _('Expecting: %s').format(_('non-empty value'));
++			if (section_id && routing_loop(section_id, value))
++				return _('Recursive outbound detected!');
++
++			return true;
++		}
++		so.modalonly = true;
++
++		so = ss.option(form.Value, 'fallback_blacklist_timeout', _('Skip a failed node for'),
++			_('In seconds. During this time the node is tried only when the next ones fail too.'));
++		so.datatype = 'uinteger';
++		so.placeholder = '60';
++		so.depends('node', 'fallback');
++		so.modalonly = true;
+ 		/* Routing nodes end */
+ 
+ 		/* Routing rules start */
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 8225866..e376105 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3350,3 +3350,70 @@ msgstr "Спрашиваются в этом порядке, после DNS-се
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "a DNS server from the list"
+ msgstr "DNS-сервер из списка"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Fallback"
++msgstr "Fallback"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Fallback nodes"
++msgstr "Узлы Fallback"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Nodes in order of priority: the first one that connects is used."
++msgstr ""
++"Узлы в порядке приоритета: используется первый, через который удалось "
++"подключиться."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"Nodes and routing nodes (e.g. a URLTest one) in order of priority: the first "
++"one that connects is used."
++msgstr ""
++"Узлы и узлы маршрутизации (например, URLTest) в порядке приоритета: "
++"используется первый, через который удалось подключиться."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "URLTest: the URLTest group of the nodes below, e.g. as the last item."
++msgstr "URLTest — группа URLTest из узлов ниже, например последним пунктом."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"A node is left only when connecting through it fails: a server that accepts "
++"the connection but passes no traffic is not noticed. After the skip time new "
++"connections try the first node again."
++msgstr ""
++"На следующий узел группа переходит, только если через текущий не удалось "
++"подключиться: сервер, который принимает подключение, но не пропускает "
++"трафик, она не замечает. После времени пропуска новые подключения снова идут "
++"через первый узел."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"Needs a core with the fallback group (sing-box-extended). With another core a "
++"URLTest group with these nodes in this order is used: it keeps the node in "
++"use until that one fails and does not return to the first one by itself."
++msgstr ""
++"Нужно ядро с группой fallback (sing-box-extended). С другим ядром "
++"используется группа URLTest из этих узлов в этом порядке: она держит текущий "
++"узел, пока он не откажет, и сама к первому не возвращается."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Skip a failed node for"
++msgstr "Пропускать отказавший узел"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"In seconds. During this time the node is tried only when the next ones fail "
++"too."
++msgstr ""
++"В секундах. Всё это время через узел подключаются, только если не удалось "
++"подключиться и через следующие."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"Up to 50000: sing-box adds it to the delay in 16 bits, larger values wrap "
++"around."
++msgstr ""
++"Не больше 50000: sing-box складывает его с задержкой в 16-битном числе, "
++"большие значения переполняются."
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 4cabea1..e86b633 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -7,7 +7,7 @@
+ 
+ 'use strict';
+ 
+-import { popen, readfile, unlink, writefile } from 'fs';
++import { popen, readfile, stat, unlink, writefile } from 'fs';
+ import { isnan } from 'math';
+ import { connect } from 'ubus';
+ import { cursor } from 'uci';
+@@ -440,7 +440,7 @@ function get_outbound(cfg) {
+ 			const node = uci.get(uciconfig, cfg, 'node');
+ 			if (isEmpty(node))
+ 				die(sprintf("%s's node is missing, please check your configuration.", cfg));
+-			else if (node === 'urltest')
++			else if (node === 'urltest' || node === 'fallback')
+ 				return 'cfg-' + cfg + '-out';
+ 			else
+ 				return 'cfg-' + node + '-out';
+@@ -910,11 +910,105 @@ function urltest_outbound(tag, nodes, user, options) {
+ 	});
+ }
+ 
++/* The fallback group of sing-box-extended: its outbounds are tried in order
++ * and the first one that connects is used; one that fails is skipped for
++ * blacklist_timeout. The official sing-box has no such group, and the build
++ * tags do not tell: the core is asked with a check of a small config, once
++ * per binary (its size and mtime). */
++let has_fallback;
++function core_has_fallback() {
++	if (has_fallback != null)
++		return has_fallback;
++
++	const bin = '/usr/bin/sing-box', cache = '/var/run/homeproxy-fallback.probe';
++	const st = stat(bin);
++	if (!st)
++		return (has_fallback = false);
++
++	const key = `${st.size}-${st.mtime}`;
++	const cached = split(trim(readfile(cache) || ''), ' ');
++	if (cached[0] === key)
++		return (has_fallback = (cached[1] === '1'));
++
++	const probe = '/var/run/homeproxy-fallback-probe.json';
++	writefile(probe, '{"outbounds":[{"type":"direct","tag":"probe-direct"},' +
++		'{"type":"fallback","tag":"probe","outbounds":["probe-direct"]}]}\n');
++	has_fallback = (system(`${bin} check -c ${probe} >/dev/null 2>&1`) === 0);
++	unlink(probe);
++	writefile(cache, `${key} ${has_fallback ? 1 : 0}\n`);
++
++	return has_fallback;
++}
++
++/* With another core the group becomes a URLTest group with the same
++ * outbounds in the same order and a tolerance no delay can beat: it takes
++ * the first one that passes the test and keeps it until it fails, then the
++ * next one in order; it does not return to the first one by itself, and the
++ * connection that finds the node down fails. Delay and tolerance are uint16
++ * and summed: 65535 wraps around and picks the last node. A test gives up
++ * after 15 s, so 50000 stays below the limit. */
++function fallback_outbound(tag, members, user, blacklist_timeout) {
++	members = uniq(members);
++	if (!length(members)) {
++		node_missing(user, 'no existing nodes, its traffic is blocked');
++		if (!(tag in missing_tags)) {
++			push(missing_tags, tag);
++			push(config.outbounds, { type: 'block', tag: tag });
++		}
++		return;
++	}
++
++	if (core_has_fallback())
++		push(config.outbounds, {
++			type: 'fallback',
++			tag: tag,
++			outbounds: members,
++			blacklist_timeout: blacklist_timeout
++		});
++	else {
++		foreign_warn(user, 'the core has no fallback group, a URLTest group with the nodes in this order is used');
++		push(config.outbounds, {
++			type: 'urltest',
++			tag: tag,
++			outbounds: members,
++			tolerance: 50000
++		});
++	}
++}
++
+ /* Main outbounds */
+ if (!isEmpty(main_node)) {
+ 	let urltest_nodes = [];
+ 
+-	if (main_node === 'urltest') {
++	if (main_node === 'fallback') {
++		/* Nodes in order; "urltest" is the URLTest group of main_urltest_nodes */
++		let members = [];
++		for (let k in uci.get(uciconfig, ucimain, 'main_fallback_nodes') || []) {
++			if (k === 'urltest') {
++				if ('main-urltest-out' in members)
++					continue;
++
++				const main_urltest_nodes = existing_nodes(uci.get(uciconfig, ucimain, 'main_urltest_nodes'), 'Main Fallback URLTest');
++				const main_urltest_interval = uci.get(uciconfig, ucimain, 'main_urltest_interval');
++				const main_urltest_tolerance = uci.get(uciconfig, ucimain, 'main_urltest_tolerance');
++
++				urltest_outbound('main-urltest-out', main_urltest_nodes, 'Main Fallback URLTest', {
++					interval: strToTime(main_urltest_interval),
++					tolerance: strToInt(main_urltest_tolerance),
++					idle_timeout: (strToInt(main_urltest_interval) > 1800) ? `${main_urltest_interval * 2}s` : null,
++				});
++				push(members, 'main-urltest-out');
++				urltest_nodes = [...urltest_nodes, ...filter(main_urltest_nodes, (l) => !~index(urltest_nodes, l))];
++			} else if (length(existing_nodes([k], 'Main Fallback'))) {
++				push(members, `cfg-${k}-out`);
++				if (!~index(urltest_nodes, k))
++					push(urltest_nodes, k);
++			}
++		}
++
++		fallback_outbound('main-out', members, 'Main Fallback',
++			strToTime(uci.get(uciconfig, ucimain, 'main_fallback_blacklist_timeout')));
++	} else if (main_node === 'urltest') {
+ 		const main_urltest_nodes = existing_nodes(uci.get(uciconfig, ucimain, 'main_urltest_nodes'), 'Main URLTest');
+ 		const main_urltest_interval = uci.get(uciconfig, ucimain, 'main_urltest_interval');
+ 		const main_urltest_tolerance = uci.get(uciconfig, ucimain, 'main_urltest_tolerance');
+@@ -992,6 +1086,25 @@ if (!isEmpty(main_node)) {
+ 				interrupt_exist_connections: strToBool(cfg.urltest_interrupt_exist_connections)
+ 			});
+ 			urltest_nodes = [...urltest_nodes, ...filter(existing_urltest_nodes, (l) => !~index(urltest_nodes, l))];
++		} else if (cfg.node === 'fallback') {
++			/* Members: nodes and other enabled routing nodes, in order */
++			const user = `Routing node "${cfg.label || cfg['.name']}"`;
++			let members = [];
++			for (let k in cfg.fallback_nodes || []) {
++				const k_type = uci.get(uciconfig, k);
++				if (k_type === ucinode) {
++					push(members, `cfg-${k}-out`);
++					if (!~index(urltest_nodes, k))
++						push(urltest_nodes, k);
++				} else if (k_type === uciroutingnode && k !== cfg['.name'] &&
++				           uci.get(uciconfig, k, 'enabled') === '1' && !isEmpty(uci.get(uciconfig, k, 'node')))
++					push(members, get_outbound(k));
++				else
++					node_missing(user, `"${k}" is not a node or an enabled routing node and is left out`);
++			}
++
++			fallback_outbound('cfg-' + cfg['.name'] + '-out', members, user,
++				strToTime(cfg.fallback_blacklist_timeout));
+ 		} else {
+ 			const outbound = uci.get_all(uciconfig, cfg.node) || {};
+ 			if (outbound['.type'] !== 'node') {
+@@ -1245,7 +1358,7 @@ if (clash_api_controller) {
+  * and naive of Re:HomeProxy, xhttp of a build with sing-box-extended)
+  * becomes a block outbound: its traffic is dropped, never sent direct, and
+  * the other nodes keep working */
+-const known_outbounds = [ 'block', 'direct', 'urltest',
++const known_outbounds = [ 'block', 'direct', 'fallback', 'urltest',
+ 	'anytls', 'http', 'hysteria', 'hysteria2', 'shadowsocks', 'shadowtls',
+ 	'socks', 'ssh', 'trojan', 'tuic', 'vless', 'vmess' ];
+ const known_transports = [ 'grpc', 'http', 'httpupgrade', 'quic', 'ws' ];
+@@ -1268,12 +1381,14 @@ for (let i, o in config.outbounds) {
+ 	}
+ }
+ 
+-/* A URLTest group leaves such outbounds out, as removed nodes: before its
+- * first test it could pick one and drop the traffic. With none left the
+- * group itself blocks. */
++/* A URLTest or Fallback group leaves such outbounds out, as removed nodes:
++ * before its first test it could pick one and drop the traffic. So are the
++ * block outbounds of removed nodes (a routing node in a Fallback group).
++ * With none left the group itself blocks. */
++blocked_tags = [...blocked_tags, ...missing_tags];
+ if (length(blocked_tags))
+ 	for (let i, o in config.outbounds)
+-		if (o?.type === 'urltest') {
++		if (o?.type in [ 'urltest', 'fallback' ]) {
+ 			o.outbounds = filter(o.outbounds, (t) => !(t in blocked_tags));
+ 			if (!length(o.outbounds)) {
+ 				foreign_warn(`Outbound ${o.tag}`, 'no supported nodes left in the group, its traffic is blocked');
+diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
+index 848f980..5e99ea6 100755
+--- a/root/etc/homeproxy/scripts/update_subscriptions.uc
++++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
+@@ -653,7 +653,7 @@ function main() {
+ 		const first_server = uci.get_first(uciconfig, ucinode);
+ 		if (first_server) {
+ 			let main_urltest_nodes;
+-			if (main_node === 'urltest') {
++			if (main_node in [ 'urltest', 'fallback' ]) {
+ 				main_urltest_nodes = filter(uci.get(uciconfig, ucimain, 'main_urltest_nodes'), (v) => {
+ 					if (!uci.get(uciconfig, v)) {
+ 						log(sprintf('Node %s is gone, removing from urltest list.', v));
+@@ -663,7 +663,18 @@ function main() {
+ 				});
+ 			}
+ 
+-			if ((main_node === 'urltest') ? !length(main_urltest_nodes) : !uci.get(uciconfig, main_node)) {
++			/* Fallback: gone only when no node of its list is left (its
++			 * URLTest item counts while the URLTest group has nodes) */
++			let main_gone;
++			if (main_node === 'urltest')
++				main_gone = !length(main_urltest_nodes);
++			else if (main_node === 'fallback')
++				main_gone = !length(filter(uci.get(uciconfig, ucimain, 'main_fallback_nodes'), (v) =>
++					(v === 'urltest') ? length(main_urltest_nodes) : uci.get(uciconfig, v)));
++			else
++				main_gone = !uci.get(uciconfig, main_node);
++
++			if (main_gone) {
+ 				uci.set(uciconfig, ucimain, 'main_node', first_server);
+ 				uci.commit(uciconfig);
+ 				need_restart = true;
