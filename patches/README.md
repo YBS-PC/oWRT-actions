@@ -106,7 +106,7 @@
 | `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`bc90b12`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/bc90b12dd2ca54b956b207973cddb75aa1b79def) | 09.12.2026 |
 | `feeds/podkop/` | [itdoginfo/podkop](https://github.com/itdoginfo/podkop) | [`c654bf5`](https://github.com/itdoginfo/podkop/commit/c654bf5da75309754e3fb63b9441981db65fff68) | 24.10.2026 |
 | `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `legacy` | [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) | 03.12.2026 |
-| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`095abe2`](https://github.com/Dushnilin/tachyon/commit/095abe2a3e0ed8d09b83e6c698e2ad0ed8b73193) | 09.12.2026 |
+| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`9963e1e`](https://github.com/Dushnilin/tachyon/commit/9963e1e345797756a81c3b3c9fc97e984e48ba8f) | 13.12.2026 |
 | `packages/luci-app-commands/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
 | `packages/luci-app-filemanager/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
 | `packages/luci-theme-bootstrap/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
@@ -607,7 +607,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 ### tachyon 2 — `feeds/tachyon2/` (1)
 
 Вариант `tachyon2`: ветка `main` [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon)
-(2.0.2). Это программа на Rust: служба и веб-панель в одном
+(2.0.3). Это программа на Rust: служба и веб-панель в одном
 бинарнике `/usr/bin/tachyon`, без ucode и UCI. Настройки лежат в
 `/etc/tachyon/tachyon.yaml` (прежние `/etc/config/tachyon` и `tachyon.json`
 переносятся туда), панель работает на порту 1680, а в LuCI есть только пункт,
