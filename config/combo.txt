@@ -33,7 +33,7 @@
 # строки. Основной workflow при правке этого файла менять не нужно.
 #
 # устройство  вариант       agh       sb             ytb      zz    patches  feeds
-nanopi-r6s    homeproxy     0.107.80  extended       false    true  true     true
+nanopi-r6s    homeproxy     no        extended       false    true  true     true
 nanopi-r6s    podkop        0.107.80  podkop-engine  false    true  true     true
 nanopi-r6s    netshift      0.107.80  extended       false    true  true     true
 nanopi-r6s    forkop        0.107.80  forkop-base    false    true  true     true
