@@ -1,0 +1,851 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 13:00:00 +0000
+Subject: [PATCH] feat: DNS journal
+Requires: 010-clash-api-option 027-adguard-rule-sets
+
+"DNS journal" in the DNS settings (custom routing, off by default):
+the page Service Status shows the last 1000 DNS queries of the
+clients - time, client (with the name of its DHCP lease), domain,
+type, result and the DNS rule that decided - with a filter and
+buttons.
+
+- dns_journal.uc (a procd instance while the option is on) reads the
+  debug log of sing-box through the Clash API (/logs?level=debug,
+  whatever level the log file has) and writes JSON lines to
+  /var/run/homeproxy/dns-journal.log. Without a controller in the
+  settings one is added on 127.0.0.1:5335 (infra.journal_port) with a
+  secret kept until the reboot.
+- The generator writes the DNS rules by index ("match[N]" of the log)
+  with the sections they come from, the rules of 016 and 026 included.
+- "Allow" (a blocked query) adds @@||domain^$important to the rule set
+  of the type "Rules in the settings" of the DNS rule that blocked it;
+  when the rule has none, a new one is added to it and homeproxy
+  reloads. Only for rules with AdGuard rule sets. "Block" adds
+  ||domain^ to dns.journal_ruleset, or to the first such rule set of a
+  DNS rule that blocks. The opposite rule of that rule set is removed.
+  The rule sets are rebuilt without a restart (rpcd dns_journal_rule,
+  update_rulesets.uc local).
+- Through dnsmasq every query comes from 127.0.0.1.
+
+Checked: live, the official sing-box with local upstreams: blocked by a
+rule set (A, AAAA), reject, answered, cached, a rule with backup
+servers after the timeout, no answer; a replay of a recorded stream;
+the rpcd method: allow, block, undo, a new rule set with reload, a
+rule without AdGuard rule sets, a bad domain; LuCI with luci-base in
+Chromium: the table, filter, buttons and notifications.
+---
+ .../luci-static/resources/view/homeproxy/client.js |  20 +++
+ .../luci-static/resources/view/homeproxy/status.js | 156 ++++++++++++++++++
+ po/ru/homeproxy.po                                 | 104 ++++++++++++
+ root/etc/homeproxy/scripts/dns_journal.uc          | 182 +++++++++++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc      |  66 +++++++-
+ root/etc/homeproxy/scripts/update_rulesets.uc      |  12 +-
+ root/etc/init.d/homeproxy                          |  11 +-
+ root/usr/share/rpcd/acl.d/luci-app-homeproxy.json  |   3 +
+ root/usr/share/rpcd/ucode/luci.homeproxy           |  93 ++++++++++-
+ 9 files changed, 641 insertions(+), 6 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 9cb37a0..cafd50f 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1084,6 +1084,26 @@ return view.extend({
+ 			_('Timeout of rejected DNS response cache in seconds. <code>604800 (7d)</code> is used by default.'));
+ 		so.datatype = 'uinteger';
+ 		so.depends('cache_file_store_rdrc', '1');
++
++		so = ss.option(form.Flag, 'journal', _('DNS journal'),
++			_('Keep the last 1000 DNS queries of the clients with the DNS rule that decided, on the page Service Status, with buttons that add a rule for the domain. sing-box then writes its debug log for it (through the Clash API, on 127.0.0.1 when it is not set), which costs some CPU. Through dnsmasq every query comes from the router; the clients are seen when sing-box is the DNS server of LAN.'));
++
++		so = ss.option(form.ListValue, 'journal_ruleset', _('Rule set for blocking'),
++			_('The button "Block" of the DNS journal adds the domain here. By default: the first rule set of the type "Rules in the settings" of a DNS rule that blocks.'));
++		so.value('', _('Default'));
++		so.load = function(section_id) {
++			delete this.keylist;
++			delete this.vallist;
++
++			this.value('', _('Default'));
++			uci.sections(data[0], 'ruleset', (res) => {
++				if (res.enabled === '1' && res.type === 'inline')
++					this.value(res['.name'], res.label);
++			});
++
++			return this.super('load', section_id);
++		}
++		so.depends('journal', '1');
+ 		/* DNS settings end */
+ 
+ 		/* DNS servers start */
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index f8a6170..b031d87 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -223,6 +223,159 @@ function getRuntimeLog(o, name, _option_index, section_id, _in_table) {
+ 	]);
+ }
+ 
++/* DNS journal (dns_journal.uc): the last DNS queries, newest first, with
++ * buttons that add a rule for the domain (rpcd dns_journal_rule) */
++function getDnsJournal() {
++	if (uci.get('homeproxy', 'config', 'routing_mode') !== 'custom' ||
++	    uci.get('homeproxy', 'dns', 'journal') !== '1')
++		return E([]);
++
++	const callJournalRule = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'dns_journal_rule',
++		params: ['domain', 'action', 'rule'],
++		expect: { '': {} }
++	});
++	const callJournalClean = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'log_clean',
++		params: ['type'],
++		expect: { '': {} }
++	});
++	const callLeases = rpc.declare({
++		object: 'luci-rpc',
++		method: 'getDHCPLeases',
++		expect: { '': {} }
++	});
++
++	let names = {}, entries = [], loaded = false;
++	const filter_el = E('input', {
++		'type': 'text',
++		'class': 'cbi-input-text',
++		'style': 'margin-left: 4px; width: 16em;',
++		'placeholder': _('Domain, client or rule')
++	});
++	const blocked_el = E('input', { 'type': 'checkbox' });
++	const table = E('table', { 'class': 'table' });
++
++	const errors = {
++		'no AdGuard rule set': _('This DNS rule has no AdGuard rule sets, an exception does not apply to it. Change the rule in the settings.'),
++		'no rule set': _('No rule set for blocking: add a rule set of the type "Rules in the settings" to a DNS rule that blocks, or choose one in the DNS settings.')
++	};
++
++	const addRule = (e, action) => {
++		return L.resolveDefault(callJournalRule(e.domain, action, e.rule || ''), {}).then((res) => {
++			if (res.result)
++				ui.addNotification(null, E('p', [
++					_('%s: the rule is added to the rule set "%s".').format(e.domain, res.ruleset),
++					res.reload ? ' ' + _('HomeProxy reloads to take the new rule set.') : ''
++				]), 'info');
++			else
++				ui.addNotification(null, E('p', errors[res.error] || _('Unknown error: %s').format(res.error || '')), 'warning');
++		});
++	};
++
++	const draw = () => {
++		const q = filter_el.value.trim().toLowerCase(), only_blocked = blocked_el.checked;
++		let rows = [];
++		for (let i = entries.length - 1; i >= 0 && rows.length < 300; i--) {
++			const e = entries[i];
++			const client = (e.client === '127.0.0.1' || e.client === '::1') ? _('this router') :
++				(names[e.client] ? '%s (%s)'.format(names[e.client], e.client) : e.client);
++			const rule = e.label || (e.result === 'blocked' ? e.rule : _('DNS server'));
++			if (only_blocked && e.result !== 'blocked')
++				continue;
++			if (q && ![e.domain, client, rule || ''].some((v) => String(v).toLowerCase().includes(q)))
++				continue;
++
++			const blocked = (e.result === 'blocked');
++			rows.push(E('tr', { 'class': 'tr' }, [
++				E('td', { 'class': 'td' }, new Date(e.time * 1000).toLocaleTimeString()),
++				E('td', { 'class': 'td' }, client),
++				E('td', { 'class': 'td', 'style': 'word-break: break-all;' }, e.domain),
++				E('td', { 'class': 'td' }, e.type),
++				E('td', { 'class': 'td', 'style': (blocked || e.result === 'error') ? 'color: red;' : null },
++					blocked ? _('blocked (%s)').format(e.rcode) :
++					(e.result === 'cached') ? _('%s (cache)').format(e.rcode) : e.rcode),
++				E('td', { 'class': 'td' }, rule || ''),
++				E('td', { 'class': 'td' }, E('button', {
++					'class': 'btn cbi-button ' + (blocked ? 'cbi-button-positive' : 'cbi-button-negative'),
++					'title': blocked ? _('Add the exception %s').format('@@||' + e.domain + '^$important') :
++						_('Add the rule %s').format('||' + e.domain + '^'),
++					'click': ui.createHandlerFn(this, addRule, e, blocked ? 'allow' : 'block')
++				}, blocked ? _('Allow') : _('Block')))
++			]));
++		}
++
++		dom.content(table, [
++			E('tr', { 'class': 'tr table-titles' }, [
++				E('th', { 'class': 'th' }, _('Time')),
++				E('th', { 'class': 'th' }, _('Client')),
++				E('th', { 'class': 'th' }, _('Domain')),
++				E('th', { 'class': 'th' }, _('Type')),
++				E('th', { 'class': 'th' }, _('Result')),
++				E('th', { 'class': 'th' }, _('DNS rule')),
++				E('th', { 'class': 'th' })
++			]),
++			...(rows.length ? rows : [ E('tr', { 'class': 'tr placeholder' },
++				E('td', { 'class': 'td', 'colspan': 7 },
++					loaded ? _('No queries.') : _('Collecting data...'))) ])
++		]);
++	};
++
++	filter_el.addEventListener('input', draw);
++	blocked_el.addEventListener('change', draw);
++
++	L.resolveDefault(callLeases(), {}).then((res) => {
++		for (let l of [ ...(res.dhcp_leases || []), ...(res.dhcp6_leases || []) ]) {
++			if (!l.hostname)
++				continue;
++			for (let a of [ l.ipaddr, l.ip6addr, ...(l.ip6addrs || []) ])
++				if (a)
++					names[a.replace(/\/\d+$/, '')] = l.hostname;
++		}
++		draw();
++	});
++
++	poll.add(L.bind(() => {
++		return fs.read_direct(hp_dir + '/dns-journal.log', 'text').then((res) => {
++			entries = res.split('\n').map((l) => {
++				try {
++					return l ? JSON.parse(l) : null;
++				} catch (e) {
++					return null;
++				}
++			}).filter((e) => e && e.domain);
++		}).catch(() => {
++			entries = [];
++		}).then(() => {
++			loaded = true;
++			draw();
++		});
++	}));
++	draw();
++
++	return E('div', { 'class': 'cbi-map' }, [
++		E('h3', { 'name': 'content', 'style': 'align-items: center; display: flex;' }, [
++			_('DNS journal'),
++			filter_el,
++			E('label', { 'style': 'margin-left: 8px;' }, [ blocked_el, ' ', _('Blocked only') ]),
++			E('button', {
++				'class': 'btn cbi-button cbi-button-action',
++				'style': 'margin-left: 4px;',
++				'click': ui.createHandlerFn(this, () => {
++					return L.resolveDefault(callJournalClean('dns-journal'), {});
++				})
++			}, [ _('Clean log') ])
++		]),
++		E('div', { 'class': 'cbi-section' }, [
++			table,
++			E('div', { 'style': 'text-align:right' },
++				E('small', {}, _('Refresh every %s seconds.').format(L.env.pollinterval)))
++		])
++	]);
++}
++
+ return view.extend({
+ 	render() {
+ 		let m, s, o;
+@@ -278,6 +431,9 @@ return view.extend({
+ 		s = m.section(form.NamedSection, 'config', 'homeproxy');
+ 		s.anonymous = true;
+ 
++		o = s.option(form.DummyValue, '_dns_journal');
++		o.render = L.bind(getDnsJournal, this);
++
+ 		o = s.option(form.DummyValue, '_homeproxy_logview');
+ 		o.render = L.bind(getRuntimeLog, this, o, _('HomeProxy'));
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 52c31f5..3d48246 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3475,3 +3475,107 @@ msgstr ""
+ "остальных правил. Комментарий — отдельная строка, начинающаяся с "
+ "<code>!</code>. Правила с <code>$ctag</code>, <code>$client</code>, "
+ "<code>$dnstype</code> и правила для браузера (косметические) не используются."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%s (cache)"
++msgstr "%s (кеш)"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%s: the rule is added to the rule set \"%s\"."
++msgstr "%s: правило добавлено в набор «%s»."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Add the exception %s"
++msgstr "Добавить исключение %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Add the rule %s"
++msgstr "Добавить правило %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Allow"
++msgstr "Разрешить"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Blocked only"
++msgstr "Только заблокированные"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "DNS journal"
++msgstr "Журнал DNS"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Domain"
++msgstr "Домен"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Domain, client or rule"
++msgstr "Домен, клиент или правило"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "HomeProxy reloads to take the new rule set."
++msgstr "HomeProxy перезапускается, чтобы подключить новый набор правил."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"Keep the last 1000 DNS queries of the clients with the DNS rule that "
++"decided, on the page Service Status, with buttons that add a rule for the "
++"domain. sing-box then writes its debug log for it (through the Clash API, on "
++"127.0.0.1 when it is not set), which costs some CPU. Through dnsmasq every "
++"query comes from the router; the clients are seen when sing-box is the DNS "
++"server of LAN."
++msgstr ""
++"Хранить последние 1000 DNS-запросов клиентов с DNS-правилом, которое их "
++"решило, на странице «Состояние службы», с кнопками, добавляющими правило для "
++"домена. Для этого sing-box пишет отладочный журнал (через Clash API; если он "
++"не задан — на 127.0.0.1), это немного нагружает процессор. Через dnsmasq все "
++"запросы приходят от роутера; клиенты видны, когда sing-box — DNS-сервер LAN."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No queries."
++msgstr "Запросов нет."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"No rule set for blocking: add a rule set of the type \"Rules in the "
++"settings\" to a DNS rule that blocks, or choose one in the DNS settings."
++msgstr ""
++"Нет набора правил для блокировки: добавьте набор типа «Правила в настройках» "
++"в DNS-правило, которое блокирует, или выберите набор в настройках DNS."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Result"
++msgstr "Результат"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Rule set for blocking"
++msgstr "Набор правил для блокировки"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"The button \"Block\" of the DNS journal adds the domain here. By default: "
++"the first rule set of the type \"Rules in the settings\" of a DNS rule that "
++"blocks."
++msgstr ""
++"Сюда кнопка «Блокировать» журнала DNS добавляет домен. По умолчанию — "
++"первый набор типа «Правила в настройках» у DNS-правила, которое блокирует."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"This DNS rule has no AdGuard rule sets, an exception does not apply to it. "
++"Change the rule in the settings."
++msgstr ""
++"У этого DNS-правила нет наборов правил AdGuard, исключение на него не "
++"действует. Измените правило в настройках."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Time"
++msgstr "Время"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "blocked (%s)"
++msgstr "заблокирован (%s)"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "this router"
++msgstr "этот роутер"
+diff --git a/root/etc/homeproxy/scripts/dns_journal.uc b/root/etc/homeproxy/scripts/dns_journal.uc
+new file mode 100755
+index 0000000..87de4eb
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/dns_journal.uc
+@@ -0,0 +1,182 @@
++#!/usr/bin/ucode
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * DNS journal: reads the debug log of sing-box through the Clash API
++ * (/logs?level=debug) and writes one JSON line per DNS query of the clients
++ * to dns-journal.log: time, client, domain, query type, the DNS rule that
++ * decided and the result. generate_client.uc writes dns-journal.json with
++ * the controller, its secret and the DNS rules by index. The file keeps the
++ * last JOURNAL_KEEP queries. Run by the init script while the option is on.
++ *
++ * The lines of sing-box this reads (one id per connection):
++ *   [id 0ms] inbound/direct[dns-in]: inbound packet connection from IP:port
++ *   [id 1ms] dns: exchange example.com. IN A
++ *   [id 1ms] dns: match[0] rule_set=x => predefined(NXDOMAIN)
++ *   [id 2ms] dns: exchanged example.com NOERROR 60
++ *   [id 0ms] dns: cached example.com NOERROR 59
++ */
++
++'use strict';
++
++import { access, open, popen, readfile, rename } from 'fs';
++
++const RUN_DIR = '/var/run/homeproxy';
++const JOURNAL = RUN_DIR + '/dns-journal.log';
++const JOURNAL_KEEP = 1000;
++
++const map = json(readfile(RUN_DIR + '/dns-journal.json') || 'null');
++if (!map?.controller)
++	exit(1);
++
++function shq(s) {
++	return `'${replace(s, "'", "'\\''")}'`;
++}
++
++const url = `http://${map.controller}/logs?level=debug`;
++const auth = map.secret ? `Authorization: Bearer ${map.secret}` : null;
++const cmd = access('/usr/bin/curl') ?
++	`/usr/bin/curl -sN --noproxy '*' ${auth ? '-H ' + shq(auth) : ''} ${shq(url)}` :
++	`/usr/bin/wget -q -O - ${auth ? '--header=' + shq(auth) : ''} ${shq(url)}`;
++
++let dns_inbound = {};
++for (let tag in (map.inbounds || [ 'dns-in' ]))
++	dns_inbound[tag] = true;
++
++/* id -> { client, seen, pending: [ { domain, type, rule, action } ] } */
++let conns = {}, lines = 0;
++let count = length(split(trim(readfile(JOURNAL) || ''), '\n'));
++
++function trim_journal() {
++	const all = filter(split(readfile(JOURNAL) || '', '\n'), length);
++	const fd = open(JOURNAL + '.tmp', 'w');
++	if (!fd)
++		return;
++	fd.write(join('\n', slice(all, -JOURNAL_KEEP)) + '\n');
++	fd.close();
++	rename(JOURNAL + '.tmp', JOURNAL);
++	count = min(length(all), JOURNAL_KEEP);
++}
++
++function emit(conn, q, result, rcode) {
++	const r = (q.rule != null) ? map.rules?.[q.rule] : null;
++	const entry = {
++		time: time(),
++		client: conn.client,
++		domain: q.domain,
++		type: q.type,
++		result: result,
++		rcode: rcode,
++		rule: r?.section,
++		label: r?.label
++	};
++	const fd = open(JOURNAL, 'a');
++	if (fd) {
++		fd.write(sprintf('%J\n', entry));
++		fd.close();
++	}
++	if (++count > JOURNAL_KEEP + JOURNAL_KEEP / 2)
++		trim_journal();
++}
++
++function first_pending(conn, domain) {
++	for (let i, q in conn.pending)
++		if (domain == null ? q.rule == null : q.domain === domain)
++			return i;
++	return (domain == null && length(conn.pending)) ? 0 : null;
++}
++
++function take(conn, i) {
++	const q = conn.pending[i];
++	splice(conn.pending, i, 1);
++	return q;
++}
++
++function parse(msg) {
++	const m = match(msg, /^\[([0-9]+) [^\]]*\] (.*)$/);
++	if (!m)
++		return;
++	const id = m[1], text = m[2];
++	let conn = conns[id];
++
++	/* a connection of a DNS inbound: the client */
++	let c = match(text, /^inbound\/[a-z]+\[([^\]]+)\]: inbound (packet )?connection from (.+):[0-9]+$/);
++	if (c) {
++		if (dns_inbound[c[1]])
++			conns[id] = { client: replace(c[3], /^\[(.*)\]$/, '$1'), seen: time(), pending: [] };
++		return;
++	}
++	if (!conn)
++		return;
++	conn.seen = time();
++
++	c = match(text, /^dns: exchange (.+)\. IN ([A-Z0-9]+)$/);
++	if (c) {
++		push(conn.pending, { domain: c[1], type: c[2], rule: null, action: null });
++		return;
++	}
++
++	c = match(text, /^dns: match\[([0-9]+)\] .* => ([a-z-]+)(\((.*)\))?$/);
++	if (c) {
++		const i = first_pending(conn, null);
++		if (i == null)
++			return;
++		conn.pending[i].rule = int(c[1]);
++		conn.pending[i].action = c[2];
++		if (c[2] === 'predefined')
++			emit(conn, take(conn, i), 'blocked', c[4] || 'NOERROR');
++		else if (c[2] === 'reject')
++			emit(conn, take(conn, i), 'blocked', 'REFUSED');
++		return;
++	}
++
++	c = match(text, /^dns: (exchanged|cached) (.+) ([A-Z]+) [0-9]+$/);
++	if (c) {
++		const i = first_pending(conn, c[2]);
++		if (i != null)
++			emit(conn, take(conn, i), c[1], c[3]);
++		return;
++	}
++
++	/* no answer: the error names the question. A server asked by an
++	 * "evaluate" rule (backup DNS servers) is followed by the next one. */
++	c = match(text, /^dns: exchange failed for (.+)\. IN [A-Z0-9]+/);
++	if (c) {
++		const i = first_pending(conn, c[1]);
++		if (i != null && conn.pending[i].action !== 'evaluate')
++			emit(conn, take(conn, i), 'error', 'SERVFAIL');
++	}
++}
++
++function prune() {
++	const now = time();
++	for (let id, conn in conns)
++		if (now - conn.seen > 60) {
++			for (let q in conn.pending)
++				emit(conn, q, 'error', 'TIMEOUT');
++			delete conns[id];
++		}
++}
++
++/* sing-box restarts with homeproxy, and so does this script; the stream
++ * also ends when sing-box is busy starting: try again */
++while (true) {
++	const fd = popen(cmd, 'r');
++	if (fd) {
++		let line;
++		while ((line = fd.read('line')) != null && length(line)) {
++			let e = null;
++			try {
++				e = json(line);
++			} catch (err) {
++				e = null;
++			}
++			if (type(e?.payload) === 'string')
++				parse(replace(e.payload, /\x1b\[[0-9;]*m/g, ''));
++			if (++lines % 500 === 0)
++				prune();
++		}
++		fd.close();
++	}
++	system('sleep 2');
++}
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index bf4e735..c87afed 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -570,6 +570,8 @@ if (!isEmpty(ntp_server))
+  * not affected. dns_rules_backup gets the rules with them; it is used only
+  * if sing-box takes it (see sing_box_check below). */
+ let dns_rules_backup = [], dns_rule_backup_messages = [];
++/* [ DNS rule of sing-box, its section ], for the DNS journal */
++let dns_rule_origin = [];
+ const dns_rule_action_keys = [ 'action', 'server', 'strategy', 'disable_cache', 'rewrite_ttl',
+ 	'client_subnet', 'method', 'no_drop', 'rcode', 'answer', 'ns', 'extra' ];
+ 
+@@ -809,7 +811,11 @@ if (!isEmpty(main_node)) {
+ 			extra: cfg.predefined_extra
+ 		};
+ 		push(config.dns.rules, rule);
+-		push(dns_rules_backup, ...dns_rule_with_backup(cfg, rule));
++		push(dns_rule_origin, [ rule, cfg['.name'] ]);
++		for (let r in dns_rule_with_backup(cfg, rule)) {
++			push(dns_rules_backup, r);
++			push(dns_rule_origin, [ r, cfg['.name'] ]);
++		}
+ 	});
+ 
+ 	if (isEmpty(config.dns.rules))
+@@ -1467,6 +1473,36 @@ if (clash_api_controller) {
+ 		secret: clash_api_secret
+ 	};
+ }
++
++/* The DNS journal (custom routing, dns_journal.uc) reads the debug log of
++ * sing-box through the Clash API, whatever level the log file has. Without
++ * a controller in the settings one is added on 127.0.0.1, with a secret that
++ * stays until the reboot. */
++let journal_api = null;
++if (routing_mode === 'custom' && uci.get(uciconfig, ucidnssetting, 'journal') === '1') {
++	if (clash_api_controller) {
++		journal_api = {
++			controller: replace(clash_api_controller, /^(0\.0\.0\.0|\[::\]|)(:[0-9]+)$/, '127.0.0.1$2'),
++			secret: clash_api_secret
++		};
++	} else {
++		let secret = trim(readfile(RUN_DIR + '/dns-journal.secret') || '');
++		if (!secret) {
++			secret = trim(readfile('/proc/sys/kernel/random/uuid') || '');
++			writefile(RUN_DIR + '/dns-journal.secret', secret + '\n');
++			system(`chmod 600 ${RUN_DIR}/dns-journal.secret`);
++		}
++		journal_api = {
++			controller: '127.0.0.1:' + (uci.get(uciconfig, uciinfra, 'journal_port') || '5335'),
++			secret: secret
++		};
++		config.experimental ||= {};
++		config.experimental.clash_api = {
++			external_controller: journal_api.controller,
++			secret: secret
++		};
++	}
++}
+ /* Experimental end */
+ 
+ /* A node type or transport this homeproxy does not know (amneziawg, mieru
+@@ -1641,4 +1677,32 @@ if (dns_pool || length(dns_rule_backup_messages)) {
+ 	}));
+ }
+ 
++/* For dns_journal.uc: the DNS rules of sing-box by index (the "match[N]" of
++ * its log) and the sections they come from; the init script runs the
++ * journal when the file is there */
++if (journal_api) {
++	let rules = [];
++	for (let r in (config.dns.rules || [])) {
++		let sec = null;
++		for (let o in dns_rule_origin)
++			if (o[0] === r) {
++				sec = o[1];
++				break;
++			}
++		push(rules, sec ? {
++			section: sec,
++			label: uci.get(uciconfig, sec, 'label') || sec,
++			action: uci.get(uciconfig, sec, 'action') || 'route'
++		} : null);
++	}
++	writefile(RUN_DIR + '/dns-journal.json', sprintf('%.J\n', {
++		controller: journal_api.controller,
++		secret: journal_api.secret,
++		inbounds: [ 'dns-in' ],
++		rules: rules
++	}));
++	system(`chmod 600 ${RUN_DIR}/dns-journal.json`);
++} else
++	unlink(RUN_DIR + '/dns-journal.json');
++
+ writefile(RUN_DIR + '/sing-box-c.json', sprintf('%.J\n', removeBlankAttrs(config)));
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index 0ba2123..7cb5c82 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -7,7 +7,7 @@
+  *   lists by URL whose update interval has passed, then rebuilds the rule
+  *   sets of the running configuration whose text changed (sing-box reloads
+  *   them by itself);
+- * - "local": only rebuilds (after a rule of the settings was added).
++ * - "local": only rebuilds (after a rule was added from the DNS journal).
+  * A rule set left out at the start (its list was not downloaded yet) that
+  * can be built now makes homeproxy reload, so the configuration gets it.
+  */
+@@ -34,11 +34,17 @@ function log(msg) {
+ 	}
+ }
+ 
+-/* One run at a time; a lock older than 10 minutes is from a run that died */
++/* One run at a time; a lock older than 10 minutes is from a run that died.
++ * "local" (a rule added from the DNS journal) waits for the other run. */
+ const lst = stat(lock);
+ if (lst && time() - lst.mtime > 600)
+ 	rmdir(lock);
+-if (!mkdir(lock))
++let locked = mkdir(lock);
++for (let i = 0; !locked && mode === 'local' && i < 60; i++) {
++	system('sleep 1');
++	locked = mkdir(lock);
++}
++if (!locked)
+ 	exit(0);
+ 
+ const manifest = json(readfile(ADGUARD_MANIFEST) || '{}') || {};
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index cde60e8..7b83f95 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -274,6 +274,14 @@ start_service() {
+ 	procd_set_param respawn
+ 	procd_close_instance
+ 
++	# DNS journal: generate_client.uc writes its file when the option is on
++	if [ "$outbound_node" != "nil" ] && [ -s "$RUN_DIR/dns-journal.json" ]; then
++		procd_open_instance "dns-journal"
++		procd_set_param command ucode -S "$HP_DIR/scripts/dns_journal.uc"
++		procd_set_param respawn
++		procd_close_instance
++	fi
++
+ 	[ "$outbound_node" = "nil" ] || cache_restore "$routing_mode"
+ 
+ 	case "$routing_mode" in
+@@ -395,7 +403,8 @@ stop_service() {
+ 	restart_dnsmasq
+ 
+ 	rm -f "$RUN_DIR/sing-box-c.json" "$RUN_DIR/sing-box-c.log" \
+-		"$RUN_DIR/sing-box-s.json" "$RUN_DIR/sing-box-s.log"
++		"$RUN_DIR/sing-box-s.json" "$RUN_DIR/sing-box-s.log" \
++		"$RUN_DIR/dns-journal.json"
+ 
+ 	log "Service stopped."
+ }
+diff --git a/root/usr/share/rpcd/acl.d/luci-app-homeproxy.json b/root/usr/share/rpcd/acl.d/luci-app-homeproxy.json
+index 3e8f5ed..ed1fc85 100644
+--- a/root/usr/share/rpcd/acl.d/luci-app-homeproxy.json
++++ b/root/usr/share/rpcd/acl.d/luci-app-homeproxy.json
+@@ -4,14 +4,17 @@
+ 		"read": {
+ 			"file": {
+ 				"/etc/homeproxy/scripts/update_subscriptions.uc": [ "exec" ],
++				"/var/run/homeproxy/dns-journal.log": [ "read" ],
+ 				"/var/run/homeproxy/homeproxy.log": [ "read" ],
+ 				"/var/run/homeproxy/sing-box-c.log": [ "read" ],
+ 				"/var/run/homeproxy/sing-box-s.log": [ "read" ],
++				"/tmp/run/homeproxy/dns-journal.log": [ "read" ],
+ 				"/tmp/run/homeproxy/homeproxy.log": [ "read" ],
+ 				"/tmp/run/homeproxy/sing-box-c.log": [ "read" ],
+ 				"/tmp/run/homeproxy/sing-box-s.log": [ "read" ]
+ 			},
+ 			"ubus": {
++				"luci-rpc": [ "getDHCPLeases" ],
+ 				"service": [ "list" ],
+ 				"luci.homeproxy": [ "*" ]
+ 			},
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index c87a954..aefadd0 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -8,6 +8,7 @@
+ 'use strict';
+ 
+ import { access, error, lstat, popen, readfile, writefile } from 'fs';
++import { cursor } from 'uci';
+ 
+ /* Kanged from ucode/luci */
+ function shellquote(s) {
+@@ -144,7 +145,7 @@ const methods = {
+ 	log_clean: {
+ 		args: { type: 'type' },
+ 		call: function(req) {
+-			if (!(req.args?.type in ['homeproxy', 'sing-box-c', 'sing-box-s']))
++			if (!(req.args?.type in ['homeproxy', 'sing-box-c', 'sing-box-s', 'dns-journal']))
+ 				return { result: false, error: 'illegal type' };
+ 
+ 			const filestat = lstat(`${RUN_DIR}/${req.args?.type}.log`);
+@@ -154,6 +155,96 @@ const methods = {
+ 		}
+ 	},
+ 
++	/* Buttons of the DNS journal: "allow" adds the exception
++	 * @@||domain^$important to the rule set of the type "inline" of the DNS
++	 * rule that blocked the query (a new one when the rule has none, then
++	 * homeproxy reloads); the rule must have AdGuard rule sets, they are
++	 * joined with it (generate_client.uc). "block" adds ||domain^ to the rule set
++	 * dns.journal_ruleset, or else to the first one of the type "inline" of a
++	 * DNS rule that blocks. The opposite rule of the same rule set is
++	 * removed. The rule sets are rebuilt without a restart. */
++	dns_journal_rule: {
++		args: { domain: 'domain', action: 'action', rule: 'rule' },
++		call: function(req) {
++			const domain = lc(replace(req.args?.domain || '', /\.$/, ''));
++			const action = req.args?.action, rule = req.args?.rule;
++			if (length(domain) > 253 || !match(domain, /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/) ||
++			    !(action in ['allow', 'block']))
++				return { result: false, error: 'illegal argument' };
++
++			const uci = cursor();
++			uci.load('homeproxy');
++			const list = (v) => (type(v) === 'array') ? v : (v ? [ v ] : []);
++			const inline = (s) => (uci.get('homeproxy', s) === 'ruleset' &&
++				uci.get('homeproxy', s, 'type') === 'inline' &&
++				uci.get('homeproxy', s, 'enabled') === '1');
++
++			let target = null, created = false;
++			if (action === 'allow') {
++				if (!rule || uci.get('homeproxy', rule) !== 'dns_rule')
++					return { result: false, error: 'no DNS rule' };
++				/* an exception covers only the rules of AdGuard rule sets */
++				if (!length(filter(list(uci.get('homeproxy', rule, 'rule_set')), (s) =>
++				    uci.get('homeproxy', s) === 'ruleset' && uci.get('homeproxy', s, 'enabled') === '1' &&
++				    (uci.get('homeproxy', s, 'type') === 'inline' || uci.get('homeproxy', s, 'format') === 'adguard'))))
++					return { result: false, error: 'no AdGuard rule set' };
++				for (let s in list(uci.get('homeproxy', rule, 'rule_set')))
++					if (inline(s)) {
++						target = s;
++						break;
++					}
++				if (!target) {
++					target = rule + '_allow';
++					for (let i = 2; uci.get('homeproxy', target); i++)
++						target = rule + '_allow' + i;
++					uci.set('homeproxy', target, 'ruleset');
++					uci.set('homeproxy', target, 'label',
++						(uci.get('homeproxy', rule, 'label') || rule) + ': exceptions');
++					uci.set('homeproxy', target, 'enabled', '1');
++					uci.set('homeproxy', target, 'type', 'inline');
++					uci.set('homeproxy', rule, 'rule_set',
++						[ ...list(uci.get('homeproxy', rule, 'rule_set')), target ]);
++					created = true;
++				}
++			} else {
++				const s = uci.get('homeproxy', 'dns', 'journal_ruleset');
++				if (s && inline(s))
++					target = s;
++				else
++					uci.foreach('homeproxy', 'dns_rule', (r) => {
++						if (target || r.enabled !== '1' || !(r.action in ['predefined', 'reject']))
++							return;
++						for (let i in list(r.rule_set))
++							if (inline(i)) {
++								target = i;
++								break;
++							}
++					});
++				if (!target)
++					return { result: false, error: 'no rule set' };
++			}
++
++			const add = (action === 'allow') ? `@@||${domain}^$important` : `||${domain}^`,
++			      drop = (action === 'allow') ? `||${domain}^` : `@@||${domain}^$important`;
++			let rules = filter(list(uci.get('homeproxy', target, 'rules')), (r) => r !== drop);
++			if (!(add in rules))
++				push(rules, add);
++			uci.set('homeproxy', target, 'rules', rules);
++			uci.commit('homeproxy');
++
++			if (created)
++				system('/etc/init.d/homeproxy reload >/dev/null 2>&1 &');
++			else
++				system(`ucode -S ${HP_DIR}/scripts/update_rulesets.uc local >/dev/null 2>&1`);
++
++			return {
++				result: true,
++				ruleset: uci.get('homeproxy', target, 'label') || target,
++				reload: created
++			};
++		}
++	},
++
+ 	singbox_generator: {
+ 		args: { type: 'type', params: 'params' },
+ 		call: function(req) {

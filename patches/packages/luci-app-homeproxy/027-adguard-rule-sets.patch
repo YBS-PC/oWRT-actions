@@ -1,0 +1,614 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 12:00:00 +0000
+Subject: [PATCH] feat(client): rule sets in the AdGuard filter format
+Requires: 019-missing-rule-sets 026-dns-rule-backup-servers
+
+A rule set can be a list in the AdGuard filter format (||example.com^,
+@@ exceptions, $important, hosts lines, plain domains, /regex/): a
+local file, a URL, or the new type "Rules in the settings" (a UCI
+list, a text field in LuCI).
+
+- sing-box loads only its own formats: adguard.uc turns the text into
+  a binary rule set with "sing-box rule-set convert --type adguard",
+  the configuration loads it as a local rule set. Rules the converter
+  does not take ($ctag, $client, $dnstype, cosmetic) are left out, the
+  log gives "N of M rules".
+- The AdGuard rule sets one rule names are joined into one rule set,
+  so the exceptions of one apply to the others, as in AdGuard Home.
+- A rule set that cannot be built yet (the list is not downloaded) is
+  left out of the rule with a warning; one without supported rules
+  matches nothing.
+- update_rulesets.uc downloads the lists by URL the configuration uses
+  once update_interval has passed (through the mixed inbound, then
+  directly; a file is kept only when the converter finds rules, so an
+  error page does not replace a list) into /etc/homeproxy/ruleset/
+  adguard, and rebuilds the rule sets whose text changed. sing-box
+  reloads a local rule set by itself, without a restart. A rule set
+  left out at the start that can be built now makes homeproxy reload.
+  The init script runs it hourly (cron) and, with a list by URL, once
+  30 s after the start.
+- The option "Outbound" of a remote rule set is hidden for this format.
+
+Checked: 36 generator cases on both cores; the updater in 17 steps
+with a local HTTP server: no server, download, unchanged, an error
+page, the list of a left-out rule set (reload), an exception added in
+the settings without a restart, the interval, a changed list, a stale
+lock, through the mixed inbound, 404 keeps the cache, wget without
+curl, another routing mode.
+---
+ .../luci-static/resources/view/homeproxy/client.js |  29 ++-
+ po/ru/homeproxy.po                                 |  42 +++++
+ root/etc/homeproxy/scripts/adguard.uc              | 197 +++++++++++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc      |  69 +++++++-
+ root/etc/homeproxy/scripts/update_rulesets.uc      | 102 +++++++++++
+ root/etc/init.d/homeproxy                          |  14 +-
+ 6 files changed, 448 insertions(+), 5 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 9b40662..9cb37a0 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1542,14 +1542,38 @@ return view.extend({
+ 		so = ss.option(form.ListValue, 'type', _('Type'));
+ 		so.value('local', _('Local'));
+ 		so.value('remote', _('Remote'));
++		so.value('inline', _('Rules in the settings'));
+ 		so.default = 'remote';
+ 		so.rmempty = false;
+ 
+-		so = ss.option(form.ListValue, 'format', _('Format'));
++		so = ss.option(form.ListValue, 'format', _('Format'),
++			_('An AdGuard filter list is turned into a binary rule set on the router. Lists of this format that one rule names together are joined, so their exceptions (<code>@@</code>) apply to each other. A list by URL is downloaded through homeproxy, if that fails directly; a changed local file is taken within an hour.'));
+ 		so.value('binary', _('Binary file'));
+ 		so.value('source', _('Source file'));
++		so.value('adguard', _('AdGuard filter list'));
+ 		so.default = 'binary';
+ 		so.rmempty = false;
++		so.depends('type', 'local');
++		so.depends('type', 'remote');
++
++		so = ss.option(form.TextValue, 'rules', _('Rules'),
++			_('One rule per line in the AdGuard filter format: <code>||example.com^</code> matches the domain and its subdomains, <code>@@||example.com^$important</code> is an exception that wins over the other rules. A comment is a line of its own that starts with <code>!</code>. Rules with <code>$ctag</code>, <code>$client</code>, <code>$dnstype</code> and rules for the browser (cosmetic) are left out.'));
++		so.rows = 12;
++		so.monospace = true;
++		so.wrap = false;
++		so.depends('type', 'inline');
++		so.modalonly = true;
++		so.cfgvalue = function(section_id) {
++			const rules = uci.get(data[0], section_id, 'rules');
++			return Array.isArray(rules) ? rules.join('\n') : (rules || '');
++		}
++		so.write = function(section_id, value) {
++			const rules = value.split('\n').map((l) => l.trim()).filter((l) => l);
++			if (rules.length)
++				uci.set(data[0], section_id, 'rules', rules);
++			else
++				uci.unset(data[0], section_id, 'rules');
++		}
+ 
+ 		so = ss.option(form.Value, 'path', _('Path'));
+ 		so.datatype = 'file';
+@@ -1595,7 +1619,8 @@ return view.extend({
+ 
+ 			return this.super('load', section_id);
+ 		}
+-		so.depends('type', 'remote');
++		so.depends({'type': 'remote', 'format': 'binary'});
++		so.depends({'type': 'remote', 'format': 'source'});
+ 
+ 		so = ss.option(form.Value, 'update_interval', _('Update interval'),
+ 			_('Update interval of rule set.'));
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 2f9f754..52c31f5 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3433,3 +3433,45 @@ msgstr ""
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "Asked in this order, after the server of this rule."
+ msgstr "Спрашиваются в этом порядке, после сервера этого правила."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Rules in the settings"
++msgstr "Правила в настройках"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"An AdGuard filter list is turned into a binary rule set on the router. Lists "
++"of this format that one rule names together are joined, so their exceptions "
++"(<code>@@</code>) apply to each other. A list by URL is downloaded through "
++"homeproxy, if that fails directly; a changed local file is taken within an "
++"hour."
++msgstr ""
++"Список фильтров AdGuard преобразуется на роутере в двоичный набор правил. "
++"Списки этого формата, указанные в одном правиле, объединяются, и их "
++"исключения (<code>@@</code>) действуют друг на друга. Список по ссылке "
++"скачивается через homeproxy, а если не получилось — напрямую; изменённый "
++"локальный файл применяется в течение часа."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "AdGuard filter list"
++msgstr "Список фильтров AdGuard"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Rules"
++msgstr "Правила"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"One rule per line in the AdGuard filter format: <code>||example.com^</code> "
++"matches the domain and its subdomains, "
++"<code>@@||example.com^$important</code> is an exception that wins over the "
++"other rules. A comment is a line of its own that starts with <code>!</code>. "
++"Rules with <code>$ctag</code>, <code>$client</code>, <code>$dnstype</code> "
++"and rules for the browser (cosmetic) are left out."
++msgstr ""
++"Одно правило в строке, в формате фильтров AdGuard: "
++"<code>||example.com^</code> — домен и его поддомены, "
++"<code>@@||example.com^$important</code> — исключение, которое сильнее "
++"остальных правил. Комментарий — отдельная строка, начинающаяся с "
++"<code>!</code>. Правила с <code>$ctag</code>, <code>$client</code>, "
++"<code>$dnstype</code> и правила для браузера (косметические) не используются."
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+new file mode 100644
+index 0000000..e4476cf
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -0,0 +1,197 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Rule sets in the AdGuard filter format (||example.com^, @@ exceptions,
++ * $important, hosts lines, plain domains, /regex/). sing-box loads only its
++ * own rule-set formats, so the text is turned into a binary rule set with
++ * "sing-box rule-set convert --type adguard" and loaded as a local file.
++ * sing-box reloads a local rule set when its file changes, so a new list or
++ * a new rule of the settings works without a restart.
++ *
++ * Used by generate_client.uc, update_rulesets.uc and the rpcd plugin.
++ */
++
++'use strict';
++
++import { access, popen, readfile, rename, stat, unlink, writefile } from 'fs';
++
++export const ADGUARD_CACHE = '/etc/homeproxy/ruleset/adguard';
++export const ADGUARD_RUN = '/var/run/homeproxy/adguard';
++export const ADGUARD_MANIFEST = ADGUARD_RUN + '/manifest.json';
++
++const SING_BOX = '/usr/bin/sing-box';
++/* Never matches (.invalid is reserved): a rule set without rules is built
++ * with it, so that rules added later work without a restart */
++const NO_RULES = '||rule-set-has-no-rules.invalid^';
++const MAX_SIZE = 32 * 1024 * 1024;
++
++function shq(s) {
++	return `'${replace(s, "'", "'\\''")}'`;
++}
++
++function mkdir_p(path) {
++	system(`mkdir -p ${shq(path)}`);
++}
++
++/* The type "inline" (rules in the settings) is always in this format */
++export function adguard_is(cfg) {
++	return cfg?.type === 'inline' || (cfg?.format === 'adguard' && cfg?.type in [ 'local', 'remote' ]);
++};
++
++export function adguard_cache_path(cfg) {
++	return `${ADGUARD_CACHE}/${cfg['.name']}.txt`;
++};
++
++/* The text of a rule set, null when there is none (yet) */
++export function adguard_text(cfg) {
++	switch (cfg.type) {
++	case 'inline': {
++		const rules = cfg.rules;
++		return join('\n', (type(rules) === 'array') ? rules : (rules ? [ rules ] : [])) + '\n';
++	}
++	case 'local':
++		return cfg.path ? readfile(cfg.path) : null;
++	case 'remote':
++		return readfile(adguard_cache_path(cfg));
++	}
++	return null;
++};
++
++/* Runs the converter; returns [ ok, parsed, total, error ] */
++function convert(txt, srs) {
++	unlink(srs);
++	const fd = popen(`${SING_BOX} rule-set convert --type adguard --output ${shq(srs)} ${shq(txt)} 2>&1`);
++	const out = fd ? fd.read('all') : '';
++	const code = fd ? fd.close() : 1;
++	const clean = replace(out || '', /\x1b\[[0-9;]*m/g, '');
++	const m = match(clean, /parsed rules: ([0-9]+)\/([0-9]+)/);
++	if (code === 0 && stat(srs))
++		return [ true, m ? int(m[1]) : null, m ? int(m[2]) : null, null ];
++
++	const lines = filter(split(clean, '\n'), (l) => length(trim(l)) && !match(l, /^DEBUG/));
++	return [ false, null, null, replace(trim(lines[-1] || 'convert failed'), /^FATAL\[[0-9]+\] */, '') ];
++}
++
++/* A text in this format at all: the converter finds at least one rule */
++export function adguard_check_text(file) {
++	const srs = file + '.check.srs';
++	const res = convert(file, srs);
++	unlink(srs);
++	return res;
++};
++
++/* Builds the rule set "tag" from the texts of cfgs (one, or several that
++ * one rule names: then their exceptions cover each other, as in AdGuard
++ * Home). Returns { ok, path, message, changed }. The files are replaced only
++ * when the text changed, so sing-box does not reload for nothing. */
++export function adguard_build(tag, cfgs) {
++	mkdir_p(ADGUARD_RUN);
++
++	let text = '', missing = [];
++	for (let cfg in cfgs) {
++		const t = adguard_text(cfg);
++		if (t == null)
++			push(missing, cfg.label || cfg['.name']);
++		else
++			text += t + ((substr(t, -1) === '\n') ? '' : '\n');
++	}
++	if (length(missing) === length(cfgs))
++		return { ok: false, message: `no list yet (${join(', ', missing)})` };
++
++	const txt = `${ADGUARD_RUN}/${tag}.txt`, srs = `${ADGUARD_RUN}/${tag}.srs`,
++	      info = `${ADGUARD_RUN}/${tag}.info`;
++	const missing_note = length(missing) ? `, no list yet: ${join(', ', missing)}` : '';
++	if (readfile(txt) === text && stat(srs))
++		return { ok: true, path: srs, message: trim(readfile(info) || '') + missing_note, changed: false };
++
++	writefile(txt + '.new', text);
++	const res = convert(txt + '.new', srs + '.new');
++	let ok = res[0], err = res[3], message;
++	if (!ok && match(err || '', /empty or all rules are unsupported/)) {
++		writefile(txt + '.tmp', text + NO_RULES + '\n');
++		ok = convert(txt + '.tmp', srs + '.new')[0];
++		unlink(txt + '.tmp');
++		message = 'no supported rules, matches nothing';
++	} else if (ok) {
++		/* the converter counts only when it leaves rules out */
++		const n = (res[2] != null) ? res[1] :
++			length(filter(split(text, '\n'), (l) => match(l, /^[ \t]*[^ \t!#]/)));
++		message = ((res[2] != null) ? `${n} of ${res[2]}` : `${n}`) + ((n == 1) ? ' rule' : ' rules');
++	}
++	if (!ok) {
++		unlink(txt + '.new');
++		unlink(srs + '.new');
++		return { ok: false, message: err || 'convert failed' };
++	}
++
++	rename(txt + '.new', txt);
++	rename(srs + '.new', srs);
++	writefile(info, message + '\n');
++	return { ok: true, path: srs, message: message + missing_note, changed: true };
++};
++
++/* As update_interval of sing-box: "1d", "12h", "1h30m", or a number of
++ * seconds; 1 day by default */
++export function adguard_interval(str) {
++	str = trim(str || '');
++	if (match(str, /^[0-9]+$/))
++		return int(str) || 86400;
++	if (!match(str, /^([0-9]+[smhd])+$/))
++		return 86400;
++
++	let sec = 0;
++	for (let m in match(str, /([0-9]+)([smhd])/g))
++		sec += int(m[1]) * ({ s: 1, m: 60, h: 3600, d: 86400 })[m[2]];
++	return sec || 86400;
++};
++
++export function adguard_due(cfg, now) {
++	const st = stat(adguard_cache_path(cfg));
++	return !st || (now - st.mtime >= adguard_interval(cfg.update_interval));
++};
++
++/* Downloads a remote list into the cache: through homeproxy (its mixed
++ * port, when proxy_port is given and curl is there), then directly. The
++ * file is kept only if the converter finds rules in it, so an error page
++ * does not replace a good list. Returns 'updated', 'unchanged' or an error. */
++export function adguard_download(cfg, proxy_port) {
++	if (!match(cfg.url || '', /^https?:\/\//))
++		return 'no http(s) URL';
++
++	mkdir_p(ADGUARD_CACHE);
++	const cache = adguard_cache_path(cfg), tmp = cache + '.new';
++	const curl = !!access('/usr/bin/curl');
++	let ways = [];
++	if (curl && proxy_port)
++		push(ways, `/usr/bin/curl -fsSL --max-time 60 --max-filesize ${MAX_SIZE} --noproxy '' -x socks5h://127.0.0.1:${int(proxy_port)} -o ${shq(tmp)} ${shq(cfg.url)}`);
++	push(ways, curl ?
++		`/usr/bin/curl -fsSL --max-time 60 --max-filesize ${MAX_SIZE} -o ${shq(tmp)} ${shq(cfg.url)}` :
++		`/usr/bin/wget -q -T 30 -O ${shq(tmp)} ${shq(cfg.url)}`);
++
++	let got = false;
++	for (let cmd in ways) {
++		unlink(tmp);
++		if (system(`${cmd} >/dev/null 2>&1`) === 0 && stat(tmp)?.size > 0 && stat(tmp).size <= MAX_SIZE) {
++			got = true;
++			break;
++		}
++	}
++	if (!got) {
++		unlink(tmp);
++		return 'download failed';
++	}
++
++	const check = adguard_check_text(tmp);
++	if (!check[0]) {
++		unlink(tmp);
++		return `not a list in the AdGuard filter format (${check[3]})`;
++	}
++	if (readfile(tmp) === readfile(cache)) {
++		/* the cache file is touched, the interval counts from now */
++		system(`touch ${shq(cache)}`);
++		unlink(tmp);
++		return 'unchanged';
++	}
++	rename(tmp, cache);
++	return 'updated';
++};
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 5473832..bf4e735 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -16,6 +16,7 @@ import {
+ 	getTime, isEmpty, parseURL, strToBool, strToInt, strToTime,
+ 	removeBlankAttrs, validation, HP_DIR, RUN_DIR
+ } from 'homeproxy';
++import { adguard_is, adguard_build, ADGUARD_MANIFEST } from 'adguard';
+ 
+ const ubus = connect();
+ 
+@@ -468,6 +469,34 @@ function get_resolver(cfg) {
+ 	}
+ }
+ 
++/* Rule sets in the AdGuard filter format (see adguard.uc) are built here
++ * into local binary rule sets. The ones a rule names together become one
++ * rule set, so their exceptions (@@) cover each other as in AdGuard Home.
++ * One that cannot be built (a list not downloaded yet, an error) is left
++ * out as a rule set that is off, and the log says why; update_rulesets.uc
++ * reloads homeproxy once it can be built. */
++let adguard_tags = {}, adguard_failed = {};
++function adguard_tag(sections, user) {
++	sections = sort([ ...sections ]);
++	const tag = 'cfg-' + join('+', sections) + '-rule',
++	      labels = join(', ', map(sections, (s) => `"${uci.get(uciconfig, s, 'label') || s}"`));
++
++	if (!(tag in adguard_tags) && !(tag in adguard_failed)) {
++		const res = adguard_build(tag, map(sections, (s) => uci.get_all(uciconfig, s)));
++		if (res.ok) {
++			adguard_tags[tag] = { path: res.path, sections: sections };
++			warn(`${getTime()} [DAEMON] AdGuard rule set ${labels}: ${res.message}\n`);
++		} else {
++			adguard_failed[tag] = sections;
++			foreign_warn(user, `AdGuard rule set ${labels}: ${res.message}, left out`);
++		}
++	} else if (tag in adguard_failed) {
++		foreign_warn(user, `AdGuard rule set ${labels} is left out`);
++	}
++
++	return (tag in adguard_tags) ? tag : null;
++}
++
+ /* A rule set that is off or gone while a rule still names it made sing-box
+  * refuse the whole configuration ("rule-set not found"). It is left out of
+  * the rule, and the log says so; a rule with none of its rule sets left is
+@@ -476,14 +505,24 @@ function get_ruleset(cfg, user) {
+ 	if (isEmpty(cfg))
+ 		return null;
+ 
+-	let rules = [];
++	let rules = [], adguard = [];
+ 	for (let i in cfg) {
+ 		if (!isEmpty(i) && (uci.get(uciconfig, i) !== uciruleset || uci.get(uciconfig, i, 'enabled') !== '1')) {
+ 			foreign_warn(user, `rule set "${i}" is off or gone and is left out`);
+ 			continue;
+ 		}
++		if (!isEmpty(i) && adguard_is(uci.get_all(uciconfig, i))) {
++			if (!(i in adguard))
++				push(adguard, i);
++			continue;
++		}
+ 		push(rules, isEmpty(i) ? null : 'cfg-' + i + '-rule');
+ 	}
++	if (length(adguard)) {
++		const tag = adguard_tag(adguard, user);
++		if (tag)
++			push(rules, tag);
++	}
+ 	return rules;
+ }
+ 
+@@ -1382,7 +1421,7 @@ if (!isEmpty(main_node)) {
+ 
+ 	/* Rule set */
+ 	uci.foreach(uciconfig, uciruleset, (cfg) => {
+-		if (cfg.enabled !== '1')
++		if (cfg.enabled !== '1' || adguard_is(cfg))
+ 			return null;
+ 
+ 		push(config.route.rule_set, {
+@@ -1395,6 +1434,13 @@ if (!isEmpty(main_node)) {
+ 			update_interval: cfg.update_interval
+ 		});
+ 	});
++	for (let tag, ag in adguard_tags)
++		push(config.route.rule_set, {
++			type: 'local',
++			tag: tag,
++			format: 'binary',
++			path: ag.path
++		});
+ }
+ /* Routing rules end */
+ 
+@@ -1576,4 +1622,23 @@ if (dns_pool || length(dns_rule_backup_messages)) {
+ 		warn(`${getTime()} [DAEMON] Backup DNS servers of ${m}\n`);
+ }
+ 
++/* For update_rulesets.uc and the init script: the AdGuard rule sets of
++ * this configuration, and whether one of them is downloaded by URL */
++{
++	let built = {}, remote = false;
++	for (let tag, ag in adguard_tags)
++		built[tag] = ag.sections;
++	for (let tag, sections in { ...built, ...adguard_failed })
++		for (let s in sections)
++			if (uci.get(uciconfig, s, 'type') === 'remote')
++				remote = true;
++	system('mkdir -p ' + RUN_DIR + '/adguard');
++	writefile(ADGUARD_MANIFEST, sprintf('%.J\n', {
++		active: length(built) + length(adguard_failed) > 0,
++		remote: remote,
++		built: built,
++		failed: adguard_failed
++	}));
++}
++
+ writefile(RUN_DIR + '/sing-box-c.json', sprintf('%.J\n', removeBlankAttrs(config)));
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+new file mode 100755
+index 0000000..0ba2123
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -0,0 +1,102 @@
++#!/usr/bin/ucode
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Rule sets in the AdGuard filter format (see adguard.uc):
++ * - without an argument (cron, and once after the start): downloads the
++ *   lists by URL whose update interval has passed, then rebuilds the rule
++ *   sets of the running configuration whose text changed (sing-box reloads
++ *   them by itself);
++ * - "local": only rebuilds (after a rule of the settings was added).
++ * A rule set left out at the start (its list was not downloaded yet) that
++ * can be built now makes homeproxy reload, so the configuration gets it.
++ */
++
++'use strict';
++
++import { mkdir, open, readfile, rmdir, stat } from 'fs';
++import { cursor } from 'uci';
++
++import { getTime, RUN_DIR } from 'homeproxy';
++import { adguard_is, adguard_build, adguard_due, adguard_download, ADGUARD_MANIFEST } from 'adguard';
++
++const uci = cursor();
++uci.load('homeproxy');
++
++const mode = ARGV[0] || 'update';
++const lock = RUN_DIR + '/adguard.lock';
++
++function log(msg) {
++	const logfile = open(`${RUN_DIR}/homeproxy.log`, 'a');
++	if (logfile) {
++		logfile.write(`${getTime()} [RULESET] ${msg}\n`);
++		logfile.close();
++	}
++}
++
++/* One run at a time; a lock older than 10 minutes is from a run that died */
++const lst = stat(lock);
++if (lst && time() - lst.mtime > 600)
++	rmdir(lock);
++if (!mkdir(lock))
++	exit(0);
++
++const manifest = json(readfile(ADGUARD_MANIFEST) || '{}') || {};
++const label = (s) => `"${uci.get('homeproxy', s, 'label') || s}"`;
++
++/* Only the lists the running configuration uses are downloaded */
++if (mode !== 'local') {
++	const now = time(), port = uci.get('homeproxy', 'infra', 'mixed_port') || '5330';
++	let done = {};
++	for (let tag, sections in { ...(manifest.built || {}), ...(manifest.failed || {}) })
++		for (let s in sections) {
++			const cfg = uci.get_all('homeproxy', s);
++			if (done[s] || !cfg || cfg['.type'] !== 'ruleset' || cfg.enabled !== '1' ||
++			    cfg.type !== 'remote' || !adguard_is(cfg) || !adguard_due(cfg, now))
++				continue;
++
++			done[s] = true;
++			const res = adguard_download(cfg, port);
++			if (res !== 'unchanged')
++				log(`${label(s)}: ${res}`);
++		}
++}
++
++/* A rule set whose rule sets are gone or changed type waits for the reload
++ * that the change of the settings brings */
++function cfgs_of(sections) {
++	let cfgs = [];
++	for (let s in sections) {
++		const cfg = uci.get_all('homeproxy', s);
++		if (!cfg || cfg['.type'] !== 'ruleset' || cfg.enabled !== '1' || !adguard_is(cfg))
++			return null;
++		push(cfgs, cfg);
++	}
++	return cfgs;
++}
++
++for (let tag, sections in (manifest.built || {})) {
++	const cfgs = cfgs_of(sections);
++	if (!cfgs)
++		continue;
++
++	const res = adguard_build(tag, cfgs);
++	if (!res.ok)
++		log(`${join(', ', map(sections, label))}: ${res.message}, the previous rule set stays`);
++	else if (res.changed)
++		log(`${join(', ', map(sections, label))}: ${res.message}`);
++}
++
++let reload = false;
++for (let tag, sections in (manifest.failed || {})) {
++	const cfgs = cfgs_of(sections);
++	if (cfgs && adguard_build(tag, cfgs).ok) {
++		log(`${join(', ', map(sections, label))}: can be built now, homeproxy reloads`);
++		reload = true;
++	}
++}
++
++rmdir(lock);
++
++if (reload)
++	system('/etc/init.d/homeproxy reload >/dev/null 2>&1');
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 1988e1d..cde60e8 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -105,6 +105,18 @@ start_service() {
+ 			/etc/init.d/cron restart
+ 		fi
+ 
++		# Rule sets in the AdGuard filter format (generate_client.uc builds
++		# them): update_rulesets.uc downloads the lists by URL and rebuilds
++		# the rule sets whose text changed; hourly, and once after the start.
++		if grep -qs '"active": true' "$RUN_DIR/adguard/manifest.json"; then
++			sed -i "/#${CONF}_rulesets/d" "/etc/crontabs/root" 2>"/dev/null"
++			echo -e "17 * * * * ucode -S $HP_DIR/scripts/update_rulesets.uc #${CONF}_rulesets" >> "/etc/crontabs/root"
++			/etc/init.d/cron restart
++			if grep -qs '"remote": true' "$RUN_DIR/adguard/manifest.json"; then
++				( sleep 30; ucode -S "$HP_DIR/scripts/update_rulesets.uc" ) >"/dev/null" 2>&1 &
++			fi
++		fi
++
+ 		# DNSMasq rules
+ 		local ipv6_support dns_port
+ 		config_get_bool ipv6_support "config" "ipv6_support" "0"
+@@ -328,7 +340,7 @@ start_service() {
+ }
+ 
+ stop_service() {
+-	sed -i "/#${CONF}_autosetup/d" "/etc/crontabs/root" 2>"/dev/null"
++	sed -i -e "/#${CONF}_autosetup/d" -e "/#${CONF}_rulesets/d" "/etc/crontabs/root" 2>"/dev/null"
+ 	/etc/init.d/cron restart >"/dev/null" 2>&1
+ 
+ 	# Setup firewall

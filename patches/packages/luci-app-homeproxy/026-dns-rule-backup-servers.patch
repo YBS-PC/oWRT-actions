@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 11:00:00 +0000
+Subject: [PATCH] feat(client): backup DNS servers for a DNS rule
+Requires: 015-foreign-settings 016-dns-backup-servers
+
+A DNS rule with the action "route" can ask more DNS servers when its
+server does not answer in time or answers other than NOERROR or
+NXDOMAIN, only for its own queries (016 does it for the default DNS
+server).
+
+- Fields of the DNS rule: "Backup DNS servers" (off, fallback, race),
+  the servers in order (default DNS, system DNS, enabled DNS servers)
+  and the timeout of one server (2 s by default).
+- The rule becomes "evaluate" and "respond" rules of sing-box 1.14:
+  fallback - one server after another, NOERROR or NXDOMAIN is the
+  answer, the last server answers whatever it gets; race - all at once,
+  the first NOERROR or NXDOMAIN wins, else the server of the rule.
+- sing-box refuses these rules while DNS rules set a strategy or match
+  an IP address: then the configuration is checked without them (and
+  without the backup servers of 016 if it still fails), the servers of
+  the rules are used and the log says why. A core before 1.14 only
+  logs a warning.
+- Without the field the configuration is as before.
+
+Checked: 23 generator cases on the official sing-box and
+sing-box-extended, "sing-box check" passes. Live, local upstreams: the server of
+the rule closed - the backup answers at once; silent - the backup
+after the timeout; race; SERVFAIL and REFUSED - the backup; NXDOMAIN
+is final; other domains go to the default server.
+---
+ .../luci-static/resources/view/homeproxy/client.js |  42 ++++++
+ po/ru/homeproxy.po                                 |  16 +++
+ root/etc/homeproxy/scripts/generate_client.uc      | 144 ++++++++++++++++++---
+ 3 files changed, 184 insertions(+), 18 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 645f4f1..9b40662 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1337,6 +1337,48 @@ return view.extend({
+ 		so.editable = true;
+ 		so.depends('action', 'route');
+ 
++		so = ss.taboption('field_other', form.ListValue, 'fallback_mode', _('Backup DNS servers'),
++			_('Ask more DNS servers when the server of this rule does not answer in time or answers with an error. Only for the queries of this rule. Needs sing-box 1.14 or newer; with DNS rules that set a strategy or match an IP address sing-box does not take them, the log then says so.'));
++		so.value('', _('None'));
++		so.value('fallback', _('One after another'));
++		so.value('race', _('All at once, the first answer wins'));
++		so.depends('action', 'route');
++		so.modalonly = true;
++
++		so = ss.taboption('field_other', form.DynamicList, 'fallback_server', _('Backup DNS server'),
++			_('Asked in this order, after the server of this rule.'));
++		so.load = function(section_id) {
++			delete this.keylist;
++			delete this.vallist;
++
++			this.value('default-dns', _('Default DNS (issued by WAN)'));
++			this.value('system-dns', _('System DNS'));
++			uci.sections(data[0], 'dns_server', (res) => {
++				if (res.enabled === '1')
++					this.value(res['.name'], res.label);
++			});
++
++			return this.super('load', section_id);
++		}
++		so.validate = function(section_id, value) {
++			for (let v of (Array.isArray(value) ? value : [ value ]))
++				if (section_id && v && !this.keylist.includes(v))
++					return _('Expecting: %s').format(_('a DNS server from the list'));
++
++			return true;
++		}
++		so.depends({ action: 'route', fallback_mode: 'fallback' });
++		so.depends({ action: 'route', fallback_mode: 'race' });
++		so.modalonly = true;
++
++		so = ss.taboption('field_other', form.Value, 'fallback_timeout', _('DNS server timeout'),
++			_('How long to wait for each DNS server, in seconds.'));
++		so.datatype = 'range(1, 30)';
++		so.placeholder = '2';
++		so.depends({ action: 'route', fallback_mode: 'fallback' });
++		so.depends({ action: 'route', fallback_mode: 'race' });
++		so.modalonly = true;
++
+ 		so = ss.taboption('field_other', form.ListValue, 'domain_strategy', _('Domain strategy'),
+ 			_('Set domain strategy for this query.'));
+ 		for (let i in hp.dns_strategy)
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index e376105..2f9f754 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3417,3 +3417,19 @@ msgid ""
+ msgstr ""
+ "Не больше 50000: sing-box складывает его с задержкой в 16-битном числе, "
+ "большие значения переполняются."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"Ask more DNS servers when the server of this rule does not answer in time or "
++"answers with an error. Only for the queries of this rule. Needs sing-box "
++"1.14 or newer; with DNS rules that set a strategy or match an IP address "
++"sing-box does not take them, the log then says so."
++msgstr ""
++"Спрашивать другие DNS-серверы, если сервер этого правила не ответил вовремя "
++"или ответил ошибкой. Только для запросов этого правила. Нужен sing-box 1.14 "
++"или новее; если в DNS-правилах задана стратегия или проверка IP-адреса, "
++"sing-box их не примет, и в журнале будет сказано об этом."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Asked in this order, after the server of this rule."
++msgstr "Спрашиваются в этом порядке, после сервера этого правила."
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index e86b633..5473832 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -519,6 +519,73 @@ if (!isEmpty(ntp_server))
+ 	};
+ 
+ /* DNS start */
++/* Backup DNS servers of a DNS rule (custom routing, sing-box 1.14+): a
++ * rule that routes to a DNS server can have more servers, built from the
++ * evaluate and respond DNS rules as the backup servers below:
++ * - fallback: one after another, the next one is asked when the previous
++ *   one does not answer in time or answers other than NOERROR or NXDOMAIN;
++ *   the last one answers whatever it gets;
++ * - race: all at once, the first NOERROR or NXDOMAIN answer wins; if none
++ *   comes, the server of the rule answers as before.
++ * Each of these rules has the conditions of the rule, so other queries are
++ * not affected. dns_rules_backup gets the rules with them; it is used only
++ * if sing-box takes it (see sing_box_check below). */
++let dns_rules_backup = [], dns_rule_backup_messages = [];
++const dns_rule_action_keys = [ 'action', 'server', 'strategy', 'disable_cache', 'rewrite_ttl',
++	'client_subnet', 'method', 'no_drop', 'rcode', 'answer', 'ns', 'extra' ];
++
++function dns_rule_with_backup(cfg, rule) {
++	const mode = cfg.fallback_mode;
++	if (rule.action !== 'route' || !(mode in [ 'fallback', 'race' ]))
++		return [ rule ];
++
++	const user = rule_user('DNS rule', cfg);
++	if (sing_box_version && legacy_dns_cache) {
++		foreign_warn(user, 'backup DNS servers need sing-box 1.14 or newer, only its server is used');
++		return [ rule ];
++	}
++
++	let tags = [ rule.server ];
++	for (let entry in (cfg.fallback_server || [])) {
++		const tag = get_resolver(entry);
++		if (tag && !(tag in tags))
++			push(tags, tag);
++	}
++	if (length(tags) < 2) {
++		foreign_warn(user, 'no backup DNS server is set, only its server is used');
++		return [ rule ];
++	}
++
++	let cond = {}, opts = {};
++	for (let k, v in rule)
++		if (!(k in dns_rule_action_keys))
++			cond[k] = v;
++	for (let k in [ 'strategy', 'disable_cache', 'rewrite_ttl', 'client_subnet' ])
++		opts[k] = rule[k];
++
++	const timeout = `${strToInt(cfg.fallback_timeout) || 2}s`,
++	      prefix = `dns-rule-${cfg['.name']}-`;
++	let rules = [];
++	for (let i, tag in tags) {
++		if (mode === 'fallback' && i === length(tags) - 1)
++			break;
++
++		push(rules, { ...cond, action: 'evaluate', server: tag, tag: prefix + (i + 1), timeout: timeout, ...opts });
++		if (mode === 'fallback')
++			for (let rcode in [ 'NOERROR', 'NXDOMAIN' ])
++				push(rules, { match_response: prefix + (i + 1), response_rcode: rcode, action: 'respond' });
++	}
++	if (mode === 'race')
++		for (let rcode in [ 'NOERROR', 'NXDOMAIN' ])
++			for (let i = 0; i < length(tags); i++)
++				push(rules, { match_response: prefix + (i + 1), response_rcode: rcode, action: 'respond', race: true });
++
++	push(rules, { ...cond, action: 'route', server: (mode === 'fallback') ? tags[length(tags) - 1] : tags[0], ...opts });
++
++	push(dns_rule_backup_messages, `${user}: ${join(', ', tags)}, ${mode}, ${timeout} each`);
++	return rules;
++}
++
+ /* Default settings */
+ config.dns = {
+ 	servers: [
+@@ -663,7 +730,7 @@ if (!isEmpty(main_node)) {
+ 		if (ruleset_left_none(rule_set, 'DNS rule', cfg))
+ 			return;
+ 
+-		push(config.dns.rules, {
++		const rule = {
+ 			ip_version: strToInt(cfg.ip_version),
+ 			query_type: parse_dnsquery(cfg.query_type),
+ 			network: cfg.network,
+@@ -701,7 +768,9 @@ if (!isEmpty(main_node)) {
+ 			answer: cfg.predefined_answer,
+ 			ns: cfg.predefined_ns,
+ 			extra: cfg.predefined_extra
+-		});
++		};
++		push(config.dns.rules, rule);
++		push(dns_rules_backup, ...dns_rule_with_backup(cfg, rule));
+ 	});
+ 
+ 	if (isEmpty(config.dns.rules))
+@@ -1432,8 +1501,9 @@ system('mkdir -p ' + RUN_DIR);
+ /* With the evaluate and respond rules sing-box uses its new DNS rule mode,
+  * which refuses some older DNS rules: one with a strategy (as in the bypass
+  * mainland China mode) or an IP match without match_response. So sing-box
+- * is asked: if it refuses the configuration with the backup DNS servers but
+- * not the one without them, they are left out and the log says why. */
++ * is asked: if it refuses the configuration with the backup DNS servers (of
++ * the DNS server and of DNS rules) but not one with fewer of them, those are
++ * left out and the log says why. */
+ function sing_box_check() {
+ 	const bin = '/usr/bin/sing-box', file = RUN_DIR + '/sing-box-c.check.json';
+ 	writefile(file, sprintf('%.J\n', removeBlankAttrs(config)));
+@@ -1448,24 +1518,62 @@ function sing_box_check() {
+ 	return replace(trim(lines[-1] || 'unknown error'), /^FATAL\[[0-9]+\] */, '');
+ }
+ 
+-if (dns_pool) {
+-	const err = sing_box_check();
+-	if (err) {
+-		const with_pool = { servers: config.dns.servers, rules: config.dns.rules, final: config.dns.final };
+-		config.dns.servers = dns_pool.servers;
+-		config.dns.rules = dns_pool.rules;
+-		config.dns.final = dns_pool.final;
+-		if (sing_box_check() === null) {
+-			foreign_warn('Backup DNS servers', `sing-box does not take them with these settings, only the DNS server is used (${err})`);
+-			dns_pool = null;
+-		} else {
+-			config.dns.servers = with_pool.servers;
+-			config.dns.rules = with_pool.rules;
+-			config.dns.final = with_pool.final;
++if (dns_pool || length(dns_rule_backup_messages)) {
++	/* Without the backup servers of the DNS server, config.dns is dns_pool;
++	 * dns_rules_backup takes the place of the DNS rules (custom routing,
++	 * where the DNS rules are all of config.dns.rules before the pool). */
++	const plain = dns_pool || config.dns,
++	      pool_rules = dns_pool ? slice(config.dns.rules, length(dns_pool.rules || [])) : [],
++	      with_pool = { servers: config.dns.servers, final: config.dns.final };
++	const variant = (backup, pool) => {
++		const rules = [ ...((backup ? dns_rules_backup : plain.rules) || []), ...(pool ? pool_rules : []) ];
++		return {
++			servers: pool ? with_pool.servers : plain.servers,
++			rules: length(rules) ? rules : null,
++			final: pool ? with_pool.final : plain.final,
++			backup: backup,
++			pool: pool
++		};
++	};
++
++	const rule_backup = !!length(dns_rule_backup_messages);
++	let variants = [ variant(rule_backup, !!dns_pool) ];
++	if (dns_pool && rule_backup)
++		push(variants, variant(false, true), variant(true, false));
++	push(variants, variant(false, false));
++
++	let err = null, chosen = null;
++	for (let v in variants) {
++		config.dns.servers = v.servers;
++		config.dns.rules = v.rules;
++		config.dns.final = v.final;
++		const e = sing_box_check();
++		if (e === null) {
++			chosen = v;
++			break;
+ 		}
++		err ??= e;
++	}
++	if (!chosen) {
++		/* refused anyway: the full configuration, the init script reports */
++		chosen = variants[0];
++		config.dns.servers = chosen.servers;
++		config.dns.rules = chosen.rules;
++		config.dns.final = chosen.final;
++	}
++
++	if (dns_pool && !chosen.pool) {
++		foreign_warn('Backup DNS servers', `sing-box does not take them with these settings, only the DNS server is used (${err})`);
++		dns_pool = null;
++	}
++	if (rule_backup && !chosen.backup) {
++		foreign_warn('Backup DNS servers of DNS rules', `sing-box does not take them with these settings, only the servers of the rules are used (${err})`);
++		dns_rule_backup_messages = [];
+ 	}
+ 	if (dns_pool)
+ 		warn(`${getTime()} [DAEMON] Backup DNS servers: ${dns_pool.message}\n`);
++	for (let m in dns_rule_backup_messages)
++		warn(`${getTime()} [DAEMON] Backup DNS servers of ${m}\n`);
+ }
+ 
+ writefile(RUN_DIR + '/sing-box-c.json', sprintf('%.J\n', removeBlankAttrs(config)));
