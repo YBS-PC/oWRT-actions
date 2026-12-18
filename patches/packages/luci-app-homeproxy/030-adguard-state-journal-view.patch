@@ -1,0 +1,523 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 15:00:00 +0000
+Subject: [PATCH] feat: state of AdGuard rule sets, DNS journal view
+Requires: 027-adguard-rule-sets 028-dns-journal
+
+- Rule sets: the column "State" for lists in the AdGuard filter format:
+  rules taken ("N of M rules", $ctag dropped, comments cut), the time
+  of the download or of the local file, the last failed download, a
+  list left out of its rules, a list no rule of the running
+  configuration uses. "Update now" downloads a list by URL at once
+  (rpcd adguard_update in the background, update_rulesets.uc force),
+  the column follows (rpcd adguard_status). adguard.uc keeps the result
+  of the last download in /var/run.
+- DNS journal: no refresh while the pointer is over the table (new rows
+  moved the row under a button), the date for queries of another day,
+  the number of queries and of blocked ones, the AdGuard rule sets of a
+  DNS rule as the hint of its cell.
+
+Checked: rpcd methods with a local HTTP server (download, 404, a bad
+section name); LuCI with luci-base in Chromium: the column, the button
+and its notification, the pause, dates, counts.
+---
+ .../luci-static/resources/view/homeproxy/client.js | 98 +++++++++++++++++++++-
+ .../luci-static/resources/view/homeproxy/status.js | 43 ++++++++--
+ po/ru/homeproxy.po                                 | 96 +++++++++++++++++++++
+ root/etc/homeproxy/scripts/adguard.uc              | 39 ++++++++-
+ root/etc/homeproxy/scripts/update_rulesets.uc      | 14 +++-
+ root/usr/share/rpcd/ucode/luci.homeproxy           | 26 ++++++
+ 6 files changed, 304 insertions(+), 12 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 4d0c9e4..89484e4 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -5,11 +5,13 @@
+  */
+ 
+ 'use strict';
++'require dom';
+ 'require form';
+ 'require network';
+ 'require poll';
+ 'require rpc';
+ 'require uci';
++'require ui';
+ 'require validation';
+ 'require view';
+ 
+@@ -38,6 +40,94 @@ const callWriteDomainList = rpc.declare({
+ 	expect: { '': {} }
+ });
+ 
++const callAdguardStatus = rpc.declare({
++	object: 'luci.homeproxy',
++	method: 'adguard_status',
++	expect: { sections: {} }
++});
++
++const callAdguardUpdate = rpc.declare({
++	object: 'luci.homeproxy',
++	method: 'adguard_update',
++	params: ['section'],
++	expect: { '': {} }
++});
++
++/* Messages of adguard.uc in the language of LuCI */
++function adguardMessage(msg) {
++	return String(msg || '').split(', ').map((p) => {
++		let m;
++		if ((m = p.match(/^(\d+) of (\d+) rules?$/)))
++			return _('%d of %d rules').format(+m[1], +m[2]);
++		if ((m = p.match(/^(\d+) rules?$/)))
++			return _('%d rules').format(+m[1]);
++		if ((m = p.match(/^\$ctag left out in (\d+)$/)))
++			return _('$ctag dropped in %d').format(+m[1]);
++		if ((m = p.match(/^a comment cut in (\d+)$/)))
++			return _('comment cut in %d').format(+m[1]);
++		if ((m = p.match(/^no list yet: (.*)$/)))
++			return _('no list yet: %s').format(m[1]);
++		return {
++			'no supported rules': _('no supported rules'),
++			'matches nothing': _('matches nothing'),
++			'updated': _('updated'),
++			'unchanged': _('unchanged'),
++			'download failed': _('download failed'),
++			'no http(s) URL': _('no http(s) URL')
++		}[p] || p.replace(/^not a list in the AdGuard filter format/, _('not a list in the AdGuard filter format'));
++	}).join(', ');
++}
++
++/* The column "State" of AdGuard rule sets, with "Update now" for a list by URL */
++function renderAdguardState(section_id, states) {
++	const st = states[section_id];
++	if (!st)
++		return '';
++
++	const date = (t) => new Date(t * 1000).toLocaleString();
++	const red = (t) => E('span', { 'style': 'color: red;' }, t);
++	let lines = [];
++	if (st.built.length)
++		lines.push(adguardMessage(st.built[0]));
++	else if (st.left_out)
++		lines.push(red(_('left out of its rules: no list yet')));
++	else
++		lines.push(E('em', {}, _('not in a rule of the running configuration')));
++
++	if (st.type === 'remote') {
++		lines.push(st.file_time ? _('downloaded %s').format(date(st.file_time)) : red(_('not downloaded yet')));
++		if (st.download && !['updated', 'unchanged'].includes(st.download.result))
++			lines.push(red(_('last try %s: %s').format(date(st.download.time), adguardMessage(st.download.result))));
++	} else if (st.type === 'local' && !st.file_time) {
++		lines.push(red(_('no such file')));
++	}
++
++	const node = E('div', {}, lines.reduce((a, l) => a.concat(a.length ? [ E('br'), l ] : [ l ]), []));
++	if (st.type === 'remote')
++		node.appendChild(E('div', {}, E('button', {
++			'class': 'btn cbi-button cbi-button-action',
++			'click': ui.createHandlerFn(this, () => {
++				const before = st.download?.time || 0;
++				return L.resolveDefault(callAdguardUpdate(section_id), {}).then(() => {
++					let tries = 45;
++					const check = () => L.resolveDefault(callAdguardStatus(), {}).then((res) => {
++						const now = res[section_id];
++						if (now && (now.download?.time || 0) > before) {
++							Object.assign(states, res);
++							dom.content(node, renderAdguardState(section_id, states));
++							ui.addNotification(null, E('p', '%s: %s'.format(uci.get('homeproxy', section_id, 'label') || section_id,
++								adguardMessage(now.download.result))), 'info');
++						} else if (--tries > 0)
++							return new Promise((r) => setTimeout(r, 2000)).then(check);
++					});
++					return check();
++				});
++			})
++		}, [ _('Update now') ])));
++
++	return node;
++}
++
+ function getServiceStatus() {
+ 	return L.resolveDefault(callServiceList('homeproxy'), {}).then((res) => {
+ 		let isRunning = false;
+@@ -77,7 +167,8 @@ return view.extend({
+ 		return Promise.all([
+ 			uci.load('homeproxy'),
+ 			hp.getBuiltinFeatures(),
+-			network.getHostHints()
++			network.getHostHints(),
++			L.resolveDefault(callAdguardStatus(), {})
+ 		]);
+ 	},
+ 
+@@ -1665,6 +1756,11 @@ return view.extend({
+ 			_('Update interval of rule set.'));
+ 		so.placeholder = '1d';
+ 		so.depends('type', 'remote');
++
++		so = ss.option(form.DummyValue, '_adguard_state', _('State'),
++			_('Lists in the AdGuard filter format: rules taken, the time of the download. The list by URL is downloaded at once with "Update now".'));
++		so.modalonly = false;
++		so.textvalue = (section_id) => renderAdguardState(section_id, data[3] || {});
+ 		/* Rule set settings end */
+ 
+ 		/* ACL settings start */
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index b031d87..8b35ddc 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -248,7 +248,7 @@ function getDnsJournal() {
+ 		expect: { '': {} }
+ 	});
+ 
+-	let names = {}, entries = [], loaded = false;
++	let names = {}, entries = [], loaded = false, paused = false;
+ 	const filter_el = E('input', {
+ 		'type': 'text',
+ 		'class': 'cbi-input-text',
+@@ -257,6 +257,20 @@ function getDnsJournal() {
+ 	});
+ 	const blocked_el = E('input', { 'type': 'checkbox' });
+ 	const table = E('table', { 'class': 'table' });
++	const counts_el = E('span', { 'style': 'margin-left: 8px; font-weight: normal; font-size: smaller;' });
++	const pause_el = E('small', { 'style': 'visibility: hidden;' }, _('Paused while the pointer is over the table.'));
++
++	/* AdGuard rule sets of a DNS rule, for the hint of its cell */
++	const ruleSets = (rule) => {
++		const sets = uci.get('homeproxy', rule || '', 'rule_set');
++		return (Array.isArray(sets) ? sets : (sets ? [ sets ] : [])).map((s) =>
++			uci.get('homeproxy', s, 'label') || s).join(', ');
++	};
++	const today = new Date().toDateString();
++	const when = (t) => {
++		const d = new Date(t * 1000);
++		return (d.toDateString() === today) ? d.toLocaleTimeString() : d.toLocaleString();
++	};
+ 
+ 	const errors = {
+ 		'no AdGuard rule set': _('This DNS rule has no AdGuard rule sets, an exception does not apply to it. Change the rule in the settings.'),
+@@ -276,6 +290,9 @@ function getDnsJournal() {
+ 	};
+ 
+ 	const draw = () => {
++		const blocked_count = entries.filter((e) => e.result === 'blocked').length;
++		counts_el.textContent = loaded ? _('%d queries, %d blocked').format(entries.length, blocked_count) : '';
++
+ 		const q = filter_el.value.trim().toLowerCase(), only_blocked = blocked_el.checked;
+ 		let rows = [];
+ 		for (let i = entries.length - 1; i >= 0 && rows.length < 300; i--) {
+@@ -290,14 +307,14 @@ function getDnsJournal() {
+ 
+ 			const blocked = (e.result === 'blocked');
+ 			rows.push(E('tr', { 'class': 'tr' }, [
+-				E('td', { 'class': 'td' }, new Date(e.time * 1000).toLocaleTimeString()),
++				E('td', { 'class': 'td' }, when(e.time)),
+ 				E('td', { 'class': 'td' }, client),
+ 				E('td', { 'class': 'td', 'style': 'word-break: break-all;' }, e.domain),
+ 				E('td', { 'class': 'td' }, e.type),
+ 				E('td', { 'class': 'td', 'style': (blocked || e.result === 'error') ? 'color: red;' : null },
+ 					blocked ? _('blocked (%s)').format(e.rcode) :
+ 					(e.result === 'cached') ? _('%s (cache)').format(e.rcode) : e.rcode),
+-				E('td', { 'class': 'td' }, rule || ''),
++				E('td', { 'class': 'td', 'title': e.rule ? ruleSets(e.rule) : null }, rule || ''),
+ 				E('td', { 'class': 'td' }, E('button', {
+ 					'class': 'btn cbi-button ' + (blocked ? 'cbi-button-positive' : 'cbi-button-negative'),
+ 					'title': blocked ? _('Add the exception %s').format('@@||' + e.domain + '^$important') :
+@@ -325,6 +342,16 @@ function getDnsJournal() {
+ 
+ 	filter_el.addEventListener('input', draw);
+ 	blocked_el.addEventListener('change', draw);
++	/* new rows move the others down: no refresh under the pointer */
++	table.addEventListener('mouseenter', () => {
++		paused = true;
++		pause_el.style.visibility = 'visible';
++	});
++	table.addEventListener('mouseleave', () => {
++		paused = false;
++		pause_el.style.visibility = 'hidden';
++		draw();
++	});
+ 
+ 	L.resolveDefault(callLeases(), {}).then((res) => {
+ 		for (let l of [ ...(res.dhcp_leases || []), ...(res.dhcp6_leases || []) ]) {
+@@ -350,7 +377,8 @@ function getDnsJournal() {
+ 			entries = [];
+ 		}).then(() => {
+ 			loaded = true;
+-			draw();
++			if (!paused)
++				draw();
+ 		});
+ 	}));
+ 	draw();
+@@ -358,6 +386,7 @@ function getDnsJournal() {
+ 	return E('div', { 'class': 'cbi-map' }, [
+ 		E('h3', { 'name': 'content', 'style': 'align-items: center; display: flex;' }, [
+ 			_('DNS journal'),
++			counts_el,
+ 			filter_el,
+ 			E('label', { 'style': 'margin-left: 8px;' }, [ blocked_el, ' ', _('Blocked only') ]),
+ 			E('button', {
+@@ -370,8 +399,10 @@ function getDnsJournal() {
+ 		]),
+ 		E('div', { 'class': 'cbi-section' }, [
+ 			table,
+-			E('div', { 'style': 'text-align:right' },
+-				E('small', {}, _('Refresh every %s seconds.').format(L.env.pollinterval)))
++			E('div', { 'style': 'display: flex; justify-content: space-between;' }, [
++				pause_el,
++				E('small', {}, _('Refresh every %s seconds.').format(L.env.pollinterval))
++			])
+ 		])
+ 	]);
+ }
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 10c181e..35ca1e7 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3629,3 +3629,99 @@ msgstr ""
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "a port other than 53"
+ msgstr "порт, отличный от 53"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "$ctag dropped in %d"
++msgstr "$ctag убран: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "%d of %d rules"
++msgstr "правил: %d из %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%d queries, %d blocked"
++msgstr "запросов: %d, заблокировано: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "%d rules"
++msgstr "правил: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"Lists in the AdGuard filter format: rules taken, the time of the download. "
++"The list by URL is downloaded at once with \"Update now\"."
++msgstr ""
++"Списки в формате фильтров AdGuard: сколько правил принято, когда скачан "
++"список. Список по ссылке скачивается сразу кнопкой «Обновить сейчас»."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Paused while the pointer is over the table."
++msgstr "Обновление приостановлено, пока курсор над таблицей."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "State"
++msgstr "Состояние"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Update now"
++msgstr "Обновить сейчас"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "comment cut in %d"
++msgstr "комментарий отрезан: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "download failed"
++msgstr "не скачался"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "downloaded %s"
++msgstr "скачан %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "last try %s: %s"
++msgstr "последняя попытка %s: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "left out of its rules: no list yet"
++msgstr "убран из своих правил: списка ещё нет"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "matches nothing"
++msgstr "ничего не блокирует"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "no http(s) URL"
++msgstr "ссылка не http(s)"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "no list yet: %s"
++msgstr "списка ещё нет: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "no such file"
++msgstr "файла нет"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "no supported rules"
++msgstr "нет поддерживаемых правил"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "not a list in the AdGuard filter format"
++msgstr "не список в формате фильтров AdGuard"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "not downloaded yet"
++msgstr "ещё не скачан"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "not in a rule of the running configuration"
++msgstr "не используется правилами работающего конфига"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "unchanged"
++msgstr "без изменений"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "updated"
++msgstr "обновлён"
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index 9b67c3b..c0be206 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -200,7 +200,7 @@ export function adguard_due(cfg, now) {
+  * port, when proxy_port is given and curl is there), then directly. The
+  * file is kept only if the converter finds rules in it, so an error page
+  * does not replace a good list. Returns 'updated', 'unchanged' or an error. */
+-export function adguard_download(cfg, proxy_port) {
++function download(cfg, proxy_port) {
+ 	if (!match(cfg.url || '', /^https?:\/\//))
+ 		return 'no http(s) URL';
+ 
+@@ -241,3 +241,40 @@ export function adguard_download(cfg, proxy_port) {
+ 	rename(tmp, cache);
+ 	return 'updated';
+ };
++
++/* The result of the last download, for the state in LuCI (in RAM) */
++export function adguard_download(cfg, proxy_port) {
++	const res = download(cfg, proxy_port);
++	mkdir_p(ADGUARD_RUN);
++	writefile(`${ADGUARD_RUN}/${cfg['.name']}.download`, sprintf('%J\n', { time: time(), result: res }));
++	return res;
++};
++
++/* The state of the AdGuard rule sets for LuCI: the file (download time or
++ * modification time), the last download, and the rule sets of the running
++ * configuration they are in, with their message ("N of M rules"). */
++export function adguard_status(cfgs) {
++	const manifest = json(readfile(ADGUARD_MANIFEST) || '{}') || {};
++	let res = {};
++	for (let cfg in cfgs) {
++		if (cfg.enabled !== '1' || !adguard_is(cfg))
++			continue;
++
++		const name = cfg['.name'];
++		const file = (cfg.type === 'remote') ? adguard_cache_path(cfg) : ((cfg.type === 'local') ? cfg.path : null);
++		let st = { type: cfg.type, file_time: file ? stat(file)?.mtime : null, built: [], left_out: false };
++		try {
++			st.download = json(readfile(`${ADGUARD_RUN}/${name}.download`) || 'null');
++		} catch (e) {
++			st.download = null;
++		}
++		for (let tag, sections in (manifest.built || {}))
++			if (name in sections)
++				push(st.built, trim(readfile(`${ADGUARD_RUN}/${tag}.info`) || ''));
++		for (let tag, sections in (manifest.failed || {}))
++			if (name in sections)
++				st.left_out = true;
++		res[name] = st;
++	}
++	return res;
++};
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index 7cb5c82..76f2e79 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -7,7 +7,9 @@
+  *   lists by URL whose update interval has passed, then rebuilds the rule
+  *   sets of the running configuration whose text changed (sing-box reloads
+  *   them by itself);
+- * - "local": only rebuilds (after a rule was added from the DNS journal).
++ * - "local": only rebuilds (after a rule was added from the DNS journal);
++ * - "force <section>": downloads that list now (the button in LuCI), then
++ *   rebuilds.
+  * A rule set left out at the start (its list was not downloaded yet) that
+  * can be built now makes homeproxy reload, so the configuration gets it.
+  */
+@@ -23,7 +25,7 @@ import { adguard_is, adguard_build, adguard_due, adguard_download, ADGUARD_MANIF
+ const uci = cursor();
+ uci.load('homeproxy');
+ 
+-const mode = ARGV[0] || 'update';
++const mode = ARGV[0] || 'update', only = ARGV[1];
+ const lock = RUN_DIR + '/adguard.lock';
+ 
+ function log(msg) {
+@@ -40,7 +42,7 @@ const lst = stat(lock);
+ if (lst && time() - lst.mtime > 600)
+ 	rmdir(lock);
+ let locked = mkdir(lock);
+-for (let i = 0; !locked && mode === 'local' && i < 60; i++) {
++for (let i = 0; !locked && mode in [ 'local', 'force' ] && i < 60; i++) {
+ 	system('sleep 1');
+ 	locked = mkdir(lock);
+ }
+@@ -51,7 +53,11 @@ const manifest = json(readfile(ADGUARD_MANIFEST) || '{}') || {};
+ const label = (s) => `"${uci.get('homeproxy', s, 'label') || s}"`;
+ 
+ /* Only the lists the running configuration uses are downloaded */
+-if (mode !== 'local') {
++if (mode === 'force') {
++	const cfg = uci.get_all('homeproxy', only || '');
++	if (cfg?.['.type'] === 'ruleset' && cfg.enabled === '1' && cfg.type === 'remote' && adguard_is(cfg))
++		log(`${label(only)}: ${adguard_download(cfg, uci.get('homeproxy', 'infra', 'mixed_port') || '5330')}`);
++} else if (mode !== 'local') {
+ 	const now = time(), port = uci.get('homeproxy', 'infra', 'mixed_port') || '5330';
+ 	let done = {};
+ 	for (let tag, sections in { ...(manifest.built || {}), ...(manifest.failed || {}) })
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index aefadd0..c36ae0e 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -9,6 +9,7 @@
+ 
+ import { access, error, lstat, popen, readfile, writefile } from 'fs';
+ import { cursor } from 'uci';
++import { adguard_status } from '/etc/homeproxy/scripts/adguard.uc';
+ 
+ /* Kanged from ucode/luci */
+ function shellquote(s) {
+@@ -245,6 +246,31 @@ const methods = {
+ 		}
+ 	},
+ 
++	/* State of the AdGuard rule sets, and the button "Update now": the
++	 * download runs in the background, LuCI asks for the state again */
++	adguard_status: {
++		call: function() {
++			const uci = cursor();
++			uci.load('homeproxy');
++			let cfgs = [];
++			uci.foreach('homeproxy', 'ruleset', (s) => {
++				push(cfgs, s);
++			});
++			return { sections: adguard_status(cfgs) };
++		}
++	},
++
++	adguard_update: {
++		args: { section: 'section' },
++		call: function(req) {
++			const s = req.args?.section;
++			if (!match(s || '', /^[A-Za-z0-9_]+$/))
++				return { result: false, error: 'illegal section' };
++			system(`ucode -S ${HP_DIR}/scripts/update_rulesets.uc force ${s} >/dev/null 2>&1 &`);
++			return { result: true };
++		}
++	},
++
+ 	singbox_generator: {
+ 		args: { type: 'type', params: 'params' },
+ 		call: function(req) {

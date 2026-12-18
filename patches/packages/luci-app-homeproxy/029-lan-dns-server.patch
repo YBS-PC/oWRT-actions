@@ -5,54 +5,73 @@ Subject: [PATCH] feat: sing-box as the DNS server of LAN
 Requires: 028-dns-journal
 
 "DNS server of LAN" in the DNS settings (custom routing, off by
-default): sing-box listens on port 53 itself (direct inbound dns-lan,
-hijack-dns), so DNS rules by source address and the DNS journal see
-the clients.
+default): sing-box listens on dns.lan_dns_port (53) itself (direct
+inbound dns-lan, hijack-dns), so DNS rules by source address and the
+DNS journal see the clients.
 
 - dnsmasq keeps the names of LAN: queries of dns-lan for its domain,
   names without a dot and PTR go to it.
-- dnsmasq without a port in its settings moves to infra.lan_dns_port
-  (5336): the init script writes "port=" to the dnsmasq directory of
-  homeproxy and restarts dnsmasq before sing-box starts; when
-  homeproxy stops, the file goes and dnsmasq is on 53 again. dnsmasq
-  refuses the option twice ("illegal repeated keyword"), so with port
-  53 in its settings this is left out with a warning; with another
-  port dnsmasq stays there.
-- Left out with a warning while another program than dnsmasq and
-  sing-box listens on port 53 (netstat -p).
-- The DNS hijack of firewall_post redirects to port 53.
+- On port 53, dnsmasq without a port in its settings moves to
+  dns.lan_dns_dnsmasq_port (54): the init script writes "port=" to the
+  dnsmasq directory of homeproxy and restarts dnsmasq before sing-box
+  starts; when homeproxy stops, the file goes and dnsmasq is on 53
+  again. dnsmasq refuses the option twice ("illegal repeated keyword"),
+  so with port 53 in its settings this is left out with a warning; with
+  another port dnsmasq stays there.
+- Another port (e.g. for another DNS server on 53 that asks sing-box):
+  nothing moves, the DNS hijack is as before.
+- Left out with a warning while another program listens on the port
+  (netstat -p; dnsmasq only where it cannot move).
+- On port 53 the DNS hijack of firewall_post redirects to it.
 
-Checked: the generator with the port of dnsmasq unset, 54, 53, 0, port
-53 taken, netstat without -p; live: sing-box on port 53, names of LAN,
-PTR, blocked and routed queries, clients by address; dnsmasq with
-"port" in its file and in conf-dir; the firewall template.
+Checked: the generator with the port of dnsmasq unset, 54, 53, 0, the
+port taken (another program, dnsmasq), another listen port, netstat
+without -p; live: sing-box on port 53, names of LAN, PTR, blocked and
+routed queries, clients by address; dnsmasq with "port" in its file
+and in conf-dir; the firewall template, also after the edit zz1 makes.
 ---
- .../luci-static/resources/view/homeproxy/client.js |  3 +
- po/ru/homeproxy.po                                 | 22 +++++++
+ .../luci-static/resources/view/homeproxy/client.js | 19 +++++
+ po/ru/homeproxy.po                                 | 48 ++++++++++++
  root/etc/homeproxy/scripts/firewall_post.ut        |  4 +-
- root/etc/homeproxy/scripts/generate_client.uc      | 76 +++++++++++++++++++++-
- root/etc/init.d/homeproxy                          | 10 ++-
- 5 files changed, 110 insertions(+), 5 deletions(-)
+ root/etc/homeproxy/scripts/generate_client.uc      | 90 +++++++++++++++++++++-
+ root/etc/init.d/homeproxy                          | 13 +++-
+ 5 files changed, 169 insertions(+), 5 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
-index cafd50f..efe8fe2 100644
+index 749e0cc..4d0c9e4 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/client.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/client.js
-@@ -1085,6 +1085,9 @@ return view.extend({
+@@ -1085,6 +1085,25 @@ return view.extend({
  		so.datatype = 'uinteger';
  		so.depends('cache_file_store_rdrc', '1');
  
 +		so = ss.option(form.Flag, 'lan_dns', _('DNS server of LAN'),
-+			_('sing-box answers the DNS queries of LAN on port 53 itself, so DNS rules by source address and the DNS journal see the clients. dnsmasq keeps the names of LAN: its domain, names without a dot and reverse lookups. Without a port in its settings dnsmasq moves to port 5336, with another port than 53 it stays there; when homeproxy stops, it is back on its port. Not while another program listens on port 53 or port 53 is set in the settings of dnsmasq, the log then says so.'));
++			_('sing-box answers the DNS queries of LAN itself, so DNS rules by source address and the DNS journal see the clients. dnsmasq keeps the names of LAN: its domain, names without a dot and reverse lookups. Not while another program listens on the port, the log then says so.'));
++
++		so = ss.option(form.Value, 'lan_dns_port', _('Port of the DNS server of LAN'),
++			_('53: sing-box is the DNS server of LAN, the DNS hijack of the firewall leads to it. Another port: sing-box can be the upstream server of another DNS server on port 53 (AdGuard Home), then that server sees the clients.'));
++		so.datatype = 'port';
++		so.placeholder = '53';
++		so.depends('lan_dns', '1');
++
++		so = ss.option(form.Value, 'lan_dns_dnsmasq_port', _('Port of dnsmasq'),
++			_('With port 53 dnsmasq without a port in its settings moves here while homeproxy runs and is back on 53 when it stops. With port 53 in the settings of dnsmasq it cannot move.'));
++		so.datatype = 'port';
++		so.placeholder = '54';
++		so.depends({'lan_dns': '1', 'lan_dns_port': ''});
++		so.depends({'lan_dns': '1', 'lan_dns_port': '53'});
++		so.validate = function(section_id, value) {
++			return (value === '53') ? _('Expecting: %s').format(_('a port other than 53')) : true;
++		}
 +
  		so = ss.option(form.Flag, 'journal', _('DNS journal'),
  			_('Keep the last 1000 DNS queries of the clients with the DNS rule that decided, on the page Service Status, with buttons that add a rule for the domain. sing-box then writes its debug log for it (through the Clash API, on 127.0.0.1 when it is not set), which costs some CPU. Through dnsmasq every query comes from the router; the clients are seen when sing-box is the DNS server of LAN.'));
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 3d48246..d75de61 100644
+index e7d026a..10c181e 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -3579,3 +3579,25 @@ msgstr "заблокирован (%s)"
+@@ -3581,3 +3581,51 @@ msgstr "заблокирован (%s)"
  #: htdocs/luci-static/resources/view/homeproxy/status.js
  msgid "this router"
  msgstr "этот роутер"
@@ -63,85 +82,125 @@ index 3d48246..d75de61 100644
 +
 +#: htdocs/luci-static/resources/view/homeproxy/client.js
 +msgid ""
-+"sing-box answers the DNS queries of LAN on port 53 itself, so DNS rules by "
-+"source address and the DNS journal see the clients. dnsmasq keeps the names "
-+"of LAN: its domain, names without a dot and reverse lookups. Without a port "
-+"in its settings dnsmasq moves to port 5336, with another port than 53 it "
-+"stays there; when homeproxy stops, it is back on its port. Not while another "
-+"program listens on port 53 or port 53 is set in the settings of dnsmasq, the "
-+"log then says so."
++"sing-box answers the DNS queries of LAN itself, so DNS rules by source "
++"address and the DNS journal see the clients. dnsmasq keeps the names of LAN: "
++"its domain, names without a dot and reverse lookups. Not while another "
++"program listens on the port, the log then says so."
 +msgstr ""
-+"sing-box сам отвечает на DNS-запросы LAN на порту 53, поэтому DNS-правила по "
-+"адресу источника и журнал DNS видят клиентов. dnsmasq сохраняет имена LAN: "
-+"свой домен, имена без точки и обратные запросы. Без порта в своих настройках "
-+"dnsmasq переходит на порт 5336, с другим портом, кроме 53, остаётся на нём; "
-+"когда homeproxy остановлен, он снова на своём порту. Не включается, пока "
-+"порт 53 занят другой программой или порт 53 задан в настройках dnsmasq, — "
-+"это будет сказано в журнале."
++"sing-box сам отвечает на DNS-запросы LAN, поэтому DNS-правила по адресу "
++"источника и журнал DNS видят клиентов. dnsmasq сохраняет имена LAN: свой "
++"домен, имена без точки и обратные запросы. Не включается, пока порт занят "
++"другой программой, — это будет сказано в журнале."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Port of the DNS server of LAN"
++msgstr "Порт DNS-сервера LAN"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"53: sing-box is the DNS server of LAN, the DNS hijack of the firewall leads "
++"to it. Another port: sing-box can be the upstream server of another DNS "
++"server on port 53 (AdGuard Home), then that server sees the clients."
++msgstr ""
++"53: sing-box — DNS-сервер LAN, перехват DNS файрволом ведёт к нему. Другой "
++"порт: sing-box может быть вышестоящим сервером другого DNS-сервера на порту "
++"53 (AdGuard Home), тогда клиентов видит тот сервер."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Port of dnsmasq"
++msgstr "Порт dnsmasq"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"With port 53 dnsmasq without a port in its settings moves here while "
++"homeproxy runs and is back on 53 when it stops. With port 53 in the settings "
++"of dnsmasq it cannot move."
++msgstr ""
++"При порте 53 dnsmasq без порта в своих настройках переходит сюда, пока "
++"работает homeproxy, и возвращается на 53, когда он остановлен. С портом 53 в "
++"настройках dnsmasq перейти не может."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "a port other than 53"
++msgstr "порт, отличный от 53"
 diff --git a/root/etc/homeproxy/scripts/firewall_post.ut b/root/etc/homeproxy/scripts/firewall_post.ut
-index 9284b3d..3d1651a 100755
+index 9284b3d..1c746f2 100755
 --- a/root/etc/homeproxy/scripts/firewall_post.ut
 +++ b/root/etc/homeproxy/scripts/firewall_post.ut
 @@ -111,8 +111,10 @@ for (let i in control_options)
  	control_info[i] = uci.get(cfgname, 'control', i);
  
  const dns_redirect = uci.get(cfgname, 'infra', 'dns_redirect') || '1';
-+/* sing-box as the DNS server of LAN (generate_client.uc) listens on 53 */
++/* sing-box as the DNS server of LAN (generate_client.uc) on port 53 */
  const dns_hijacked = uci.get('dhcp', '@dnsmasq[0]', 'dns_redirect') || '0',
 -      dns_port = uci.get('dhcp', '@dnsmasq[0]', 'port') || '53';
-+      dns_port = (readfile('/var/run/homeproxy/lan-dns') != null) ? '53' :
++      dns_port = (split(readfile('/var/run/homeproxy/lan-dns') || '', '\n')[0] === '53') ? '53' :
 +	(uci.get('dhcp', '@dnsmasq[0]', 'port') || '53');
  /* UCI config end */
  -%}
  
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index c87afed..eb17ce8 100755
+index c87afed..492e779 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
-@@ -572,6 +572,42 @@ if (!isEmpty(ntp_server))
+@@ -572,6 +572,56 @@ if (!isEmpty(ntp_server))
  let dns_rules_backup = [], dns_rule_backup_messages = [];
  /* [ DNS rule of sing-box, its section ], for the DNS journal */
  let dns_rule_origin = [];
 +
 +/* sing-box as the DNS server of LAN (custom routing, dns.lan_dns): a direct
-+ * inbound on port 53 answers the clients itself, so DNS rules and the DNS
-+ * journal see their addresses. dnsmasq keeps the names of LAN: its domain,
-+ * names without a dot and reverse lookups go to it. dnsmasq without a port
-+ * in its settings (53) moves to infra.lan_dns_port: the init script writes
-+ * "port=" from the file lan-dns. dnsmasq does not take the option twice, so
-+ * with port 53 set in its settings this is left out, as while another
-+ * program than dnsmasq and sing-box listens on port 53; the log says why. */
++ * inbound on dns.lan_dns_port (53) answers the clients itself, so DNS rules
++ * and the DNS journal see their addresses. dnsmasq keeps the names of LAN:
++ * its domain, names without a dot and reverse lookups go to it.
++ * On port 53 dnsmasq without a port in its settings moves to
++ * dns.lan_dns_dnsmasq_port (54): the init script writes "port=" from the
++ * file lan-dns, and dnsmasq is back on 53 when homeproxy stops. dnsmasq does
++ * not take the option twice, so with port 53 in its settings this is left
++ * out, as while another program listens on the port; the log says why. On
++ * another port (another DNS server on 53 asks sing-box) nothing moves. */
 +let lan_dns = null;
 +if (routing_mode === 'custom' && uci.get(uciconfig, ucidnssetting, 'lan_dns') === '1') {
++	let listen = uci.get(uciconfig, ucidnssetting, 'lan_dns_port') || '53';
++	if (!match(listen, /^[0-9]+$/))
++		listen = '53';
++	uci.load('dhcp');
++	const port = uci.get('dhcp', '@dnsmasq[0]', 'port');
++	/* dnsmasq is in the way only where it cannot be moved */
++	const movable = (listen === '53' && !port);
++
 +	let busy = null;
 +	const fd = popen('netstat -lntup 2>/dev/null');
 +	if (fd) {
 +		for (let l in split(fd.read('all') || '', '\n')) {
 +			const f = split(trim(l), /[ \t]+/);
 +			const prog = match(f[length(f) - 1] || '', /^[0-9]+\/(.+)$/);
-+			if (match(f[3] || '', /:53$/) && prog && !(prog[1] in [ 'dnsmasq', 'sing-box' ]))
++			if (prog && match(f[3] || '', regexp(':' + listen + '$')) &&
++			    prog[1] !== 'sing-box' && !(prog[1] === 'dnsmasq' && movable))
 +				busy ??= prog[1];
 +		}
 +		fd.close();
 +	}
-+	uci.load('dhcp');
-+	const port = uci.get('dhcp', '@dnsmasq[0]', 'port');
-+	if (busy)
-+		foreign_warn('DNS server of LAN', `port 53 is taken by ${busy}, sing-box does not listen on it`);
-+	else if (port === '53')
++	if (listen === '53' && port === '53')
 +		foreign_warn('DNS server of LAN', 'dnsmasq has port 53 in its settings and cannot be moved, sing-box does not listen on port 53 (delete the option "port" of dnsmasq)');
-+	else
++	else if (busy)
++		foreign_warn('DNS server of LAN', `port ${listen} is taken by ${busy}, sing-box does not listen on it`);
++	else {
++		let moved = movable ? (uci.get(uciconfig, ucidnssetting, 'lan_dns_dnsmasq_port') || '54') : null;
++		if (moved && (moved === '53' || !match(moved, /^[0-9]+$/)))
++			moved = '54';
 +		lan_dns = {
++			listen: listen,
 +			/* null: dnsmasq answers no DNS (port 0) */
-+			dnsmasq_port: (port === '0') ? null : (port || uci.get(uciconfig, uciinfra, 'lan_dns_port') || '5336'),
-+			move: !port,
++			dnsmasq_port: (port === '0') ? null : (moved || port || '53'),
++			move: moved,
 +			domain: uci.get('dhcp', '@dnsmasq[0]', 'domain') || 'lan'
 +		};
++	}
 +}
  const dns_rule_action_keys = [ 'action', 'server', 'strategy', 'disable_cache', 'rewrite_ttl',
  	'client_subnet', 'method', 'no_drop', 'rcode', 'answer', 'ns', 'extra' ];
  
-@@ -762,6 +798,24 @@ if (!isEmpty(main_node)) {
+@@ -762,6 +812,24 @@ if (!isEmpty(main_node)) {
  		});
  	});
  
@@ -166,7 +225,7 @@ index c87afed..eb17ce8 100755
  	/* DNS rules */
  	uci.foreach(uciconfig, ucidnsrule, (cfg) => {
  		if (cfg.enabled !== '1')
-@@ -918,6 +972,14 @@ push(config.inbounds, {
+@@ -918,6 +986,14 @@ push(config.inbounds, {
  	listen_port: int(dns_port)
  });
  
@@ -175,13 +234,13 @@ index c87afed..eb17ce8 100755
 +		type: 'direct',
 +		tag: 'dns-lan',
 +		listen: '::',
-+		listen_port: 53
++		listen_port: int(lan_dns.listen)
 +	});
 +
  push(config.inbounds, {
  	type: 'mixed',
  	tag: 'mixed-in',
-@@ -1264,7 +1326,7 @@ if (isEmpty(config.endpoints))
+@@ -1264,7 +1340,7 @@ if (isEmpty(config.endpoints))
  config.route = {
  	rules: [
  		{
@@ -190,7 +249,7 @@ index c87afed..eb17ce8 100755
  			action: 'hijack-dns'
  		},
  		{
-@@ -1689,7 +1751,8 @@ if (journal_api) {
+@@ -1689,7 +1765,8 @@ if (journal_api) {
  				sec = o[1];
  				break;
  			}
@@ -200,7 +259,7 @@ index c87afed..eb17ce8 100755
  			section: sec,
  			label: uci.get(uciconfig, sec, 'label') || sec,
  			action: uci.get(uciconfig, sec, 'action') || 'route'
-@@ -1698,11 +1761,18 @@ if (journal_api) {
+@@ -1698,11 +1775,18 @@ if (journal_api) {
  	writefile(RUN_DIR + '/dns-journal.json', sprintf('%.J\n', {
  		controller: journal_api.controller,
  		secret: journal_api.secret,
@@ -212,26 +271,29 @@ index c87afed..eb17ce8 100755
  } else
  	unlink(RUN_DIR + '/dns-journal.json');
  
-+/* For the init script and firewall_post.ut: sing-box listens on port 53;
-+ * the port dnsmasq moves to, if it does */
++/* For the init script and firewall_post.ut: the port sing-box listens on
++ * for LAN, then the port dnsmasq moves to, if it does */
 +if (lan_dns)
-+	writefile(RUN_DIR + '/lan-dns', lan_dns.move ? lan_dns.dnsmasq_port + '\n' : '');
++	writefile(RUN_DIR + '/lan-dns', `${lan_dns.listen}\n${lan_dns.move || ''}\n`);
 +else
 +	unlink(RUN_DIR + '/lan-dns');
 +
  writefile(RUN_DIR + '/sing-box-c.json', sprintf('%.J\n', removeBlankAttrs(config)));
 diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
-index 7b83f95..2febcee 100755
+index 7b83f95..2c0c904 100755
 --- a/root/etc/init.d/homeproxy
 +++ b/root/etc/init.d/homeproxy
-@@ -149,6 +149,14 @@ start_service() {
+@@ -149,6 +149,17 @@ start_service() {
  			sed -r -e '/^\s*$/d' -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port\nnftset=\/\1\\/4#inet#fw4#homeproxy_wan_proxy_addr_v4$wan_nftset_v6/g" \
  				"$HP_DIR/resources/proxy_list.txt" > "$DNSMASQ_DIR/proxy_list.conf"
  		fi
-+		# sing-box as the DNS server of LAN takes port 53: dnsmasq moves to
-+		# the port generate_client.uc chose, at once also within a reload
-+		if [ -s "$RUN_DIR/lan-dns" ]; then
-+			echo "port=$(cat "$RUN_DIR/lan-dns")" > "$DNSMASQ_DIR/lan-dns.conf"
++		# sing-box as the DNS server of LAN on port 53: dnsmasq moves to the
++		# port generate_client.uc chose (lan-dns, line 2), at once also
++		# within a reload
++		local dnsmasq_moved
++		dnsmasq_moved="$(sed -n 2p "$RUN_DIR/lan-dns" 2>"/dev/null")"
++		if [ -n "$dnsmasq_moved" ]; then
++			echo "port=$dnsmasq_moved" > "$DNSMASQ_DIR/lan-dns.conf"
 +			if [ -n "$HP_DNSMASQ_DEFER" ] && netstat -lnup 2>"/dev/null" | grep -q ':53 .*/dnsmasq'; then
 +				/etc/init.d/dnsmasq restart >"/dev/null" 2>&1
 +			fi
@@ -239,7 +301,7 @@ index 7b83f95..2febcee 100755
  		restart_dnsmasq
  
  		# Setup routing table
-@@ -404,7 +412,7 @@ stop_service() {
+@@ -404,7 +415,7 @@ stop_service() {
  
  	rm -f "$RUN_DIR/sing-box-c.json" "$RUN_DIR/sing-box-c.log" \
  		"$RUN_DIR/sing-box-s.json" "$RUN_DIR/sing-box-s.log" \

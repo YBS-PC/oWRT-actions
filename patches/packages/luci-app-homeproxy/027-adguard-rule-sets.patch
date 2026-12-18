@@ -11,9 +11,12 @@ list, a text field in LuCI).
 
 - sing-box loads only its own formats: adguard.uc turns the text into
   a binary rule set with "sing-box rule-set convert --type adguard",
-  the configuration loads it as a local rule set. Rules the converter
-  does not take ($ctag, $client, $dnstype, cosmetic) are left out, the
-  log gives "N of M rules".
+  the configuration loads it as a local rule set. Before that the
+  modifier $ctag is dropped (the rule applies to all clients) and a
+  comment after a rule (" # ..." or " ! ...", not in /regex/) is cut:
+  the converter would leave such lines out. Rules with $client,
+  $dnstype and cosmetic rules are left out; the log gives "N of M
+  rules" and how many lines were changed.
 - The AdGuard rule sets one rule names are joined into one rule set,
   so the exceptions of one apply to the others, as in AdGuard Home.
 - A rule set that cannot be built yet (the list is not downloaded) is
@@ -30,7 +33,8 @@ list, a text field in LuCI).
   30 s after the start.
 - The option "Outbound" of a remote rule set is hidden for this format.
 
-Checked: 36 generator cases on both cores; the updater in 17 steps
+Checked: 36 generator cases on both cores; a list of 266 rules, 66 of
+them with $ctag, is taken whole; the updater in 17 steps
 with a local HTTP server: no server, download, unchanged, an error
 page, the list of a left-out rule set (reload), an exception added in
 the settings without a restart, the interval, a changed list, a stale
@@ -38,15 +42,15 @@ lock, through the mixed inbound, 404 keeps the cache, wget without
 curl, another routing mode.
 ---
  .../luci-static/resources/view/homeproxy/client.js |  29 ++-
- po/ru/homeproxy.po                                 |  42 +++++
- root/etc/homeproxy/scripts/adguard.uc              | 197 +++++++++++++++++++++
- root/etc/homeproxy/scripts/generate_client.uc      |  69 +++++++-
- root/etc/homeproxy/scripts/update_rulesets.uc      | 102 +++++++++++
+ po/ru/homeproxy.po                                 |  44 ++++
+ root/etc/homeproxy/scripts/adguard.uc              | 243 +++++++++++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc      |  69 +++++-
+ root/etc/homeproxy/scripts/update_rulesets.uc      | 102 +++++++++
  root/etc/init.d/homeproxy                          |  14 +-
- 6 files changed, 448 insertions(+), 5 deletions(-)
+ 6 files changed, 496 insertions(+), 5 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
-index 9b40662..9cb37a0 100644
+index 9b40662..6778124 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/client.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/client.js
 @@ -1542,14 +1542,38 @@ return view.extend({
@@ -69,7 +73,7 @@ index 9b40662..9cb37a0 100644
 +		so.depends('type', 'remote');
 +
 +		so = ss.option(form.TextValue, 'rules', _('Rules'),
-+			_('One rule per line in the AdGuard filter format: <code>||example.com^</code> matches the domain and its subdomains, <code>@@||example.com^$important</code> is an exception that wins over the other rules. A comment is a line of its own that starts with <code>!</code>. Rules with <code>$ctag</code>, <code>$client</code>, <code>$dnstype</code> and rules for the browser (cosmetic) are left out.'));
++			_('One rule per line in the AdGuard filter format: <code>||example.com^</code> matches the domain and its subdomains, <code>@@||example.com^$important</code> is an exception that wins over the other rules. Comments start with <code>!</code> or <code>#</code>, also after a rule. <code>$ctag</code> is dropped: the rule applies to all clients. Rules with <code>$client</code>, <code>$dnstype</code> and rules for the browser (cosmetic) are left out.'));
 +		so.rows = 12;
 +		so.monospace = true;
 +		so.wrap = false;
@@ -100,10 +104,10 @@ index 9b40662..9cb37a0 100644
  		so = ss.option(form.Value, 'update_interval', _('Update interval'),
  			_('Update interval of rule set.'));
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 2f9f754..52c31f5 100644
+index 2f9f754..63eef97 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -3433,3 +3433,45 @@ msgstr ""
+@@ -3433,3 +3433,47 @@ msgstr ""
  #: htdocs/luci-static/resources/view/homeproxy/client.js
  msgid "Asked in this order, after the server of this rule."
  msgstr "Спрашиваются в этом порядке, после сервера этого правила."
@@ -139,22 +143,24 @@ index 2f9f754..52c31f5 100644
 +"One rule per line in the AdGuard filter format: <code>||example.com^</code> "
 +"matches the domain and its subdomains, "
 +"<code>@@||example.com^$important</code> is an exception that wins over the "
-+"other rules. A comment is a line of its own that starts with <code>!</code>. "
-+"Rules with <code>$ctag</code>, <code>$client</code>, <code>$dnstype</code> "
-+"and rules for the browser (cosmetic) are left out."
++"other rules. Comments start with <code>!</code> or <code>#</code>, also "
++"after a rule. <code>$ctag</code> is dropped: the rule applies to all "
++"clients. Rules with <code>$client</code>, <code>$dnstype</code> and rules "
++"for the browser (cosmetic) are left out."
 +msgstr ""
 +"Одно правило в строке, в формате фильтров AdGuard: "
 +"<code>||example.com^</code> — домен и его поддомены, "
 +"<code>@@||example.com^$important</code> — исключение, которое сильнее "
-+"остальных правил. Комментарий — отдельная строка, начинающаяся с "
-+"<code>!</code>. Правила с <code>$ctag</code>, <code>$client</code>, "
++"остальных правил. Комментарии начинаются с <code>!</code> или "
++"<code>#</code>, в том числе после правила. <code>$ctag</code> отбрасывается: "
++"правило действует для всех клиентов. Правила с <code>$client</code>, "
 +"<code>$dnstype</code> и правила для браузера (косметические) не используются."
 diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
 new file mode 100644
-index 0000000..e4476cf
+index 0000000..9b67c3b
 --- /dev/null
 +++ b/root/etc/homeproxy/scripts/adguard.uc
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,243 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-only
 + *
@@ -229,6 +235,45 @@ index 0000000..e4476cf
 +	return [ false, null, null, replace(trim(lines[-1] || 'convert failed'), /^FATAL\[[0-9]+\] */, '') ];
 +}
 +
++/* What the converter would leave out, made usable (as for one client of
++ * AdGuard Home, there are no client tags here):
++ * - the modifier $ctag: the rule applies to all clients;
++ * - a comment after a rule (" # ..." or " ! ..."; not in /regex/).
++ * Returns [ text, rules with $ctag, rules with a comment ]. */
++function normalize(text) {
++	let out = [], ctag = 0, comment = 0;
++	for (let l in split(text, '\n')) {
++		const t = trim(l);
++		if (!length(t) || substr(t, 0, 1) in [ '!', '#' ]) {
++			push(out, l);
++			continue;
++		}
++
++		let rule = t;
++		/* the modifiers of a /regex/ rule start after its closing slash */
++		const re = match(rule, /^(@@)?\/.*\/(\$[^\/]*)?$/);
++		if (!re) {
++			const c = match(rule, /^(.*?)[ \t]+[#!].*$/);
++			if (c) {
++				rule = c[1];
++				comment++;
++			}
++		}
++
++		const d = re ? (re[2] ? length(rule) - length(re[2]) : -1) : rindex(rule, '$');
++		if (d > 0) {
++			const mods = split(substr(rule, d + 1), ',');
++			const kept = filter(mods, (m) => !match(m, /^~?ctag(=|$)/));
++			if (length(kept) < length(mods)) {
++				rule = substr(rule, 0, d) + (length(kept) ? '$' + join(',', kept) : '');
++				ctag++;
++			}
++		}
++		push(out, rule);
++	}
++	return [ join('\n', out), ctag, comment ];
++}
++
 +/* A text in this format at all: the converter finds at least one rule */
 +export function adguard_check_text(file) {
 +	const srs = file + '.check.srs';
@@ -255,6 +300,9 @@ index 0000000..e4476cf
 +	if (length(missing) === length(cfgs))
 +		return { ok: false, message: `no list yet (${join(', ', missing)})` };
 +
++	const norm = normalize(text);
++	text = norm[0];
++
 +	const txt = `${ADGUARD_RUN}/${tag}.txt`, srs = `${ADGUARD_RUN}/${tag}.srs`,
 +	      info = `${ADGUARD_RUN}/${tag}.info`;
 +	const missing_note = length(missing) ? `, no list yet: ${join(', ', missing)}` : '';
@@ -274,6 +322,10 @@ index 0000000..e4476cf
 +		const n = (res[2] != null) ? res[1] :
 +			length(filter(split(text, '\n'), (l) => match(l, /^[ \t]*[^ \t!#]/)));
 +		message = ((res[2] != null) ? `${n} of ${res[2]}` : `${n}`) + ((n == 1) ? ' rule' : ' rules');
++		if (norm[1])
++			message += `, $ctag left out in ${norm[1]}`;
++		if (norm[2])
++			message += `, a comment cut in ${norm[2]}`;
 +	}
 +	if (!ok) {
 +		unlink(txt + '.new');

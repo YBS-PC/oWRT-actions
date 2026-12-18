@@ -47,7 +47,7 @@ Chromium: the table, filter, buttons and notifications.
  9 files changed, 641 insertions(+), 6 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
-index 9cb37a0..cafd50f 100644
+index 6778124..749e0cc 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/client.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/client.js
 @@ -1084,6 +1084,26 @@ return view.extend({
@@ -252,12 +252,12 @@ index f8a6170..b031d87 100644
  		o.render = L.bind(getRuntimeLog, this, o, _('HomeProxy'));
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 52c31f5..3d48246 100644
+index 63eef97..e7d026a 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -3475,3 +3475,107 @@ msgstr ""
- "остальных правил. Комментарий — отдельная строка, начинающаяся с "
- "<code>!</code>. Правила с <code>$ctag</code>, <code>$client</code>, "
+@@ -3477,3 +3477,107 @@ msgstr ""
+ "<code>#</code>, в том числе после правила. <code>$ctag</code> отбрасывается: "
+ "правило действует для всех клиентов. Правила с <code>$client</code>, "
  "<code>$dnstype</code> и правила для браузера (косметические) не используются."
 +
 +#: htdocs/luci-static/resources/view/homeproxy/status.js

@@ -79,13 +79,13 @@ index 3648b87..2ff98bf 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index d75de61..9f82d40 100644
+index 35ca1e7..63f98e4 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -3601,3 +3601,17 @@ msgstr ""
- "когда homeproxy остановлен, он снова на своём порту. Не включается, пока "
- "порт 53 занят другой программой или порт 53 задан в настройках dnsmasq, — "
- "это будет сказано в журнале."
+@@ -3725,3 +3725,17 @@ msgstr "без изменений"
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "updated"
+ msgstr "обновлён"
 +
 +#: htdocs/luci-static/resources/view/homeproxy/node.js
 +msgid "X25519MLKEM768 key share"
@@ -101,7 +101,7 @@ index d75de61..9f82d40 100644
 +"<code>support-x25519mlkem768=true</code>), более старые серверы могут его не "
 +"принять. Передаётся только с отпечатком uTLS chrome."
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 530a95c..b4a34bc 100755
+index a36a847..1db0781 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -14,7 +14,7 @@ import { cursor } from 'uci';
@@ -200,10 +200,10 @@ index 2346f2c..ad89c88 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index e5ca53f..0d2d16b 100644
+index 27964bd..32d7bdf 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
-@@ -46,6 +46,31 @@ function hasXHTTP() {
+@@ -47,6 +47,31 @@ function hasXHTTP() {
  	return supported;
  }
  
@@ -235,7 +235,7 @@ index e5ca53f..0d2d16b 100644
  const methods = {
  	acllist_read: {
  		args: { type: 'type' },
-@@ -342,6 +367,7 @@ const methods = {
+@@ -368,6 +393,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = hasXHTTP();
