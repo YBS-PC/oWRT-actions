@@ -44,7 +44,7 @@
 | Устройство (вариант) | Адреса |
 |---|---|
 | RB5009 (`clear`) | WAN — PPPoE; VLAN 10 `192.168.110.1/24` (консоль `.3`), VLAN 20 `192.168.130.1/24`, VLAN 30 `192.168.150.1/24`; SQM на `pppoe-wan`, правила — `/etc/nftables.d/10-priority-mangle.nft` |
-| NanoPi R6S (`homeproxy`) | WAN — DHCP из VLAN 10 (`192.168.110.2`); LAN `192.168.2.1/24`; dnsmasq на порту 54, AdGuard Home на 53 |
+| NanoPi R6S (`homeproxy`) | WAN — DHCP из VLAN 10 (`192.168.110.2`); LAN `192.168.2.1/24`; без AdGuard Home (`agh=no`): dnsmasq на 53, с «DNS-сервер LAN» (патч 029) — на 54, порт 53 у sing-box; в вариантах с AdGuard Home — dnsmasq на 54, AdGuard Home на 53 |
 | RB5009 (`switch`) | DHCP-клиент в `192.168.2.0/24` (`192.168.2.23`), блок switch в zz1 |
 
 Адресацию роутеров zz1 не меняет: её хранит sysupgrade (`/etc/config`).
