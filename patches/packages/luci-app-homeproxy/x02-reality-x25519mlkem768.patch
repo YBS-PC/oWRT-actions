@@ -43,12 +43,12 @@ errors. The share link import and the subscription parser set it from
 support-x25519mlkem768=true and only for REALITY.
 ---
  .../luci-static/resources/view/homeproxy/node.js   | 10 ++++++++
- po/ru/homeproxy.po                                 | 14 +++++++++++
+ po/ru/homeproxy.po                                 | 15 +++++++++++
  root/etc/homeproxy/scripts/generate_client.uc      | 23 +++++++++++++++--
  root/etc/homeproxy/scripts/homeproxy.uc            | 29 ++++++++++++++++++++++
  root/etc/homeproxy/scripts/update_subscriptions.uc |  2 ++
  root/usr/share/rpcd/ucode/luci.homeproxy           | 26 +++++++++++++++++++
- 6 files changed, 102 insertions(+), 2 deletions(-)
+ 6 files changed, 103 insertions(+), 2 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
 index 3648b87..2ff98bf 100644
@@ -79,10 +79,10 @@ index 3648b87..2ff98bf 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 35ca1e7..63f98e4 100644
+index 7f7a550..fad395f 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -3725,3 +3725,17 @@ msgstr "без изменений"
+@@ -3725,6 +3725,21 @@ msgstr "без изменений"
  #: htdocs/luci-static/resources/view/homeproxy/client.js
  msgid "updated"
  msgstr "обновлён"
@@ -100,8 +100,12 @@ index 35ca1e7..63f98e4 100644
 +"Нужен REALITY-серверам на Xray-core 26.9.8 и новее (в ссылке это указано как "
 +"<code>support-x25519mlkem768=true</code>), более старые серверы могут его не "
 +"принять. Передаётся только с отпечатком uTLS chrome."
++
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "Local DNS records"
+ msgstr "Локальные DNS-записи"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index a36a847..1db0781 100755
+index f8726f3..5a0a034 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -14,7 +14,7 @@ import { cursor } from 'uci';
@@ -111,7 +115,7 @@ index a36a847..1db0781 100755
 -	removeBlankAttrs, validation, singBoxHasXHTTP, HP_DIR, RUN_DIR
 +	removeBlankAttrs, validation, singBoxHasXHTTP, singBoxHasRealityMLKEM, HP_DIR, RUN_DIR
  } from 'homeproxy';
- import { adguard_is, adguard_build, ADGUARD_MANIFEST } from 'adguard';
+ import { adguard_is, adguard_build, adguard_add_answer, adguard_host_name, ADGUARD_MANIFEST } from 'adguard';
  
 @@ -533,6 +533,24 @@ function xhttp_transport(node) {
  }
@@ -200,7 +204,7 @@ index 2346f2c..ad89c88 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 27964bd..32d7bdf 100644
+index aa78c63..4f3b864 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -47,6 +47,31 @@ function hasXHTTP() {
@@ -232,10 +236,10 @@ index 27964bd..32d7bdf 100644
 +	return supported;
 +}
 +
- const methods = {
- 	acllist_read: {
- 		args: { type: 'type' },
-@@ -368,6 +393,7 @@ const methods = {
+ /* "Check a domain" (rpcd dns_check): the DNS rules of the running
+  * configuration for a domain and a query type, without a query. The client
+  * (address, port, inbound...), the answer (ip_cidr...) and remote rule sets
+@@ -614,6 +639,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = hasXHTTP();

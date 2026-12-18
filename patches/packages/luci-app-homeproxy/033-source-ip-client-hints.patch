@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 20:57:17 +0000
+Subject: [PATCH] feat(client): known clients in the source IP fields
+
+"Source IP CIDR" of routing rules and DNS rules offers the addresses of
+known clients (luci-rpc getHostHints: DHCP leases, neighbours) with
+their names, as the fields of the access control do
+(fwtool.transformHostHints). Any other address or CIDR can be typed as
+before.
+
+Checked: LuCI with luci-base in Chromium: the choices (IPv4 and IPv6,
+with and without a name), a client picked into the list.
+---
+ htdocs/luci-static/resources/view/homeproxy/client.js | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 217b58d..bfcf80b 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -166,6 +166,13 @@ let stubValidator = {
+ 	}
+ };
+ 
++/* Known clients as choices of an address field, with their names */
++function addHostHints(o, hosts) {
++	const choices = fwtool.transformHostHints(null, hosts || {});
++	for (let ch of choices[0])
++		o.value(ch, choices[1][ch]);
++}
++
+ return view.extend({
+ 	load() {
+ 		return Promise.all([
+@@ -1050,6 +1057,8 @@ return view.extend({
+ 			_('Match source IP CIDR.'));
+ 		so.datatype = 'or(cidr, ipaddr)';
+ 		so.modalonly = true;
++		/* the addresses of known clients (DHCP and others) to pick */
++		addHostHints(so, hosts);
+ 
+ 		so = ss.taboption('field_host', form.Flag, 'source_ip_is_private', _('Match private source IP'));
+ 		so.modalonly = true;
+@@ -1617,6 +1626,8 @@ return view.extend({
+ 			_('Match source IP CIDR.'));
+ 		so.datatype = 'or(cidr, ipaddr)';
+ 		so.modalonly = true;
++		/* the addresses of known clients (DHCP and others) to pick */
++		addHostHints(so, hosts);
+ 
+ 		so = ss.taboption('field_host', form.Flag, 'source_ip_is_private', _('Match private source IP'));
+ 		so.modalonly = true;

@@ -16,7 +16,7 @@ test_apply_tcp_tuning_persists_and_cleans_bbr_conf also checks the qdisc
 in the file.
 
 diff --git a/src/net_stack.rs b/src/net_stack.rs
-index 641ee4c3e..4f8a8ced8 100644
+index ef88ea4..65e0c6e 100644
 --- a/src/net_stack.rs
 +++ b/src/net_stack.rs
 @@ -10288,25 +10288,19 @@ async fn apply_tcp_tuning_with_paths(

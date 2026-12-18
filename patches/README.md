@@ -106,7 +106,7 @@
 | `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`bc90b12`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/bc90b12dd2ca54b956b207973cddb75aa1b79def) | 09.12.2026 |
 | `feeds/podkop/` | [itdoginfo/podkop](https://github.com/itdoginfo/podkop) | [`c654bf5`](https://github.com/itdoginfo/podkop/commit/c654bf5da75309754e3fb63b9441981db65fff68) | 24.10.2026 |
 | `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `legacy` | [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) | 03.12.2026 |
-| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`0def3b4`](https://github.com/Dushnilin/tachyon/commit/0def3b48c6109d21bf3821f235fd6cb241eaa681) | 18.12.2026 |
+| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`4ba7840`](https://github.com/Dushnilin/tachyon/commit/4ba78401aa069a652307b85718d9a2ef94ddb55a) | 18.12.2026 |
 | `packages/luci-app-commands/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
 | `packages/luci-app-filemanager/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
 | `packages/luci-theme-bootstrap/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
@@ -138,7 +138,7 @@
 
 ## Патчи по пакетам
 
-Всего 79 патчей для 19 пакетов. Номер — порядок применения. Ссылки
+Всего 82 патча для 19 пакетов. Номер — порядок применения. Ссылки
 вида `#98` / `PR #103` — обсуждение и предложенное исправление в
 репозитории автора.
 
@@ -630,7 +630,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 выключенном входе (строка в собранном `main.js` автора; если автор её
 изменит, пакет собирается без пометки, в журнале — `::notice`).
 
-Патчи сняты с коммита [`095abe2`](https://github.com/Dushnilin/tachyon/commit/095abe2a3e0ed8d09b83e6c698e2ad0ed8b73193) от 09.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`4ba7840`](https://github.com/Dushnilin/tachyon/commit/4ba78401aa069a652307b85718d9a2ef94ddb55a) от 18.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **002. Настройка «TCP BBR».** Включённая (по умолчанию), она загружала
   `sch_fq` и ставила `net.core.default_qdisc=fq` (`fq_codel` — только если
@@ -642,7 +642,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
   изменилась. Тест `test_apply_tcp_tuning_persists_and_cleans_bbr_conf`
   проверяет и очередь в файле. *Всегда.*
 
-### homeproxy — `packages/luci-app-homeproxy/` (30)
+### homeproxy — `packages/luci-app-homeproxy/` (33)
 
 Вариант `homeproxy`, пакет [immortalwrt/homeproxy](https://github.com/immortalwrt/homeproxy):
 на OpenWrt и на ImmortalWrt берётся master (на ImmortalWrt — вместо
@@ -985,6 +985,47 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
     строки сдвигали строку под кнопкой); у запросов не за сегодня видна
     дата; над таблицей — число запросов и заблокированных; подсказка у
     DNS-правила — его наборы правил.
+- **031. Локальные DNS-записи, ответы списков AdGuard.** *Опция*
+  «Локальные DNS-записи» на вкладке «Настройки DNS» (режим «Custom
+  routing»), по умолчанию пусто. sing-box сам отвечает на эти имена
+  раньше всех DNS-правил: `имя адрес` (несколько адресов IPv4 и IPv6),
+  `*.имя адрес` — поддомены, `имя NXDOMAIN` (и другие коды ответа). На
+  запрос другого типа (AAAA к имени только с IPv4, HTTPS) — пустой ответ.
+  - Списки AdGuard в DNS-правилах: `||имя^$dnsrewrite=адрес` (а также
+    `NOERROR;A;…`, `NOERROR;AAAA;…` и код ответа) и строки hosts с
+    адресом, кроме `0.0.0.0`, `127.0.0.1`, `::`, `::1`, дают такие же
+    ответы: sing-box такие строки пропускает. Другие `$dnsrewrite`
+    (CNAME и т. п.) пропускаются, имя разрешается как обычно. Локальная
+    запись заменяет ответ списка для того, что она называет (имя или его
+    поддомены).
+  - Если при обновлении изменились ответы списка, homeproxy
+    перезапускается: ответы — это DNS-правила конфигурации.
+  - Журнал DNS: такой запрос — «локальный ответ: адрес», без кнопок.
+  - Имена домена dnsmasq (`lan`) без 029 отвечает сам dnsmasq: до
+    sing-box такие запросы не доходят.
+- **032. Проверка домена, статистика журнала DNS.** *Всегда* (режим
+  «Custom routing»). На странице «Состояние службы» — «Проверка домена»:
+  какие DNS-правила работающей конфигурации относятся к домену и типу
+  запроса, без самого запроса (rpcd `dns_check`).
+  - Правила sing-box проверяются по порядку: имена, наборы правил
+    (`sing-box rule-set match` на локальном файле; удалённые наборы не
+    проверяются), тип запроса. Правило с условиями на клиента или на
+    ответ сервера «может подойти»; проверка идёт дальше, до правила,
+    которое решает, иначе — DNS-сервер по умолчанию.
+  - У каждого правила — действие (DNS-сервер, отклонение, блокировка,
+    локальный ответ), его наборы и подходят ли они, строки списков
+    AdGuard для этого домена (исключение, ответ, модификатор, который
+    sing-box пропускает). Правило, которое не подходит, тоже показано,
+    если его списки называют домен: так видно исключение.
+  - Щелчок по домену в журнале DNS проверяет его. «Статистика» в журнале
+    — самые частые заблокированные домены, домены и клиенты среди
+    загруженных запросов.
+  - `generate_client.uc` пишет DNS-правила по секциям в
+    `dns-rules.json`, журнал берёт ту же карту.
+- **033. Известные клиенты в поле «IP источника».** *Всегда.* В правилах
+  маршрутизации и DNS-правилах поле «Source IP CIDR» предлагает адреса
+  известных клиентов (DHCP и соседи) с их именами, как поля «Контроля
+  доступа». Другой адрес или подсеть можно ввести, как раньше.
 - **x01. Транспорт XHTTP.** Узлы VLESS, Trojan и VMess с транспортом
   XHTTP (как в Xray). *Только в сборке* варианта `homeproxy` с полем
   `sb=extended` и включёнными патчами: XHTTP есть в sing-box-extended, в

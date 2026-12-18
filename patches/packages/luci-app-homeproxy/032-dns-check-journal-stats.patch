@@ -1,0 +1,917 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 20:56:20 +0000
+Subject: [PATCH] feat: check a domain, statistics of the DNS journal
+Requires: 028-dns-journal 029-lan-dns-server 031-local-dns-records
+
+"Check a domain" on the status page (custom routing): which DNS rules
+of the running configuration apply to a domain and a query type, without
+a query (rpcd dns_check).
+
+- The rules of sing-box-c.json in order: names (domain, suffix, keyword,
+  regex), rule sets (sing-box rule-set match on the local file; inline
+  ones through a temporary file; remote ones are not checked), query
+  type and IP version. A rule with conditions on the client (address,
+  port, inbound...) or on the answer (ip_cidr, a response of backup DNS
+  servers) "may match"; the check goes on to a rule that decides, else
+  the default DNS server. The rules of one DNS rule count once.
+- Each rule: its action (DNS server, with backup servers, rejected,
+  blocked with the rcode, a local answer), its rule sets and whether
+  they match, the lines of its AdGuard lists for the domain (an
+  exception, an answer, a modifier sing-box leaves out). A rule that does
+  not match is shown when its lists name the domain: an exception says
+  why it is not blocked.
+- Names of the dnsmasq domain and names without a dot: dnsmasq answers
+  them itself unless the DNS server of LAN is on, the check says so.
+- generate_client.uc writes the DNS rules by section to dns-rules.json
+  (custom routing), the journal uses the same map; stop removes it.
+- DNS journal: a click on a domain checks it; "Statistics" shows the
+  most frequent blocked domains, domains and clients of the loaded
+  queries, a click on a domain checks it.
+
+Checked: rpcd dns_check on generated configurations (lists with
+exceptions and answers, local records, backup DNS servers, rules by
+client, regex and query type, names of LAN); LuCI with luci-base in
+Chromium: the check, a click in the journal, the statistics.
+---
+ .../luci-static/resources/view/homeproxy/status.js | 203 ++++++++++++++++-
+ po/ru/homeproxy.po                                 | 161 +++++++++++++
+ root/etc/homeproxy/scripts/adguard.uc              |  88 ++++++++
+ root/etc/homeproxy/scripts/generate_client.uc      |  20 +-
+ root/etc/init.d/homeproxy                          |   2 +-
+ root/usr/share/rpcd/ucode/luci.homeproxy           | 250 ++++++++++++++++++++-
+ 6 files changed, 711 insertions(+), 13 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 82b53fd..5e6d6e4 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -225,6 +225,157 @@ function getRuntimeLog(o, name, _option_index, section_id, _in_table) {
+ 
+ /* DNS journal (dns_journal.uc): the last DNS queries, newest first, with
+  * buttons that add a rule for the domain (rpcd dns_journal_rule) */
++/* "Check a domain" fills its field and runs; the journal and its statistics
++ * call it on a click on a domain */
++let dnsCheck = null;
++
++function getDnsCheck() {
++	if (uci.get('homeproxy', 'config', 'routing_mode') !== 'custom')
++		return E([]);
++
++	const callDnsCheck = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'dns_check',
++		params: ['domain', 'type'],
++		expect: { '': {} }
++	});
++
++	const domain_el = E('input', {
++		'type': 'text',
++		'class': 'cbi-input-text',
++		'style': 'width: 20em;',
++		'placeholder': 'www.example.com'
++	});
++	const type_el = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto; margin-left: 4px;' },
++		['A', 'AAAA', 'HTTPS'].map((t) => E('option', { 'value': t }, t)));
++	const result_el = E('div', { 'style': 'margin-top: 8px;' });
++	const map_el = E('div', { 'class': 'cbi-map' });
++
++	const deps = {
++		'client': _('the client'),
++		'answer': _('the answer of the DNS server'),
++		'regex': _('a regex sing-box takes and this check does not'),
++		'other': _('other conditions')
++	};
++	const setText = (rs) => {
++		const state = (rs[1] === true) ? _('matches') : (rs[1] === false) ? _('does not match') :
++			(rs[2] === 'remote') ? _('remote, not checked') : _('no file');
++		return '%s (%s)'.format(rs[0], state);
++	};
++	const marks = {
++		'exception': _('exception'),
++		'answer': _('answer'),
++		'unused': _('left out by sing-box')
++	};
++	const actionText = (s) => {
++		switch (s.action) {
++		case 'route':
++			return _('DNS server %s').format(s.server || '?') +
++				((s.section && uci.get('homeproxy', s.section, 'fallback_server')) ? ' ' + _('(with backup DNS servers)') : '');
++		case 'route-options':
++			return _('options only, the next rules decide');
++		case 'reject':
++			return _('rejected');
++		case 'predefined':
++			if (s.kind === 'answer')
++				return (s.answer && s.answer.length) ? _('local answer: %s').format(s.answer.join(', ')) :
++					_('local answer (%s)').format(s.rcode || 'NOERROR');
++			return _('blocked (%s)').format(s.rcode || 'NOERROR');
++		}
++		return s.action;
++	};
++	const stepName = (s) => {
++		if (s.section)
++			return _('DNS rule "%s"').format(s.label || s.section);
++		if (s.kind === 'answer')
++			return s.label ? _('Answers of "%s"').format(s.label) : _('Local DNS records');
++		if (s.label === 'dnsmasq')
++			return _('Names of LAN (dnsmasq)');
++		return _('DNS rule');
++	};
++
++	const show = (res) => {
++		if (!res.result) {
++			dom.content(result_el, E('p', { 'style': 'color: red;' }, {
++				'not running': _('HomeProxy is not running with the routing mode "Custom routing".'),
++				'bad domain': _('Not a domain name.')
++			}[res.error] || _('Unknown error: %s').format(res.error || '')));
++			return;
++		}
++
++		let items = [];
++		if (res.dnsmasq)
++			items.push(E('li', { 'style': 'color: #c60;' }, _('dnsmasq answers names of its domain (%s) and names without a dot itself: such a query of LAN does not reach sing-box unless "DNS server of LAN" is on.').format(res.dnsmasq)));
++		for (let s of res.steps) {
++			let head;
++			if (s.status === true)
++				head = [ E('strong', {}, stepName(s)), ': ', actionText(s) ];
++			else if (s.status === false)
++				head = [ stepName(s), ': ', _('does not match') ];
++			else
++				head = [ stepName(s), ': ', actionText(s), ' ', E('em', {},
++					_('if it matches, it depends on: %s').format((s.depends || []).filter((d) => deps[d]).map((d) => deps[d]).join(', ') || _('a rule set'))) ];
++
++			let more = [];
++			if (s.rule_sets && s.rule_sets.length)
++				more.push(E('div', {}, _('Rule sets: %s').format(s.rule_sets.map(setText).join(', '))));
++			for (let l of (s.lists || [])) {
++				more.push(E('div', {}, _('Lines of "%s":').format(l.label)));
++				more.push(E('ul', { 'style': 'margin: 0 0 0 1.5em;' }, [
++					...l.lines.map((x) => E('li', {}, [ E('code', {}, x[0]), marks[x[1]] ? ' (' + marks[x[1]] + ')' : '' ])),
++					...(l.unchecked ? [ E('li', {}, E('em', {}, _('%d regex lines not checked').format(l.unchecked))) ] : [])
++				]));
++			}
++			items.push(E('li', {}, [ ...head, ...more ]));
++		}
++		if (res.final)
++			items.push(E('li', {}, [ E('strong', {}, _('No DNS rule decides')), ': ', _('the default DNS server %s.').format(res.final) ]));
++
++		dom.content(result_el, [
++			E('p', {}, _('%s, type %s:').format(res.domain, res.type)),
++			E('ol', { 'style': 'margin-left: 1.5em;' }, items)
++		]);
++	};
++
++	const run = () => {
++		const d = domain_el.value.trim();
++		if (!d)
++			return Promise.resolve();
++		dom.content(result_el, E('em', {}, _('Checking...')));
++		return L.resolveDefault(callDnsCheck(d, type_el.value), { result: false, error: 'rpc' }).then(show);
++	};
++
++	domain_el.addEventListener('keydown', (ev) => {
++		if (ev.key === 'Enter')
++			run();
++	});
++	dnsCheck = (domain, type) => {
++		domain_el.value = domain;
++		if (['A', 'AAAA', 'HTTPS'].includes(type))
++			type_el.value = type;
++		map_el.scrollIntoView({ behavior: 'smooth', block: 'start' });
++		return run();
++	};
++
++	dom.content(map_el, [
++		E('h3', { 'name': 'content' }, _('Check a domain')),
++		E('div', { 'class': 'cbi-section' }, [
++			E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap;' }, [
++				domain_el,
++				type_el,
++				E('button', {
++					'class': 'btn cbi-button cbi-button-action',
++					'style': 'margin-left: 4px;',
++					'click': ui.createHandlerFn(this, run)
++				}, [ _('Check') ])
++			]),
++			E('small', {}, _('Which DNS rules of the running configuration apply to the domain, without a query. The client and the answer of a DNS server are not known here: a rule with conditions on them may match. A click on a domain in the DNS journal checks it.')),
++			result_el
++		])
++	]);
++	return map_el;
++}
++
+ function getDnsJournal() {
+ 	if (uci.get('homeproxy', 'config', 'routing_mode') !== 'custom' ||
+ 	    uci.get('homeproxy', 'dns', 'journal') !== '1')
+@@ -256,6 +407,8 @@ function getDnsJournal() {
+ 		'placeholder': _('Domain, client or rule')
+ 	});
+ 	const blocked_el = E('input', { 'type': 'checkbox' });
++	const stats_el = E('input', { 'type': 'checkbox' });
++	const stats_div = E('div', { 'style': 'align-items: flex-start; display: flex; flex-wrap: wrap; gap: 1em; margin-bottom: 1em;' });
+ 	const table = E('table', { 'class': 'table' });
+ 	const counts_el = E('span', { 'style': 'margin-left: 8px; font-weight: normal; font-size: smaller;' });
+ 	const pause_el = E('small', { 'style': 'visibility: hidden;' }, _('Paused while the pointer is over the table.'));
+@@ -289,16 +442,54 @@ function getDnsJournal() {
+ 		});
+ 	};
+ 
++	const clientName = (a) => (a === '127.0.0.1' || a === '::1') ? _('this router') :
++		(names[a] ? '%s (%s)'.format(names[a], a) : a);
++	/* a domain checked on a click (Check a domain) */
++	const domainCell = (domain, type) => E('td', Object.assign({ 'class': 'td', 'style': 'word-break: break-all;' },
++		dnsCheck ? {
++			'style': 'word-break: break-all; cursor: pointer;',
++			'title': _('Check this domain'),
++			'click': () => dnsCheck(domain, type)
++		} : {}), domain);
++
++	/* Statistics: the most frequent of the loaded queries */
++	const drawStats = () => {
++		if (!stats_el.checked) {
++			dom.content(stats_div, []);
++			return;
++		}
++		const top = (key, pick) => {
++			let c = {};
++			for (let e of entries)
++				if (!pick || pick(e))
++					c[key(e)] = (c[key(e)] || 0) + 1;
++			return Object.entries(c).sort((a, b) => b[1] - a[1]).slice(0, 10);
++		};
++		const tableOf = (title, rows, cell) => E('table', { 'class': 'table', 'style': 'flex: 1; min-width: 16em; width: auto;' }, [
++			E('tr', { 'class': 'tr table-titles' }, [
++				E('th', { 'class': 'th' }, title),
++				E('th', { 'class': 'th' }, _('Queries'))
++			]),
++			...(rows.length ? rows.map((r) => E('tr', { 'class': 'tr' }, [ cell(r[0]), E('td', { 'class': 'td' }, r[1]) ])) :
++				[ E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': 2 }, _('No queries.'))) ])
++		]);
++		dom.content(stats_div, [
++			tableOf(_('Blocked domains'), top((e) => e.domain, (e) => e.result === 'blocked'), (d) => domainCell(d)),
++			tableOf(_('Domains'), top((e) => e.domain), (d) => domainCell(d)),
++			tableOf(_('Clients'), top((e) => e.client), (c) => E('td', { 'class': 'td' }, clientName(c)))
++		]);
++	};
++
+ 	const draw = () => {
+ 		const blocked_count = entries.filter((e) => e.result === 'blocked').length;
+ 		counts_el.textContent = loaded ? _('%d queries, %d blocked').format(entries.length, blocked_count) : '';
++		drawStats();
+ 
+ 		const q = filter_el.value.trim().toLowerCase(), only_blocked = blocked_el.checked;
+ 		let rows = [];
+ 		for (let i = entries.length - 1; i >= 0 && rows.length < 300; i--) {
+ 			const e = entries[i];
+-			const client = (e.client === '127.0.0.1' || e.client === '::1') ? _('this router') :
+-				(names[e.client] ? '%s (%s)'.format(names[e.client], e.client) : e.client);
++			const client = clientName(e.client);
+ 			const rule = e.label || (e.result === 'blocked' ? e.rule :
+ 				(e.result === 'answered') ? _('Local DNS records') : _('DNS server'));
+ 			if (only_blocked && e.result !== 'blocked')
+@@ -310,7 +501,7 @@ function getDnsJournal() {
+ 			rows.push(E('tr', { 'class': 'tr' }, [
+ 				E('td', { 'class': 'td' }, when(e.time)),
+ 				E('td', { 'class': 'td' }, client),
+-				E('td', { 'class': 'td', 'style': 'word-break: break-all;' }, e.domain),
++				domainCell(e.domain, e.type),
+ 				E('td', { 'class': 'td' }, e.type),
+ 				E('td', { 'class': 'td', 'style': (blocked || e.result === 'error') ? 'color: red;' : null },
+ 					blocked ? _('blocked (%s)').format(e.rcode) :
+@@ -345,6 +536,7 @@ function getDnsJournal() {
+ 
+ 	filter_el.addEventListener('input', draw);
+ 	blocked_el.addEventListener('change', draw);
++	stats_el.addEventListener('change', draw);
+ 	/* new rows move the others down: no refresh under the pointer */
+ 	table.addEventListener('mouseenter', () => {
+ 		paused = true;
+@@ -392,6 +584,7 @@ function getDnsJournal() {
+ 			counts_el,
+ 			filter_el,
+ 			E('label', { 'style': 'margin-left: 8px;' }, [ blocked_el, ' ', _('Blocked only') ]),
++			E('label', { 'style': 'margin-left: 8px;' }, [ stats_el, ' ', _('Statistics') ]),
+ 			E('button', {
+ 				'class': 'btn cbi-button cbi-button-action',
+ 				'style': 'margin-left: 4px;',
+@@ -401,6 +594,7 @@ function getDnsJournal() {
+ 			}, [ _('Clean log') ])
+ 		]),
+ 		E('div', { 'class': 'cbi-section' }, [
++			stats_div,
+ 			table,
+ 			E('div', { 'style': 'display: flex; justify-content: space-between;' }, [
+ 				pause_el,
+@@ -465,6 +659,9 @@ return view.extend({
+ 		s = m.section(form.NamedSection, 'config', 'homeproxy');
+ 		s.anonymous = true;
+ 
++		o = s.option(form.DummyValue, '_dns_check');
++		o.render = L.bind(getDnsCheck, this);
++
+ 		o = s.option(form.DummyValue, '_dns_journal');
+ 		o.render = L.bind(getDnsJournal, this);
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index aeddd1e..7f7a550 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3768,3 +3768,164 @@ msgstr "локальный ответ: %s"
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "local answer (%s)"
+ msgstr "локальный ответ (%s)"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "the client"
++msgstr "клиента"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "the answer of the DNS server"
++msgstr "ответа DNS-сервера"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "a regex sing-box takes and this check does not"
++msgstr "регулярного выражения: его понимает sing-box, но не эта проверка"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "other conditions"
++msgstr "других условий"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "matches"
++msgstr "подходит"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "does not match"
++msgstr "не подходит"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "remote, not checked"
++msgstr "удалённый, не проверяется"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "no file"
++msgstr "нет файла"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "exception"
++msgstr "исключение"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "answer"
++msgstr "ответ"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "left out by sing-box"
++msgstr "sing-box пропускает"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "DNS server %s"
++msgstr "DNS-сервер %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "(with backup DNS servers)"
++msgstr "(с резервными DNS-серверами)"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "options only, the next rules decide"
++msgstr "только параметры, решают следующие правила"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "rejected"
++msgstr "отклонён"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "DNS rule \"%s\""
++msgstr "DNS-правило «%s»"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Answers of \"%s\""
++msgstr "Ответы «%s»"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Names of LAN (dnsmasq)"
++msgstr "Имена LAN (dnsmasq)"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "HomeProxy is not running with the routing mode \"Custom routing\"."
++msgstr ""
++"HomeProxy не запущен в режиме маршрутизации «Пользовательская маршрутизация»."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Not a domain name."
++msgstr "Это не доменное имя."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"dnsmasq answers names of its domain (%s) and names without a dot itself: "
++"such a query of LAN does not reach sing-box unless \"DNS server of LAN\" is "
++"on."
++msgstr ""
++"На имена своего домена (%s) и имена без точки dnsmasq отвечает сам: такой "
++"запрос из LAN не доходит до sing-box, если не включён «DNS-сервер LAN»."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "if it matches, it depends on: %s"
++msgstr "подходит ли, зависит от %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "a rule set"
++msgstr "набора правил"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Rule sets: %s"
++msgstr "Наборы правил: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Lines of \"%s\":"
++msgstr "Строки «%s»:"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%d regex lines not checked"
++msgstr "не проверено строк с регулярными выражениями: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No DNS rule decides"
++msgstr "Ни одно DNS-правило не решает"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "the default DNS server %s."
++msgstr "DNS-сервер по умолчанию %s."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%s, type %s:"
++msgstr "%s, тип %s:"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Checking..."
++msgstr "Проверка..."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Check a domain"
++msgstr "Проверка домена"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"Which DNS rules of the running configuration apply to the domain, without a "
++"query. The client and the answer of a DNS server are not known here: a rule "
++"with conditions on them may match. A click on a domain in the DNS journal "
++"checks it."
++msgstr ""
++"Какие DNS-правила работающей конфигурации относятся к домену, без запроса. "
++"Клиент и ответ DNS-сервера здесь неизвестны: правило с условиями на них "
++"может подойти. Щелчок по домену в журнале DNS проверяет его."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Check this domain"
++msgstr "Проверить этот домен"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Queries"
++msgstr "Запросов"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Blocked domains"
++msgstr "Заблокированные домены"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Clients"
++msgstr "Клиенты"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Statistics"
++msgstr "Статистика"
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index 5b7da76..50699e1 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -353,3 +353,91 @@ export function adguard_status(cfgs) {
+ 	}
+ 	return res;
+ };
++
++/* A pattern of a rule as a regex: * any, ^ the end of the name */
++function adguard_pattern(body) {
++	let re = '';
++	for (let i = 0; i < length(body); i++) {
++		const c = substr(body, i, 1);
++		if (c === '*')
++			re += '.*';
++		else if (c === '^')
++			re += '$';
++		else if (index('.+?()[]{}|\\$', c) >= 0)
++			re += '\\' + c;
++		else
++			re += c;
++	}
++	return re;
++}
++
++/* For "Check a domain": the lines of a text in this format that apply to
++ * domain (DNS rules only: ||name^, |name|, a name, /regex/, hosts lines).
++ * A hint which lines block or allow it, the rule set itself is checked by
++ * sing-box. Returns { lines: up to limit [ line, mark ], unchecked }; mark:
++ * '' a rule, 'exception', 'answer', 'unused' (a modifier the converter
++ * leaves out). unchecked: regex lines POSIX regex cannot take. */
++export function adguard_find(text, domain, limit) {
++	let res = { lines: [], unchecked: 0 };
++	const name = lc(domain), labels = split(name, '.'), tld = labels[length(labels) - 1];
++	for (let l in split(text || '', '\n')) {
++		if (length(res.lines) >= (limit || 20))
++			break;
++		let t = trim(l);
++		if (!length(t) || substr(t, 0, 1) in [ '!', '#' ] || index(t, '##') >= 0 || index(t, '#@#') >= 0)
++			continue;
++		/* quick: a line for this domain names its last label, has a
++		 * wildcard or is a regex */
++		if (index(lc(t), tld) < 0 && index(t, '*') < 0 && index(t, '/') < 0)
++			continue;
++
++		/* hosts: address and names */
++		const h = match(t, /^([0-9a-fA-F.:]+)[ \t]+([^#]+)/);
++		if (h && length(iptoarr(h[1]))) {
++			if (name in split(lc(trim(h[2])), /[ \t]+/))
++				push(res.lines, [ l, (h[1] in BLOCKING_HOSTS) ? '' : 'answer' ]);
++			continue;
++		}
++
++		const exception = (substr(t, 0, 2) === '@@');
++		if (exception)
++			t = substr(t, 2);
++		let body = t, mods = '';
++		const rx = match(t, /^\/(.*)\/(\$(.*))?$/);
++		if (rx) {
++			body = null;
++			mods = rx[3] || '';
++		} else {
++			const d = rindex(t, '$');
++			if (d >= 0) {
++				body = substr(t, 0, d);
++				mods = substr(t, d + 1);
++			}
++		}
++		let mark = exception ? 'exception' : '';
++		if (match(mods, /(^|,)(client|dnstype|denyallow|badfilter)(=|,|$)/))
++			mark = 'unused';
++		else if (match(mods, /(^|,)dnsrewrite(=|,|$)/))
++			mark = 'answer';
++
++		let re = null;
++		if (rx)
++			re = rx[1];
++		else if (substr(body, 0, 2) === '||')
++			re = '(^|\\.)' + adguard_pattern(replace(substr(body, 2), /\|$/, '^'));
++		else if (substr(body, 0, 1) === '|')
++			re = '^' + adguard_pattern(replace(substr(body, 1), /\|$/, '^'));
++		else if (length(body))
++			re = adguard_pattern(replace(body, /\|$/, '^'));
++		if (!re)
++			continue;
++
++		try {
++			if (match(name, regexp(re, 'i')))
++				push(res.lines, [ l, mark ]);
++		} catch (e) {
++			res.unchecked++;
++		}
++	}
++	return res;
++};
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index c4bd6b8..7bf3159 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -1840,11 +1840,11 @@ if (dns_pool || length(dns_rule_backup_messages)) {
+ 	}));
+ }
+ 
+-/* For dns_journal.uc: the DNS rules of sing-box by index (the "match[N]" of
+- * its log) and the sections they come from; the init script runs the
+- * journal when the file is there */
+-if (journal_api) {
+-	let rules = [];
++/* The DNS rules of sing-box by index (the "match[N]" of its log) and the
++ * sections they come from: for dns_journal.uc (the init script runs the
++ * journal when its file is there) and for "Check a domain" (rpcd dns_check) */
++let dns_rule_map = [];
++if (routing_mode === 'custom')
+ 	for (let r in (config.dns.rules || [])) {
+ 		let sec = null;
+ 		for (let o in dns_rule_origin)
+@@ -1853,18 +1853,24 @@ if (journal_api) {
+ 				break;
+ 			}
+ 		/* '': names of LAN (dnsmasq); an object: answers */
+-		push(rules, (sec === '') ? { section: null, label: 'dnsmasq', action: 'route' } :
++		push(dns_rule_map, (sec === '') ? { section: null, label: 'dnsmasq', action: 'route' } :
+ 			(type(sec) === 'object') ? { section: null, label: sec.label, action: 'predefined', kind: sec.kind } : sec ? {
+ 			section: sec,
+ 			label: uci.get(uciconfig, sec, 'label') || sec,
+ 			action: uci.get(uciconfig, sec, 'action') || 'route'
+ 		} : null);
+ 	}
++if (routing_mode === 'custom')
++	writefile(RUN_DIR + '/dns-rules.json', sprintf('%.J\n', { rules: dns_rule_map }));
++else
++	unlink(RUN_DIR + '/dns-rules.json');
++
++if (journal_api) {
+ 	writefile(RUN_DIR + '/dns-journal.json', sprintf('%.J\n', {
+ 		controller: journal_api.controller,
+ 		secret: journal_api.secret,
+ 		inbounds: lan_dns ? [ 'dns-in', 'dns-lan' ] : [ 'dns-in' ],
+-		rules: rules
++		rules: dns_rule_map
+ 	}));
+ 	system(`chmod 600 ${RUN_DIR}/dns-journal.json`);
+ } else
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 2c0c904..f814752 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -415,7 +415,7 @@ stop_service() {
+ 
+ 	rm -f "$RUN_DIR/sing-box-c.json" "$RUN_DIR/sing-box-c.log" \
+ 		"$RUN_DIR/sing-box-s.json" "$RUN_DIR/sing-box-s.log" \
+-		"$RUN_DIR/dns-journal.json" "$RUN_DIR/lan-dns"
++		"$RUN_DIR/dns-journal.json" "$RUN_DIR/dns-rules.json" "$RUN_DIR/lan-dns"
+ 
+ 	log "Service stopped."
+ }
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index c36ae0e..226590c 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -7,9 +7,9 @@
+ 
+ 'use strict';
+ 
+-import { access, error, lstat, popen, readfile, writefile } from 'fs';
++import { access, error, lstat, popen, readfile, stat, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+-import { adguard_status } from '/etc/homeproxy/scripts/adguard.uc';
++import { adguard_find, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
+ 
+ /* Kanged from ucode/luci */
+ function shellquote(s) {
+@@ -23,6 +23,149 @@ function hasKernelModule(kmod) {
+ const HP_DIR = '/etc/homeproxy';
+ const RUN_DIR = '/var/run/homeproxy';
+ 
++/* "Check a domain" (rpcd dns_check): the DNS rules of the running
++ * configuration for a domain and a query type, without a query. The client
++ * (address, port, inbound...), the answer (ip_cidr...) and remote rule sets
++ * are not known here: a rule with them "may" match (status null). */
++const DNS_TYPES = { A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16, AAAA: 28, SRV: 33, SVCB: 64, HTTPS: 65, ANY: 255 };
++const DNS_CLIENT_FIELDS = [ 'inbound', 'auth_user', 'protocol', 'network', 'source_ip_cidr', 'source_ip_is_private',
++	'source_port', 'source_port_range', 'port', 'port_range', 'process_name', 'process_path', 'process_path_regex',
++	'package_name', 'user', 'user_id' ];
++const DNS_ANSWER_FIELDS = [ 'ip_cidr', 'ip_is_private', 'ip_accept_any', 'rule_set_ip_cidr_accept_empty',
++	'match_response', 'response_rcode', 'response_answer', 'response_ns', 'response_extra' ];
++const DNS_RULE_OTHER = [ 'type', 'mode', 'rules', 'invert', 'action', 'server', 'strategy', 'disable_cache',
++	'rewrite_ttl', 'client_subnet', 'method', 'no_drop', 'rcode', 'answer', 'ns', 'extra', 'domain', 'domain_suffix',
++	'domain_keyword', 'domain_regex', 'rule_set', 'rule_set_ip_cidr_match_source', 'query_type', 'ip_version',
++	'tag', 'timeout' ];
++
++function as_list(v) {
++	return (type(v) === 'array') ? v : ((v != null) ? [ v ] : []);
++}
++
++function qtype_num(v) {
++	if (type(v) === 'int')
++		return v;
++	return match(`${v}`, /^[0-9]+$/) ? int(v) : DNS_TYPES[uc(`${v}`)];
++}
++
++/* sections of a rule set tag of homeproxy: cfg-<section>[+<section>...]-rule */
++function tag_sections(tag) {
++	const m = match(tag || '', /^cfg-(.+)-rule$/);
++	return m ? split(m[1], '+') : null;
++}
++
++function check_ruleset(ctx, tag) {
++	if (exists(ctx.sets, tag))
++		return ctx.sets[tag];
++
++	const def = ctx.rule_sets[tag];
++	let res = { match: null, why: null }, file = null, format = def?.format || 'source';
++	if (def?.type === 'local' && def.path && stat(def.path))
++		file = def.path;
++	else if (def?.type === 'inline') {
++		file = '/tmp/homeproxy-check-ruleset.json';
++		writefile(file, sprintf('%J', { version: 3, rules: def.rules || [] }));
++		format = 'source';
++	} else
++		res.why = (def?.type === 'remote') ? 'remote' : 'missing';
++
++	if (file) {
++		const fd = popen(`/usr/bin/sing-box rule-set match -f ${shellquote(format)} ${shellquote(file)} ${shellquote(ctx.domain)} 2>&1`);
++		const out = fd ? fd.read('all') : '';
++		const code = fd ? fd.close() : 1;
++		if (code === 0)
++			res.match = (index(out || '', 'match rules') >= 0);
++		else
++			res.why = 'missing';
++		if (def.type === 'inline')
++			unlink(file);
++	}
++	ctx.sets[tag] = res;
++	return res;
++}
++
++/* [ status, depends ]: true, false or null (may match) */
++function check_rule(ctx, r) {
++	let deps = [];
++	if (r.type === 'logical') {
++		let all = true, any = false, unknown = false;
++		for (let sub in as_list(r.rules)) {
++			const res = check_rule(ctx, sub);
++			push(deps, ...res[1]);
++			if (res[0] === true)
++				any = true;
++			else if (res[0] === false)
++				all = false;
++			else
++				unknown = true;
++		}
++		let st = (r.mode === 'or') ? (any ? true : (unknown ? null : false)) :
++			(!all ? false : (unknown ? null : true));
++		if (r.invert && st != null)
++			st = !st;
++		return [ st, uniq(deps) ];
++	}
++
++	let st = true;
++	const and = (v) => {
++		if (v === false)
++			st = false;
++		else if (v == null && st !== false)
++			st = null;
++	};
++
++	/* the names and the rule sets are one group (sing-box merges rule sets
++	 * into the rule) */
++	const name = ctx.domain;
++	let group = [];
++	for (let d in as_list(r.domain))
++		push(group, lc(d) === name);
++	for (let d in as_list(r.domain_suffix)) {
++		d = lc(d);
++		push(group, (substr(d, 0, 1) === '.') ? (substr(name, -length(d)) === d) :
++			(name === d || substr(name, -length(d) - 1) === '.' + d));
++	}
++	for (let k in as_list(r.domain_keyword))
++		push(group, index(name, lc(k)) >= 0);
++	for (let re in as_list(r.domain_regex)) {
++		try {
++			push(group, match(name, regexp(re)) ? true : false);
++		} catch (e) {
++			push(group, null);
++			push(deps, 'regex');
++		}
++	}
++	for (let tag in as_list(r.rule_set)) {
++		const res = check_ruleset(ctx, tag);
++		push(group, res.match);
++		if (res.why)
++			push(deps, `${res.why}:${tag}`);
++	}
++	if (length(group))
++		and((true in group) ? true : ((null in group) ? null : false));
++
++	if (r.query_type != null)
++		and(ctx.qtype in map(as_list(r.query_type), qtype_num));
++	if (r.ip_version != null)
++		and((int(r.ip_version) === 4 && ctx.qtype === 1) || (int(r.ip_version) === 6 && ctx.qtype === 28));
++
++	for (let k in keys(r)) {
++		if (k in DNS_CLIENT_FIELDS)
++			push(deps, 'client');
++		else if (k in DNS_ANSWER_FIELDS)
++			push(deps, 'answer');
++		else if (!(k in DNS_RULE_OTHER))
++			push(deps, 'other');
++		else
++			continue;
++		and(null);
++	}
++
++	if (r.invert && st != null)
++		st = !st;
++	return [ st, uniq(deps) ];
++}
++
+ const methods = {
+ 	acllist_read: {
+ 		args: { type: 'type' },
+@@ -248,6 +391,109 @@ const methods = {
+ 
+ 	/* State of the AdGuard rule sets, and the button "Update now": the
+ 	 * download runs in the background, LuCI asks for the state again */
++	/* "Check a domain": see check_rule() */
++	dns_check: {
++		args: { domain: 'domain', type: 'type' },
++		call: function(req) {
++			let name = lc(trim(req.args?.domain || ''));
++			name = replace(name, /\.$/, '');
++			if (length(name) > 253 || !match(name, /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/))
++				return { result: false, error: 'bad domain' };
++			const qtype = qtype_num(req.args?.type || 'A');
++			if (!qtype)
++				return { result: false, error: 'bad type' };
++
++			let conf = null, map_rules = null;
++			try {
++				conf = json(readfile(`${RUN_DIR}/sing-box-c.json`) || 'null');
++				map_rules = json(readfile(`${RUN_DIR}/dns-rules.json`) || 'null')?.rules;
++			} catch (e) {
++				conf = null;
++			}
++			if (!conf || type(map_rules) !== 'array')
++				return { result: false, error: 'not running' };
++
++			const uci = cursor();
++			uci.load('homeproxy');
++			uci.load('dhcp');
++			const label_of = (s) => uci.get('homeproxy', s, 'label') || s;
++			const server_label = (tag) => {
++				const m = match(tag || '', /^cfg-(.+)-dns$/);
++				return m ? label_of(m[1]) : tag;
++			};
++			let manifest = {};
++			try {
++				manifest = json(readfile(`${RUN_DIR}/adguard/manifest.json`) || '{}');
++			} catch (e) {
++				manifest = {};
++			}
++
++			let ctx = { domain: name, qtype: qtype, sets: {}, rule_sets: {} };
++			for (let rs in (conf.route?.rule_set || []))
++				ctx.rule_sets[rs.tag] = rs;
++
++			let steps = [], decided = false, last = null;
++			for (let i, r in (conf.dns?.rules || [])) {
++				const m = map_rules[i];
++				/* the rules of one DNS rule (backup DNS servers): its first one */
++				if (m?.section && m.section === last)
++					continue;
++				last = m?.section;
++				const res = check_rule(ctx, r);
++				const action = m?.action || r.action || 'route';
++				let step = {
++					section: m?.section, label: m?.label, kind: m?.kind, action: action,
++					status: res[0], depends: res[1],
++					server: (action === 'route' || action === 'route-options') ? server_label(r.server) : null,
++					rcode: r.rcode, method: r.method,
++					answer: map(as_list(r.answer), (a) => match(a, /([^ \t]+)$/)?.[1]),
++					rule_sets: [], lists: []
++				};
++				for (let tag in as_list(r.rule_set)) {
++					const secs = tag_sections(tag);
++					const st = ctx.sets[tag];
++					push(step.rule_sets, [ secs ? join(' + ', map(secs, label_of)) : tag, st?.match, st?.why ]);
++					/* AdGuard rule sets: the lines for this domain */
++					if (!secs || !exists(manifest.built || {}, tag))
++						continue;
++					for (let s in secs) {
++						const cfg = uci.get_all('homeproxy', s);
++						if (!cfg)
++							continue;
++						const found = adguard_find(adguard_text(cfg), name, 20);
++						if (length(found.lines) || found.unchecked)
++							push(step.lists, { label: label_of(s), lines: found.lines, unchecked: found.unchecked });
++					}
++				}
++				/* a rule that does not match is shown when lines of its lists
++				 * name the domain (an exception, for one) */
++				if (res[0] === false && !length(step.lists))
++					continue;
++				push(steps, step);
++				if (res[0] === true && action !== 'route-options') {
++					decided = true;
++					break;
++				}
++			}
++
++			/* dnsmasq in front of sing-box answers names of its domain */
++			let dnsmasq = null;
++			if (!stat(`${RUN_DIR}/lan-dns`)) {
++				let domain = null;
++				uci.foreach('dhcp', 'dnsmasq', (s) => {
++					domain ??= s.domain || 'lan';
++				});
++				if (domain && (name === domain || substr(name, -length(domain) - 1) === '.' + domain || index(name, '.') < 0))
++					dnsmasq = domain;
++			}
++
++			return {
++				result: true, domain: name, type: req.args?.type || 'A', steps: steps,
++				final: decided ? null : server_label(conf.dns?.final), dnsmasq: dnsmasq
++			};
++		}
++	},
++
+ 	adguard_status: {
+ 		call: function() {
+ 			const uci = cursor();
