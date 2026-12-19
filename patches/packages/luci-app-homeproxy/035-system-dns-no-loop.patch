@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 06:51:45 +0000
+Subject: [PATCH] fix(client): system DNS without a loop
+
+The system resolver asks 127.0.0.1 from resolv.conf. With the routing
+modes bypass_mainland_china, custom and global that is dnsmasq
+forwarding all queries to sing-box, or sing-box itself (DNS server of
+LAN), so a DNS rule with the system DNS got its own query back until
+the timeout. In these modes the system DNS asks the DNS server of WAN,
+as dnsmasq would.
+
+Checked: sing-box 1.14.10 with resolv.conf at 127.0.0.1 and a DNS rule
+with the system DNS: the local server gets no answer (12 s, its own
+query comes back), the WAN server answers; the generator with 55 sets
+of settings and the modes gfwlist and proxy_mainland_china (system DNS
+stays local there), configs otherwise unchanged.
+---
+ root/etc/homeproxy/scripts/generate_client.uc | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index a8613ea..3b273b2 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -736,7 +736,16 @@ config.dns = {
+ 			server: wan_dns,
+ 			detour: self_mark ? 'direct-out' : null
+ 		},
+-		{
++		/* The system resolver asks 127.0.0.1 (resolv.conf). In these modes
++		 * that is dnsmasq forwarding all to sing-box, or sing-box itself
++		 * (DNS server of LAN): a query would come back to the same rule.
++		 * The DNS server of WAN is asked instead, as dnsmasq would. */
++		(routing_mode in [ 'bypass_mainland_china', 'custom', 'global' ]) ? {
++			tag: 'system-dns',
++			type: 'udp',
++			server: wan_dns,
++			detour: self_mark ? 'direct-out' : null
++		} : {
+ 			tag: 'system-dns',
+ 			type: 'local',
+ 			detour: self_mark ? 'direct-out' : null

@@ -1,0 +1,329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 06:49:40 +0000
+Subject: [PATCH] feat: local DNS records naming another name
+Requires: 031-local-dns-records
+
+A local DNS record "name other.name" answers with a CNAME to the other
+name and its addresses. The addresses are asked from sing-box 30 s after
+the start and every hour (update_rulesets.uc) and kept in a cache;
+HomeProxy reloads when the other name has moved. Until the first lookup
+the record is left out.
+
+The other name is any name with a letter in its last label (999.1.1.1
+stays a broken address). Answers: CNAME and A or AAAA addresses; other
+query types get the CNAME alone. The cache is
+/etc/homeproxy/ruleset/adguard/aliases.json, so a reboot does not wait
+for the first lookup.
+
+Checked: sing-box 1.14.10 and 1.14.9-extended-2.7.5 with the answers
+(A, AAAA, HTTPS, a wildcard record); update_rulesets.uc: first lookup
+reloads, same addresses do not, a moved name reloads; the generator
+with 55 sets of settings, configs unchanged without such records;
+update_rulesets.uc, the DNS journal and the domain check as before;
+LuCI in Chromium: the field takes "name other.name" and refuses
+"name 999.1.1.1" and three fields.
+---
+ .../luci-static/resources/view/homeproxy/client.js |  6 ++-
+ po/ru/homeproxy.po                                 | 22 ++++++----
+ root/etc/homeproxy/scripts/adguard.uc              | 45 +++++++++++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc      | 47 ++++++++++++++++++++--
+ root/etc/homeproxy/scripts/update_rulesets.uc      | 33 ++++++++++++++-
+ root/etc/init.d/homeproxy                          |  5 ++-
+ 6 files changed, 142 insertions(+), 16 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index bfcf80b..ff6a22a 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1190,7 +1190,7 @@ return view.extend({
+ 		so.depends('cache_file_store_rdrc', '1');
+ 
+ 		so = ss.option(form.DynamicList, 'local_record', _('Local DNS records'),
+-			_('sing-box answers these names itself, before all DNS rules: <code>name address</code> (more addresses, IPv4 and IPv6, can follow), <code>*.name address</code> for its subdomains, or <code>name NXDOMAIN</code> (also REFUSED, SERVFAIL). A name with IPv4 addresses only gets an empty answer for IPv6, and the other way round. Answers of AdGuard lists in DNS rules (<code>$dnsrewrite</code>, hosts lines with an address) are given the same way; a local record replaces them. Names of the dnsmasq domain (lan) are answered by dnsmasq, unless the DNS server of LAN is on.'));
++			_('sing-box answers these names itself, before all DNS rules: <code>name address</code> (more addresses, IPv4 and IPv6, can follow), <code>*.name address</code> for its subdomains, or <code>name NXDOMAIN</code> (also REFUSED, SERVFAIL). A name with IPv4 addresses only gets an empty answer for IPv6, and the other way round. <code>name other.name</code> answers with the addresses of the other name (a CNAME): they are looked up 30 s after the start and every hour, HomeProxy reloads when the other name has moved; until the first lookup the record is left out. Answers of AdGuard lists in DNS rules (<code>$dnsrewrite</code>, hosts lines with an address) are given the same way; a local record replaces them. Names of the dnsmasq domain (lan) are answered by dnsmasq, unless the DNS server of LAN is on.'));
+ 		so.placeholder = 'nas.example.com 192.0.2.10';
+ 		so.validate = function(section_id, value) {
+ 			if (!value)
+@@ -1198,6 +1198,10 @@ return view.extend({
+ 			const f = value.trim().split(/\s+/);
+ 			if (f.length < 2 || !/^(\*\.)?[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/.test(f[0]))
+ 				return _('Expecting: %s').format(_('name and address'));
++			/* another name: its addresses */
++			if (f.length === 2 && f[1].includes('.') && !validation.parseIPv4(f[1]) && !validation.parseIPv6(f[1]))
++				return /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*\.[0-9-]*[A-Za-z_][A-Za-z0-9_-]*\.?$/.test(f[1]) ? true :
++					_('Expecting: %s').format(_('name and address'));
+ 			for (let v of f.slice(1))
+ 				if (!/^[A-Z]+$/.test(v) && !validation.parseIPv4(v) && !validation.parseIPv6(v))
+ 					return _('Expecting: %s').format(_('name and address'));
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 7f7a550..6990f32 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3735,19 +3735,25 @@ msgid ""
+ "address</code> (more addresses, IPv4 and IPv6, can follow), <code>*.name "
+ "address</code> for its subdomains, or <code>name NXDOMAIN</code> (also "
+ "REFUSED, SERVFAIL). A name with IPv4 addresses only gets an empty answer for "
+-"IPv6, and the other way round. Answers of AdGuard lists in DNS rules "
+-"(<code>$dnsrewrite</code>, hosts lines with an address) are given the same "
+-"way; a local record replaces them. Names of the dnsmasq domain (lan) are "
+-"answered by dnsmasq, unless the DNS server of LAN is on."
++"IPv6, and the other way round. <code>name other.name</code> answers with the "
++"addresses of the other name (a CNAME): they are looked up 30 s after the "
++"start and every hour, HomeProxy reloads when the other name has moved; until "
++"the first lookup the record is left out. Answers of AdGuard lists in DNS "
++"rules (<code>$dnsrewrite</code>, hosts lines with an address) are given the "
++"same way; a local record replaces them. Names of the dnsmasq domain (lan) "
++"are answered by dnsmasq, unless the DNS server of LAN is on."
+ msgstr ""
+ "sing-box сам отвечает на эти имена, раньше всех DNS-правил: <code>имя "
+ "адрес</code> (можно несколько адресов, IPv4 и IPv6), <code>*.имя "
+ "адрес</code> для его поддоменов или <code>имя NXDOMAIN</code> (также "
+ "REFUSED, SERVFAIL). Имя только с адресами IPv4 получает пустой ответ на "
+-"запрос IPv6, и наоборот. Так же выдаются ответы списков AdGuard в "
+-"DNS-правилах (<code>$dnsrewrite</code>, строки hosts с адресом); локальная "
+-"запись заменяет их. На имена домена dnsmasq (lan) отвечает dnsmasq, если не "
+-"включён DNS-сервер LAN."
++"запрос IPv6, и наоборот. <code>имя другое.имя</code> отвечает адресами "
++"другого имени (CNAME): они узнаются через 30 с после запуска и раз в час, "
++"HomeProxy перезапускается, когда другое имя переехало; до первого запроса "
++"запись не действует. Так же выдаются ответы списков AdGuard в DNS-правилах "
++"(<code>$dnsrewrite</code>, строки hosts с адресом); локальная запись "
++"заменяет их. На имена домена dnsmasq (lan) отвечает dnsmasq, если не включён "
++"DNS-сервер LAN."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "name and address"
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index 50699e1..9fe5ec1 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -18,6 +18,10 @@ import { access, popen, readfile, rename, stat, unlink, writefile } from 'fs';
+ export const ADGUARD_CACHE = '/etc/homeproxy/ruleset/adguard';
+ export const ADGUARD_RUN = '/var/run/homeproxy/adguard';
+ export const ADGUARD_MANIFEST = ADGUARD_RUN + '/manifest.json';
++/* Local DNS records naming another name: the addresses last found for it
++ * (kept over a reboot), and those of the running configuration */
++export const ALIAS_CACHE = ADGUARD_CACHE + '/aliases.json';
++export const ALIAS_RUN = ADGUARD_RUN + '/aliases.json';
+ 
+ const SING_BOX = '/usr/bin/sing-box';
+ /* Never matches (.invalid is reserved): a rule set without rules is built
+@@ -441,3 +445,44 @@ export function adguard_find(text, domain, limit) {
+ 	}
+ 	return res;
+ };
++
++/* The addresses of a name (busybox nslookup with -port, OpenWrt builds it
++ * with FEATURE_NSLOOKUP_BIG): { a, aaaa }, or null when no address came */
++export function adguard_lookup(name, server, port) {
++	let res = { a: [], aaaa: [] };
++	for (let t in [ 'a', 'aaaa' ]) {
++		const fd = popen(`nslookup -type=${t} -port=${int(port)} -timeout=3 -retry=1 ${shq(name)} ${shq(server)} 2>/dev/null`);
++		const out = fd ? fd.read('all') : '';
++		if (fd)
++			fd.close();
++		/* the addresses after "Name:", not the one of the server */
++		let answer = false;
++		for (let l in split(out || '', '\n')) {
++			if (match(l, /^Name:/))
++				answer = true;
++			const m = answer ? match(l, /^Address:[ \t]*([0-9A-Fa-f.:]+)[ \t]*$/) : null;
++			const ip = m ? iptoarr(m[1]) : null;
++			if (length(ip) === 4 && t === 'a')
++				push(res.a, arrtoip(ip));
++			else if (length(ip) === 16 && t === 'aaaa')
++				push(res.aaaa, arrtoip(ip));
++		}
++	}
++	res.a = uniq(res.a);
++	res.aaaa = uniq(res.aaaa);
++	return (length(res.a) || length(res.aaaa)) ? res : null;
++};
++
++export function adguard_alias_cache() {
++	try {
++		return json(readfile(ALIAS_CACHE) || '{}') || {};
++	} catch (e) {
++		return {};
++	}
++};
++
++export function adguard_alias_save(cache) {
++	mkdir_p(ADGUARD_CACHE);
++	writefile(ALIAS_CACHE + '.new', sprintf('%J\n', cache));
++	rename(ALIAS_CACHE + '.new', ALIAS_CACHE);
++};
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 7bf3159..a8613ea 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -16,7 +16,10 @@ import {
+ 	getTime, isEmpty, parseURL, strToBool, strToInt, strToTime,
+ 	removeBlankAttrs, validation, HP_DIR, RUN_DIR
+ } from 'homeproxy';
+-import { adguard_is, adguard_build, adguard_add_answer, adguard_host_name, ADGUARD_MANIFEST } from 'adguard';
++import {
++	adguard_is, adguard_build, adguard_add_answer, adguard_host_name, adguard_alias_cache, ADGUARD_MANIFEST,
++	ALIAS_RUN
++} from 'adguard';
+ 
+ const ubus = connect();
+ 
+@@ -575,12 +578,16 @@ let dns_rule_origin = [];
+ 
+ /* AdGuard rule sets of DNS rules: their answers are given (027, adguard.uc) */
+ let dns_adguard_tags = {};
++/* local records naming another name: its addresses in this configuration */
++let alias_used = {};
+ 
+ /* DNS rules of an answer (local records, answers of AdGuard rule sets):
+  * predefined answers for A and AAAA, an empty NOERROR for the type without
+  * an address and for HTTPS (its address hints would go around the answer),
+  * or an rcode for all types. The name itself (apex) and its subdomains
+- * (sub, the answer for "*.name" gets the name asked from sing-box). */
++ * (sub, the answer for "*.name" gets the name asked from sing-box).
++ * With a CNAME (a local record naming another name): the CNAME and the
++ * addresses of that name, the CNAME alone for the other types. */
+ const DNS_ANSWER_TTL = 60;
+ function dns_answer_rules(name, r) {
+ 	let rules = [], conds = [];
+@@ -589,6 +596,15 @@ function dns_answer_rules(name, r) {
+ 	if (r.sub)
+ 		push(conds, [ { domain_suffix: [ '.' + name ] }, '*.' + name ]);
+ 	for (let c in conds) {
++		if (r.cname) {
++			const cname = `${c[1]}. ${DNS_ANSWER_TTL} IN CNAME ${r.cname}.`;
++			for (let t in [ [ 'A', r.a ], [ 'AAAA', r.aaaa ] ])
++				if (length(t[1]))
++					push(rules, { ...c[0], query_type: [ t[0] ], action: 'predefined', rcode: 'NOERROR',
++						answer: [ cname, ...map(uniq(t[1]), (ip) => `${r.cname}. ${DNS_ANSWER_TTL} IN ${t[0]} ${ip}`) ] });
++			push(rules, { ...c[0], action: 'predefined', rcode: 'NOERROR', answer: [ cname ] });
++			continue;
++		}
+ 		if (r.rcode && r.rcode !== 'NOERROR') {
+ 			push(rules, { ...c[0], action: 'predefined', rcode: r.rcode });
+ 			continue;
+@@ -935,11 +951,29 @@ if (!isEmpty(main_node)) {
+ 	for (let tag in dns_adguard_tags)
+ 		for (let name, r in adguard_tags[tag].answers)
+ 			put_answer(name, r, join(', ', map(adguard_tags[tag].sections, (s) => uci.get(uciconfig, s, 'label') || s)));
+-	let records = uci.get(uciconfig, ucidnssetting, 'local_record');
++	let records = uci.get(uciconfig, ucidnssetting, 'local_record'), alias_cache = null;
+ 	for (let rec in ((type(records) === 'array') ? records : (records ? [ records ] : []))) {
+ 		const f = split(trim(rec), /[ \t]+/);
+ 		const wild = (substr(f[0], 0, 2) === '*.');
+ 		const name = adguard_host_name(wild ? substr(f[0], 2) : f[0]);
++		/* "name other.name": the addresses of the other name last found
++		 * (kept over a reboot). update_rulesets.uc asks sing-box for them
++		 * 30 s after the start and every hour, and reloads when the name
++		 * has moved; nothing is asked here, the start does not wait. */
++		/* a name, not a broken address: the last label has a letter */
++		const target = (length(f) === 2 && match(f[1], /\.[0-9-]*[A-Za-z_][A-Za-z0-9_-]*\.?$/)) ?
++			adguard_host_name(replace(f[1], /\.$/, '')) : null;
++		if (name && target) {
++			alias_cache ??= adguard_alias_cache();
++			const addrs = alias_cache[target];
++			alias_used[target] = addrs || { a: [], aaaa: [] };
++			if (!addrs) {
++				foreign_warn(`Local DNS record "${rec}"`, `no addresses of ${target} yet, left out until they are known`);
++				continue;
++			}
++			put_answer(name, { apex: !wild, sub: wild, rcode: null, a: addrs.a || [], aaaa: addrs.aaaa || [], cname: target }, null);
++			continue;
++		}
+ 		let rw = {}, ok = (name && length(f) > 1);
+ 		for (let i = 1; ok && i < length(f); i++)
+ 			ok = adguard_add_answer(rw, name, !wild, wild, f[i]);
+@@ -1836,8 +1870,13 @@ if (dns_pool || length(dns_rule_backup_messages)) {
+ 		remote: remote,
+ 		built: built,
+ 		failed: adguard_failed,
+-		dns_tags: keys(dns_adguard_tags)
++		dns_tags: keys(dns_adguard_tags),
++		aliases: length(alias_used) > 0
+ 	}));
++	if (length(alias_used))
++		writefile(ALIAS_RUN, sprintf('%.J\n', alias_used));
++	else
++		unlink(ALIAS_RUN);
+ }
+ 
+ /* The DNS rules of sing-box by index (the "match[N]" of its log) and the
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index 6a1cf68..b3feb88 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -12,6 +12,9 @@
+  *   rebuilds.
+  * A rule set left out at the start (its list was not downloaded yet) that
+  * can be built now makes homeproxy reload, so the configuration gets it.
++ * Local DNS records naming another name: without an argument, its addresses
++ * are asked from sing-box; when none of those in use is among them (the
++ * name moved), the new ones are kept and homeproxy reloads.
+  */
+ 
+ 'use strict';
+@@ -20,7 +23,10 @@ import { mkdir, open, readfile, rmdir, stat } from 'fs';
+ import { cursor } from 'uci';
+ 
+ import { getTime, RUN_DIR } from 'homeproxy';
+-import { adguard_is, adguard_build, adguard_due, adguard_download, ADGUARD_MANIFEST } from 'adguard';
++import {
++	adguard_is, adguard_build, adguard_due, adguard_download, adguard_lookup, adguard_alias_cache, adguard_alias_save,
++	ADGUARD_MANIFEST, ALIAS_RUN
++} from 'adguard';
+ 
+ const uci = cursor();
+ uci.load('homeproxy');
+@@ -113,6 +119,31 @@ for (let tag, sections in (manifest.failed || {})) {
+ 	}
+ }
+ 
++if (mode === 'update' && manifest.aliases) {
++	let used = null;
++	try {
++		used = json(readfile(ALIAS_RUN) || 'null');
++	} catch (e) {
++		used = null;
++	}
++	const port = uci.get('homeproxy', 'infra', 'dns_port') || '5333';
++	let cache = null;
++	for (let target, cur in (type(used) === 'object' ? used : {})) {
++		const res = adguard_lookup(target, '127.0.0.1', port);
++		if (!res)
++			continue;
++		const old = [ ...(cur?.a || []), ...(cur?.aaaa || []) ], now = [ ...res.a, ...res.aaaa ];
++		if (length(filter(now, (ip) => ip in old)))
++			continue;
++		cache ??= adguard_alias_cache();
++		cache[target] = res;
++		log(`local DNS record: ${target} is at ${join(', ', now)} now, homeproxy reloads`);
++		reload = true;
++	}
++	if (cache)
++		adguard_alias_save(cache);
++}
++
+ rmdir(lock);
+ 
+ if (reload)
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index f814752..b3a5406 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -108,11 +108,12 @@ start_service() {
+ 		# Rule sets in the AdGuard filter format (generate_client.uc builds
+ 		# them): update_rulesets.uc downloads the lists by URL and rebuilds
+ 		# the rule sets whose text changed; hourly, and once after the start.
+-		if grep -qs '"active": true' "$RUN_DIR/adguard/manifest.json"; then
++		# The same for local DNS records naming another name: their addresses.
++		if grep -qsE '"(active|aliases)": true' "$RUN_DIR/adguard/manifest.json"; then
+ 			sed -i "/#${CONF}_rulesets/d" "/etc/crontabs/root" 2>"/dev/null"
+ 			echo -e "17 * * * * ucode -S $HP_DIR/scripts/update_rulesets.uc #${CONF}_rulesets" >> "/etc/crontabs/root"
+ 			/etc/init.d/cron restart
+-			if grep -qs '"remote": true' "$RUN_DIR/adguard/manifest.json"; then
++			if grep -qsE '"(remote|aliases)": true' "$RUN_DIR/adguard/manifest.json"; then
+ 				( sleep 30; ucode -S "$HP_DIR/scripts/update_rulesets.uc" ) >"/dev/null" 2>&1 &
+ 			fi
+ 		fi
