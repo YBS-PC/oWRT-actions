@@ -33,7 +33,7 @@ settings, both cores) as before.
  2 files changed, 97 insertions(+), 7 deletions(-)
 
 diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
-index a77b8e0..8c5295e 100644
+index a77b8e0..df35ab6 100644
 --- a/root/etc/homeproxy/scripts/adguard.uc
 +++ b/root/etc/homeproxy/scripts/adguard.uc
 @@ -13,11 +13,16 @@
@@ -146,7 +146,7 @@ index a77b8e0..8c5295e 100644
 +		if (!m || m[3] || !(m[1] in tags))
 +			unlink(`${ADGUARD_BUILT}/${f}`);
 +	}
-+}
++};
 +
  /* Builds the rule set "tag" from the texts of cfgs (one, or several that
   * one rule names: then their exceptions cover each other, as in AdGuard
