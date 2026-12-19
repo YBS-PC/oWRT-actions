@@ -30,20 +30,44 @@ jobs:
 
     - name: Install tools
       run: |
-        # busybox (ash -n), PyYAML и shellcheck — если их нет в образе раннера.
+        # busybox (ash -n), PyYAML, shellcheck, cmake и json-c (сборка ucode) — если их нет в образе.
         NEED=""
         command -v busybox >/dev/null || NEED="$NEED busybox"
         python3 -c 'import yaml' 2>/dev/null || NEED="$NEED python3-yaml"
         command -v shellcheck >/dev/null || NEED="$NEED shellcheck"
+        command -v cmake >/dev/null || NEED="$NEED cmake"
+        [ -e /usr/include/json-c/json.h ] || NEED="$NEED libjson-c-dev"
         if [ -n "$NEED" ]; then
           sudo apt-get update -qq
           # shellcheck disable=SC2086
           sudo apt-get install -y -qq $NEED
         fi
 
+    - name: Restore ucode builds
+      id: ucode-cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/check-ucode
+        key: check-ucode-none
+        restore-keys: check-ucode-
+
     - name: Check
       id: check
-      run: bash sh/check-repo.sh "$RUNNER_TEMP/check"
+      env:
+        UCODE_CACHE: ${{ runner.temp }}/check-ucode
+      run: |
+        rc=0
+        bash sh/check-repo.sh "$RUNNER_TEMP/check" || rc=$?
+        # Ключ кеша — коммиты собранных версий ucode
+        echo "ucode=check-ucode-$(ls "$UCODE_CACHE" 2>/dev/null | cut -c1-12 | paste -sd- -)" >> "$GITHUB_OUTPUT"
+        exit "$rc"
+
+    - name: Save ucode builds
+      if: ${{ !cancelled() && steps.check.outputs.ucode != 'check-ucode-' && steps.check.outputs.ucode != steps.ucode-cache.outputs.cache-matched-key }}
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.temp }}/check-ucode
+        key: ${{ steps.check.outputs.ucode }}
 
     - name: Summary
       if: ${{ !cancelled() }}
