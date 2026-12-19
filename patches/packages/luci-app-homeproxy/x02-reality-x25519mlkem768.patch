@@ -79,7 +79,7 @@ index 3648b87..2ff98bf 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 6990f32..54fc8a5 100644
+index 6318e86..59eefa8 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3725,6 +3725,21 @@ msgstr "без изменений"
@@ -105,7 +105,7 @@ index 6990f32..54fc8a5 100644
  msgid "Local DNS records"
  msgstr "Локальные DNS-записи"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 1bf22e2..b811fe3 100755
+index c0759bf..8c744c6 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -14,7 +14,7 @@ import { cursor } from 'uci';

@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 18:32:10 +0000
+Subject: [PATCH] feat(client): backup DNS servers, the server first then the
+ others at once
+Requires: 016-dns-backup-servers 026-dns-rule-backup-servers
+
+A third mode of the backup DNS servers (the DNS server, the default
+DNS server and DNS rules): fallback_race asks the DNS server first; when
+it does not answer in time or answers other than NOERROR or NXDOMAIN,
+all backup servers are asked at once and the first NOERROR or NXDOMAIN
+answer wins (as race). If none comes, the DNS server answers as with
+race. The modes fallback and race are as before.
+
+Checked: sing-box 1.14.10 with the generated configuration and test DNS
+servers: the server answering is the only one asked; silent, the
+backup ones are asked together after the timeout and the fastest
+answers; SERVFAIL, they are asked at once; the generator with the mode
+in a DNS rule, for the default DNS server and for the DNS server of the
+other routing modes (sing-box check on both cores), all other configs
+unchanged (55 sets of settings); LuCI in Chromium: the mode in the list,
+the backup fields shown with it.
+---
+ .../luci-static/resources/view/homeproxy/client.js | 10 +++++++++
+ po/ru/homeproxy.po                                 |  4 ++++
+ root/etc/homeproxy/scripts/generate_client.uc      | 25 +++++++++++++---------
+ 3 files changed, 29 insertions(+), 10 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index ff6a22a..4795431 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -380,6 +380,7 @@ return view.extend({
+ 		o.value('', _('None'));
+ 		o.value('fallback', _('One after another'));
+ 		o.value('race', _('All at once, the first answer wins'));
++		o.value('fallback_race', _('The DNS server first, then the backup ones at once'));
+ 		o.depends('routing_mode', 'gfwlist');
+ 		o.depends('routing_mode', 'global');
+ 		o.depends('routing_mode', 'proxy_mainland_china');
+@@ -401,11 +402,13 @@ return view.extend({
+ 		}
+ 		o.depends('dns_fallback_mode', 'fallback');
+ 		o.depends('dns_fallback_mode', 'race');
++		o.depends('dns_fallback_mode', 'fallback_race');
+ 
+ 		o = s.taboption('routing', form.Flag, 'dns_fallback_direct', _('Backup DNS servers directly'),
+ 			_('Ask the backup DNS servers directly, not through the main node: they also work when the main node does not, but these queries are not hidden from the provider.'));
+ 		o.depends('dns_fallback_mode', 'fallback');
+ 		o.depends('dns_fallback_mode', 'race');
++		o.depends('dns_fallback_mode', 'fallback_race');
+ 
+ 		o = s.taboption('routing', form.Value, 'dns_fallback_timeout', _('DNS server timeout'),
+ 			_('How long to wait for each DNS server, in seconds.'));
+@@ -413,6 +416,7 @@ return view.extend({
+ 		o.placeholder = '2';
+ 		o.depends('dns_fallback_mode', 'fallback');
+ 		o.depends('dns_fallback_mode', 'race');
++		o.depends('dns_fallback_mode', 'fallback_race');
+ 
+ 		o = s.taboption('routing', form.Value, 'china_dns_server', _('China DNS server'),
+ 			_('The dns server for resolving China domains. Support UDP, TCP, DoH, DoQ, DoT.'));
+@@ -1137,6 +1141,7 @@ return view.extend({
+ 		so.value('', _('None'));
+ 		so.value('fallback', _('One after another'));
+ 		so.value('race', _('All at once, the first answer wins'));
++		so.value('fallback_race', _('The DNS server first, then the backup ones at once'));
+ 
+ 		so = ss.option(form.DynamicList, 'fallback_server', _('Backup DNS server'),
+ 			_('Asked in this order, after the default DNS server.'));
+@@ -1162,6 +1167,7 @@ return view.extend({
+ 		}
+ 		so.depends('fallback_mode', 'fallback');
+ 		so.depends('fallback_mode', 'race');
++		so.depends('fallback_mode', 'fallback_race');
+ 
+ 		so = ss.option(form.Value, 'fallback_timeout', _('DNS server timeout'),
+ 			_('How long to wait for each DNS server, in seconds.'));
+@@ -1169,6 +1175,7 @@ return view.extend({
+ 		so.placeholder = '2';
+ 		so.depends('fallback_mode', 'fallback');
+ 		so.depends('fallback_mode', 'race');
++		so.depends('fallback_mode', 'fallback_race');
+ 
+ 		so = ss.option(form.Flag, 'disable_cache', _('Disable DNS cache'));
+ 
+@@ -1504,6 +1511,7 @@ return view.extend({
+ 		so.value('', _('None'));
+ 		so.value('fallback', _('One after another'));
+ 		so.value('race', _('All at once, the first answer wins'));
++		so.value('fallback_race', _('The DNS server first, then the backup ones at once'));
+ 		so.depends('action', 'route');
+ 		so.modalonly = true;
+ 
+@@ -1531,6 +1539,7 @@ return view.extend({
+ 		}
+ 		so.depends({ action: 'route', fallback_mode: 'fallback' });
+ 		so.depends({ action: 'route', fallback_mode: 'race' });
++		so.depends({ action: 'route', fallback_mode: 'fallback_race' });
+ 		so.modalonly = true;
+ 
+ 		so = ss.taboption('field_other', form.Value, 'fallback_timeout', _('DNS server timeout'),
+@@ -1539,6 +1548,7 @@ return view.extend({
+ 		so.placeholder = '2';
+ 		so.depends({ action: 'route', fallback_mode: 'fallback' });
+ 		so.depends({ action: 'route', fallback_mode: 'race' });
++		so.depends({ action: 'route', fallback_mode: 'fallback_race' });
+ 		so.modalonly = true;
+ 
+ 		so = ss.taboption('field_other', form.ListValue, 'domain_strategy', _('Domain strategy'),
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 6990f32..6318e86 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3935,3 +3935,7 @@ msgstr "Клиенты"
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "Statistics"
+ msgstr "Статистика"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js:383
++msgid "The DNS server first, then the backup ones at once"
++msgstr "Сначала DNS-сервер, затем резервные сразу"
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 3b273b2..21bd212 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -568,7 +568,10 @@ if (!isEmpty(ntp_server))
+  *   one does not answer in time or answers other than NOERROR or NXDOMAIN;
+  *   the last one answers whatever it gets;
+  * - race: all at once, the first NOERROR or NXDOMAIN answer wins; if none
+- *   comes, the server of the rule answers as before.
++ *   comes, the server of the rule answers as before;
++ * - fallback_race: the server of the rule first; when it does not answer
++ *   in time or answers other than NOERROR or NXDOMAIN, the backup servers
++ *   all at once as in race.
+  * Each of these rules has the conditions of the rule, so other queries are
+  * not affected. dns_rules_backup gets the rules with them; it is used only
+  * if sing-box takes it (see sing_box_check below). */
+@@ -677,7 +680,7 @@ const dns_rule_action_keys = [ 'action', 'server', 'strategy', 'disable_cache',
+ 
+ function dns_rule_with_backup(cfg, rule) {
+ 	const mode = cfg.fallback_mode;
+-	if (rule.action !== 'route' || !(mode in [ 'fallback', 'race' ]))
++	if (rule.action !== 'route' || !(mode in [ 'fallback', 'race', 'fallback_race' ]))
+ 		return [ rule ];
+ 
+ 	const user = rule_user('DNS rule', cfg);
+@@ -712,13 +715,14 @@ function dns_rule_with_backup(cfg, rule) {
+ 			break;
+ 
+ 		push(rules, { ...cond, action: 'evaluate', server: tag, tag: prefix + (i + 1), timeout: timeout, ...opts });
+-		if (mode === 'fallback')
++		/* fallback_race: the answer of the first server before the others */
++		if (mode === 'fallback' || (mode === 'fallback_race' && i === 0))
+ 			for (let rcode in [ 'NOERROR', 'NXDOMAIN' ])
+ 				push(rules, { match_response: prefix + (i + 1), response_rcode: rcode, action: 'respond' });
+ 	}
+-	if (mode === 'race')
++	if (mode in [ 'race', 'fallback_race' ])
+ 		for (let rcode in [ 'NOERROR', 'NXDOMAIN' ])
+-			for (let i = 0; i < length(tags); i++)
++			for (let i = (mode === 'race') ? 0 : 1; i < length(tags); i++)
+ 				push(rules, { match_response: prefix + (i + 1), response_rcode: rcode, action: 'respond', race: true });
+ 
+ 	push(rules, { ...cond, action: 'route', server: (mode === 'fallback') ? tags[length(tags) - 1] : tags[0], ...opts });
+@@ -1026,7 +1030,8 @@ if (!isEmpty(main_node)) {
+  *   one does not answer in time or answers other than NOERROR or NXDOMAIN;
+  *   the last one answers whatever it gets;
+  * - race: all at once, the first NOERROR or NXDOMAIN answer wins; if none
+- *   comes, the DNS server answers as before.
++ *   comes, the DNS server answers as before;
++ * - fallback_race: the DNS server first, then the backup ones at once.
+  * Without it (the default) the configuration is as before. */
+ let dns_pool = null;
+ if (config.dns.final) {
+@@ -1035,7 +1040,7 @@ if (config.dns.final) {
+ 	      pool_prefix = custom ? '' : 'dns_',
+ 	      pool_mode = uci.get(uciconfig, pool_section, pool_prefix + 'fallback_mode');
+ 
+-	if (!(pool_mode in ['fallback', 'race'])) {
++	if (!(pool_mode in ['fallback', 'race', 'fallback_race'])) {
+ 		/* off */
+ 	} else if (sing_box_version && legacy_dns_cache) {
+ 		foreign_warn('Backup DNS servers', 'they need sing-box 1.14 or newer, only the DNS server is used');
+@@ -1080,13 +1085,13 @@ if (config.dns.final) {
+ 					break;
+ 
+ 				push(rules, { action: 'evaluate', server: tag, tag: `dns-pool-${i + 1}`, timeout: timeout });
+-				if (pool_mode === 'fallback')
++				if (pool_mode === 'fallback' || (pool_mode === 'fallback_race' && i === 0))
+ 					for (let rcode in [ 'NOERROR', 'NXDOMAIN' ])
+ 						push(rules, { match_response: `dns-pool-${i + 1}`, response_rcode: rcode, action: 'respond' });
+ 			}
+-			if (pool_mode === 'race')
++			if (pool_mode in [ 'race', 'fallback_race' ])
+ 				for (let rcode in [ 'NOERROR', 'NXDOMAIN' ])
+-					for (let i = 0; i < length(tags); i++)
++					for (let i = (pool_mode === 'race') ? 0 : 1; i < length(tags); i++)
+ 						push(rules, { match_response: `dns-pool-${i + 1}`, response_rcode: rcode, action: 'respond', race: true });
+ 
+ 			dns_pool = {
