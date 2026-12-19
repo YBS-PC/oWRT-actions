@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 10:09:14 +0000
+Subject: [PATCH] fix: names of clients in the DNS journal from host hints
+Requires: 028-dns-journal
+
+The DNS journal named clients by DHCP leases only: a client that sends
+no name in its DHCP request (the lease has "*"), or one with a static
+address, stayed a bare address although a static lease or /etc/ethers
+names it. The names now come from luci-rpc getHostHints, as in the rest
+of LuCI: static leases, /etc/ethers, DHCP leases and reverse lookups.
+
+Checked: LuCI with luci-base in Chromium: a client named by a static
+lease only and one named by its lease are shown with their names in the
+journal and the statistics; the ACL allows getHostHints.
+---
+ htdocs/luci-static/resources/view/homeproxy/status.js | 19 +++++++++++--------
+ root/usr/share/rpcd/acl.d/luci-app-homeproxy.json     |  2 +-
+ 2 files changed, 12 insertions(+), 9 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 5e6d6e4..089115d 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -393,9 +393,12 @@ function getDnsJournal() {
+ 		params: ['type'],
+ 		expect: { '': {} }
+ 	});
+-	const callLeases = rpc.declare({
++	/* Names of clients as everywhere in LuCI: static leases, /etc/ethers,
++	 * DHCP leases, reverse lookups (DHCP leases alone miss clients that
++	 * send no name and those with a static address) */
++	const callHostHints = rpc.declare({
+ 		object: 'luci-rpc',
+-		method: 'getDHCPLeases',
++		method: 'getHostHints',
+ 		expect: { '': {} }
+ 	});
+ 
+@@ -548,13 +551,13 @@ function getDnsJournal() {
+ 		draw();
+ 	});
+ 
+-	L.resolveDefault(callLeases(), {}).then((res) => {
+-		for (let l of [ ...(res.dhcp_leases || []), ...(res.dhcp6_leases || []) ]) {
+-			if (!l.hostname)
++	L.resolveDefault(callHostHints(), {}).then((res) => {
++		for (let mac in res) {
++			const h = res[mac];
++			if (!h?.name)
+ 				continue;
+-			for (let a of [ l.ipaddr, l.ip6addr, ...(l.ip6addrs || []) ])
+-				if (a)
+-					names[a.replace(/\/\d+$/, '')] = l.hostname;
++			for (let a of [ ...(h.ipaddrs || []), ...(h.ip6addrs || []) ])
++				names[a.replace(/\/\d+$/, '')] ??= h.name;
+ 		}
+ 		draw();
+ 	});
+diff --git a/root/usr/share/rpcd/acl.d/luci-app-homeproxy.json b/root/usr/share/rpcd/acl.d/luci-app-homeproxy.json
+index ed1fc85..433e424 100644
+--- a/root/usr/share/rpcd/acl.d/luci-app-homeproxy.json
++++ b/root/usr/share/rpcd/acl.d/luci-app-homeproxy.json
+@@ -14,7 +14,7 @@
+ 				"/tmp/run/homeproxy/sing-box-s.log": [ "read" ]
+ 			},
+ 			"ubus": {
+-				"luci-rpc": [ "getDHCPLeases" ],
++				"luci-rpc": [ "getDHCPLeases", "getHostHints" ],
+ 				"service": [ "list" ],
+ 				"luci.homeproxy": [ "*" ]
+ 			},
