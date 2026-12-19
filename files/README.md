@@ -144,6 +144,10 @@ option group 'root'
   - адрес, оставшийся от другого варианта (любой из четырёх), заменяется. Меняется только пункт списка `upstream_dns` целиком: `local_ptr_upstreams` и правило `[/lan/arpa/local/]127.0.0.1:54` не трогаются
 - `/usr/lib/lua/luci/controller/adguardhome_net.lua` — пункт меню `Network → AdGuardHome` (редирект на `http://IP_роутера:8080`)
 
+**Если AdGuardHome нет:** `adguardhome_net.lua`, созданный zz1 (в нём есть
+`redirectToAdGuardHome`), удаляется вместе с кешем меню LuCI: пункт вёл бы
+на пустой порт 8080.
+
 **Чтобы откатить:**
 ```sh
 uci set adguardhome.config.work_dir='/var/lib/adguardhome'

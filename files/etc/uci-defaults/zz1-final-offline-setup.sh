@@ -1205,6 +1205,17 @@ EOF
     run_cmd "Запуск adguardhome" /etc/init.d/adguardhome start
 else
     log_info "AdGuardHome не найден"
+    # Пункт меню Network → AdGuardHome (создаётся блоком выше) без AdGuard Home
+    # ведёт на пустой порт 8080: убираем его, если он наш.
+    _AGH_CTRL=/usr/lib/lua/luci/controller/adguardhome_net.lua
+    if [ -f "$_AGH_CTRL" ] && grep -q 'redirectToAdGuardHome' "$_AGH_CTRL"; then
+        if rm -f "$_AGH_CTRL"; then
+            rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+            log_ok "Пункт меню LuCI AdGuardHome удалён (AdGuard Home в прошивке нет)"
+        else
+            log_err "Не удалось удалить $_AGH_CTRL"
+        fi
+    fi
     # dnsmasq на :54 — настройка для AdGuard Home (блок выше). Она остаётся в
     # /etc/config/dhcp после прошивки с сохранением настроек на сборку без
     # AdGuard Home, и порт 53 тогда никто не слушает: у клиентов нет DNS.
