@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 20:38:19 +0000
+Subject: [PATCH] feat(client): optimistic DNS cache
+
+"Optimistic DNS cache" in the DNS settings (off by default) sets
+dns.optimistic of sing-box 1.14+: an expired answer of the cache is
+given at once with TTL 1 s and asked again in the background. "Keep
+expired answers" is its timeout (3d by default, as in sing-box). With
+cache_file and store_dns these answers are kept over a restart too.
+
+sing-box refuses it together with "Disable DNS cache" or "Disable
+cache expire": the field is hidden then, and the generator leaves it out
+with a line in the log, as with sing-box older than 1.14. A timeout that
+is not a duration is left out with a line in the log (3d is used).
+
+Checked: sing-box 1.14.10, an answer with TTL 2 s from a DNS server that
+answers in 1 s: after it expired, without the option 1.00 s, with it
+0.00 s (TTL 1) and the server asked again; after a restart of sing-box
+0.00 s from the cache file; the generator with the option, a timeout,
+a wrong timeout and "Disable cache expire" (sing-box check on both
+cores), all other configs unchanged; LuCI in Chromium.
+---
+ .../luci-static/resources/view/homeproxy/client.js | 14 +++++++++++
+ po/ru/homeproxy.po                                 | 29 ++++++++++++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc      | 25 ++++++++++++++++++-
+ 3 files changed, 67 insertions(+), 1 deletion(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 4795431..d6ad259 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1182,6 +1182,20 @@ return view.extend({
+ 		so = ss.option(form.Flag, 'disable_cache_expire', _('Disable cache expire'));
+ 		so.depends('disable_cache', '0');
+ 
++		so = ss.option(form.Flag, 'optimistic_cache', _('Optimistic DNS cache'),
++			_('An expired answer of the cache is given at once and asked again in the background, so a client does not wait for the DNS server. Needs sing-box 1.14 or newer.'));
++		so.depends({ disable_cache: '0', disable_cache_expire: '0' });
++
++		so = ss.option(form.Value, 'optimistic_timeout', _('Keep expired answers'),
++			_('How long after it expired an answer can still be given, e.g. <code>12h</code> or <code>3d</code>. Default: <code>3d</code>.'));
++		so.placeholder = '3d';
++		so.validate = function(section_id, value) {
++			if (!value || /^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h|d))+$/.test(value))
++				return true;
++			return _('Expecting: %s').format(_('a duration, e.g. 12h'));
++		}
++		so.depends('optimistic_cache', '1');
++
+ 		so = ss.option(form.Value, 'client_subnet', _('EDNS Client subnet'),
+ 			_('Append a <code>edns0-subnet</code> OPT extra record with the specified IP prefix to every query by default.<br/>' +
+ 			'If value is an IP address instead of prefix, <code>/32</code> or <code>/128</code> will be appended automatically.'));
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 6318e86..9a58df9 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3939,3 +3939,32 @@ msgstr "Статистика"
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:383
+ msgid "The DNS server first, then the backup ones at once"
+ msgstr "Сначала DNS-сервер, затем резервные сразу"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js:1185
++msgid "Optimistic DNS cache"
++msgstr "Оптимистичный DNS-кеш"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js:1186
++msgid ""
++"An expired answer of the cache is given at once and asked again in the "
++"background, so a client does not wait for the DNS server. Needs sing-box "
++"1.14 or newer."
++msgstr ""
++"Истёкший ответ из кеша выдаётся сразу и в фоне запрашивается заново, поэтому "
++"клиент не ждёт DNS-сервер. Нужен sing-box 1.14 или новее."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js:1189
++msgid "Keep expired answers"
++msgstr "Хранить истёкшие ответы"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js:1190
++msgid ""
++"How long after it expired an answer can still be given, e.g. "
++"<code>12h</code> or <code>3d</code>. Default: <code>3d</code>."
++msgstr ""
++"Сколько времени после истечения ответ ещё можно выдавать, например "
++"<code>12h</code> или <code>3d</code>. По умолчанию: <code>3d</code>."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js:1195
++msgid "a duration, e.g. 12h"
++msgstr "длительность, например 12h"
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 40c9961..eaa6fc3 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -106,7 +106,7 @@ const ipv6_support = uci.get(uciconfig, ucimain, 'ipv6_support') || '0';
+ 
+ let main_node, main_udp_node, dedicated_udp_node, default_outbound, default_outbound_dns,
+     domain_strategy, dns_server, china_dns_server, dns_default_strategy, dns_default_server,
+-    dns_disable_cache, dns_disable_cache_expire, dns_client_subnet,
++    dns_disable_cache, dns_disable_cache_expire, dns_optimistic, dns_optimistic_timeout, dns_client_subnet,
+     cache_file_store_rdrc, cache_file_rdrc_timeout, direct_domain_list, proxy_domain_list;
+ 
+ if (routing_mode !== 'custom') {
+@@ -138,6 +138,8 @@ if (routing_mode !== 'custom') {
+ 	dns_default_server = uci.get(uciconfig, ucidnssetting, 'default_server');
+ 	dns_disable_cache = uci.get(uciconfig, ucidnssetting, 'disable_cache');
+ 	dns_disable_cache_expire = uci.get(uciconfig, ucidnssetting, 'disable_cache_expire');
++	dns_optimistic = uci.get(uciconfig, ucidnssetting, 'optimistic_cache');
++	dns_optimistic_timeout = uci.get(uciconfig, ucidnssetting, 'optimistic_timeout');
+ 	dns_client_subnet = uci.get(uciconfig, ucidnssetting, 'client_subnet');
+ 	cache_file_store_rdrc = uci.get(uciconfig, ucidnssetting, 'cache_file_store_rdrc'),
+ 	cache_file_rdrc_timeout = uci.get(uciconfig, ucidnssetting, 'cache_file_rdrc_timeout');
+@@ -761,6 +763,27 @@ config.dns = {
+ 	disable_expire: strToBool(dns_disable_cache_expire),
+ 	client_subnet: dns_client_subnet
+ };
++/* Optimistic DNS cache (sing-box 1.14+): an expired answer is given at
++ * once (TTL 1 s) and asked again in the background, for "timeout" after
++ * it expired (3 days if not set). sing-box refuses it together with
++ * disable_cache or disable_expire. With cache_file and store_dns these
++ * answers are also kept over a restart. */
++if (dns_optimistic === '1') {
++	if (strToBool(dns_disable_cache) || strToBool(dns_disable_cache_expire))
++		foreign_warn('Optimistic DNS cache', 'not with "Disable DNS cache" or "Disable cache expire", left out');
++	else if (legacy_dns_cache)
++		foreign_warn('Optimistic DNS cache', 'it needs sing-box 1.14 or newer, left out');
++	else {
++		/* a duration of sing-box (12h, 3d); another value would fail the
++		 * whole configuration */
++		let timeout = dns_optimistic_timeout;
++		if (timeout && !match(timeout, /^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h|d))+$/)) {
++			foreign_warn('Optimistic DNS cache', `"${timeout}" is not a duration, 3d is used`);
++			timeout = null;
++		}
++		config.dns.optimistic = timeout ? { enabled: true, timeout: timeout } : true;
++	}
++}
+ 
+ if (!isEmpty(main_node)) {
+ 	/* Main DNS */

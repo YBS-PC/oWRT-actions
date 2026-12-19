@@ -290,7 +290,7 @@ index de350bc..3648b87 100644
  	o.value('', _('none'));
  	o.value('packetaddr', _('packet addr (v2ray-core v5+)'));
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 21bd212..c0759bf 100755
+index eaa6fc3..c7d1a07 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -14,7 +14,7 @@ import { cursor } from 'uci';
@@ -301,8 +301,8 @@ index 21bd212..c0759bf 100755
 +	removeBlankAttrs, validation, singBoxHasXHTTP, HP_DIR, RUN_DIR
  } from 'homeproxy';
  import {
- 	adguard_is, adguard_build, adguard_add_answer, adguard_host_name, adguard_alias_cache, ADGUARD_MANIFEST,
-@@ -286,6 +286,256 @@ function generate_endpoint(node) {
+ 	adguard_is, adguard_build, adguard_add_answer, adguard_host_name, adguard_alias_cache, adguard_persist_prune,
+@@ -288,6 +288,256 @@ function generate_endpoint(node) {
  	return endpoint;
  }
  
@@ -559,7 +559,7 @@ index 21bd212..c0759bf 100755
  function generate_outbound(node) {
  	if (type(node) !== 'object' || isEmpty(node))
  		return null;
-@@ -389,7 +639,7 @@ function generate_outbound(node) {
+@@ -391,7 +641,7 @@ function generate_outbound(node) {
  				short_id: node.tls_reality_short_id
  			} : null
  		} : null,
@@ -568,7 +568,7 @@ index 21bd212..c0759bf 100755
  			type: node.transport,
  			host: node.http_host || node.httpupgrade_host,
  			path: node.http_path || node.ws_path,
-@@ -1723,6 +1973,12 @@ const known_outbounds = [ 'block', 'direct', 'fallback', 'urltest',
+@@ -1746,6 +1996,12 @@ const known_outbounds = [ 'block', 'direct', 'fallback', 'urltest',
  	'socks', 'ssh', 'trojan', 'tuic', 'vless', 'vmess' ];
  const known_transports = [ 'grpc', 'http', 'httpupgrade', 'quic', 'ws' ];
  

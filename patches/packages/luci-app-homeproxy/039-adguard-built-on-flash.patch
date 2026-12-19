@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 20:38:19 +0000
+Subject: [PATCH] feat: built AdGuard rule sets are kept on flash
+Requires: 038-adguard-build-cache
+
+The AdGuard rule sets are built in /var/run/homeproxy/adguard (RAM), so
+the first start after a reboot built them all again. A copy of each
+built rule set is now kept in /etc/homeproxy/ruleset/adguard/built/
+and taken when its signature matches.
+
+- The copy is written only when a rule set is built, so as often as its
+  lists change. Files are written as .new and renamed; the stamp (the
+  signature and the MD5 sum of the binary rule set) is written last.
+- A copy is taken only if its stamp has the signature of the lists and
+  its binary rule set the MD5 sum of the stamp; otherwise the rule set is
+  built as before and copied anew.
+- The signature has the size and time of the sing-box binary: after an
+  update of sing-box (also with a sysupgrade, the directory is a part
+  of /etc/homeproxy/ruleset/) the rule sets are built again.
+- A copy that cannot be written (a full flash) only costs the copy.
+- Copies of rule sets the configuration no longer builds are deleted.
+
+Checked: a list of 317 000 rules: the generator after a reboot 2.4 s ->
+0.07 s; a cut copy, a copy without a stamp, another sing-box binary and
+a flash that cannot be written: the rule set is built, the copy is
+written anew where possible; leftover .new files and copies of other
+rule sets are deleted; update_rulesets.uc and the generator (55 sets of
+settings, both cores) as before.
+---
+ root/etc/homeproxy/scripts/adguard.uc         | 97 +++++++++++++++++++++++++--
+ root/etc/homeproxy/scripts/generate_client.uc |  7 +-
+ 2 files changed, 97 insertions(+), 7 deletions(-)
+
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index a77b8e0..8c5295e 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -13,11 +13,16 @@
+ 
+ 'use strict';
+ 
+-import { access, popen, readfile, rename, stat, unlink, writefile } from 'fs';
++import { access, lsdir, popen, readfile, rename, stat, unlink, writefile } from 'fs';
+ 
+ export const ADGUARD_CACHE = '/etc/homeproxy/ruleset/adguard';
+ export const ADGUARD_RUN = '/var/run/homeproxy/adguard';
+ export const ADGUARD_MANIFEST = ADGUARD_RUN + '/manifest.json';
++/* Copies of the built rule sets on flash (kept over a reboot and, as a
++ * part of /etc/homeproxy/ruleset/, over a sysupgrade): a start after a
++ * reboot takes them instead of building again. They are written only when
++ * a rule set is built, so as often as its lists change. */
++export const ADGUARD_BUILT = ADGUARD_CACHE + '/built';
+ /* Local DNS records naming another name: the addresses last found for it
+  * (kept over a reboot), and those of the running configuration */
+ export const ALIAS_CACHE = ADGUARD_CACHE + '/aliases.json';
+@@ -202,12 +207,15 @@ export function adguard_check_text(file) {
+  * one, normalize() and the converter are not run again (a list of 300 000
+  * rules takes them many seconds on a router, at every start and twice in
+  * a reload). */
+-const SIG_VERSION = '1';
++const SIG_VERSION = '2';
+ function file_of(cfg) {
+ 	return (cfg.type === 'local') ? cfg.path : (cfg.type === 'remote') ? adguard_cache_path(cfg) : null;
+ }
+ function texts_signature(cfgs) {
+-	let sig = [ SIG_VERSION ], files = [];
++	/* a rule set of another sing-box binary is built again (the format of
++	 * a binary rule set may differ between versions) */
++	const core = stat(SING_BOX);
++	let sig = [ SIG_VERSION, core ? `sing-box:${core.size}:${core.mtime}` : 'sing-box:none' ], files = [];
+ 	for (let cfg in cfgs) {
+ 		const path = file_of(cfg);
+ 		if (path && stat(path)?.type === 'file')
+@@ -237,6 +245,78 @@ function texts_signature(cfgs) {
+ 	return join('\n', sig) + '\n';
+ }
+ 
++function md5_of(path) {
++	const fd = popen(`md5sum ${shq(path)} 2>/dev/null`);
++	const m = match(fd ? fd.read('all') : '', /^([0-9a-f]{32}) /);
++	fd?.close();
++	return m ? m[1] : null;
++}
++
++function copy_file(from, to) {
++	const data = readfile(from);
++	if (data == null)
++		return false;
++	unlink(to + '.new');
++	if (writefile(to + '.new', data) !== length(data)) {
++		unlink(to + '.new');
++		return false;
++	}
++	return rename(to + '.new', to);
++}
++
++/* The files of a rule set built in ADGUARD_RUN, copied to ADGUARD_BUILT.
++ * The stamp (the signature and the MD5 sum of the binary rule set) is
++ * written last: a copy cut short (power, a full flash) has none or another
++ * one and is not used. Errors only cost the copy, never the build. */
++function persist(tag, sig) {
++	const from = `${ADGUARD_RUN}/${tag}`, to = `${ADGUARD_BUILT}/${tag}`;
++	/* the same signature: the same rule set is there already */
++	const old = readfile(to + '.stamp');
++	if (old && substr(old, 0, length(sig)) === sig)
++		return;
++	const sum = md5_of(from + '.srs');
++	if (!sum)
++		return;
++	const stamp = sig + `srs:${sum}\n`;
++	system(`mkdir -p ${shq(ADGUARD_BUILT)} 2>/dev/null`);
++	unlink(to + '.stamp');
++	for (let ext in [ 'srs', 'info', 'answers' ])
++		if (!copy_file(`${from}.${ext}`, `${to}.${ext}`))
++			return;
++	writefile(to + '.stamp.new', stamp);
++	rename(to + '.stamp.new', to + '.stamp');
++}
++
++/* A copy on flash with this signature: its binary rule set must have the
++ * MD5 sum of the stamp, then it is copied to ADGUARD_RUN */
++function restore(tag, sig) {
++	const from = `${ADGUARD_BUILT}/${tag}`, to = `${ADGUARD_RUN}/${tag}`;
++	const stamp = readfile(from + '.stamp');
++	if (!stamp || substr(stamp, 0, length(sig)) !== sig)
++		return false;
++	const m = match(substr(stamp, length(sig)), /^srs:([0-9a-f]{32})\n$/);
++	if (!m || md5_of(from + '.srs') !== m[1]) {
++		/* a broken copy: built again and copied anew */
++		unlink(from + '.stamp');
++		return false;
++	}
++	for (let ext in [ 'srs', 'info', 'answers' ])
++		if (!copy_file(`${from}.${ext}`, `${to}.${ext}`))
++			return false;
++	unlink(to + '.txt');
++	writefile(to + '.sig', sig);
++	return true;
++}
++
++/* Copies of rule sets this configuration does not build are deleted */
++export function adguard_persist_prune(tags) {
++	for (let f in (lsdir(ADGUARD_BUILT) || [])) {
++		const m = match(f, /^(.+)\.(srs|info|answers|stamp)(\.new)?$/);
++		if (!m || m[3] || !(m[1] in tags))
++			unlink(`${ADGUARD_BUILT}/${f}`);
++	}
++}
++
+ /* Builds the rule set "tag" from the texts of cfgs (one, or several that
+  * one rule names: then their exceptions cover each other, as in AdGuard
+  * Home). Returns { ok, path, message, changed }. The files are replaced only
+@@ -245,6 +325,8 @@ export function adguard_build(tag, cfgs) {
+ 	mkdir_p(ADGUARD_RUN);
+ 
+ 	const sigf = `${ADGUARD_RUN}/${tag}.sig`, sig = texts_signature(cfgs);
++	if (sig && readfile(sigf) !== sig)
++		restore(tag, sig);
+ 	if (sig && readfile(sigf) === sig) {
+ 		const srs = `${ADGUARD_RUN}/${tag}.srs`, info = readfile(`${ADGUARD_RUN}/${tag}.info`);
+ 		let answers = null;
+@@ -254,6 +336,7 @@ export function adguard_build(tag, cfgs) {
+ 			answers = null;
+ 		}
+ 		if (stat(srs) && info != null && type(answers) === 'object') {
++			persist(tag, sig);
+ 			let missing = [];
+ 			for (let cfg in cfgs)
+ 				if (cfg.type !== 'inline' && index(sig, file_of(cfg) + ':none\n') >= 0)
+@@ -284,8 +367,10 @@ export function adguard_build(tag, cfgs) {
+ 	const missing_note = length(missing) ? `, no list yet: ${join(', ', missing)}` : '';
+ 	const rw_changed = (readfile(rwf) !== rw_json);
+ 	if (readfile(txt) === text && stat(srs) && !rw_changed) {
+-		if (sig)
++		if (sig) {
+ 			writefile(sigf, sig);
++			persist(tag, sig);
++		}
+ 		return { ok: true, path: srs, message: trim(readfile(info) || '') + missing_note, changed: false,
+ 			answers: norm[3], answers_changed: false };
+ 	}
+@@ -322,8 +407,10 @@ export function adguard_build(tag, cfgs) {
+ 	rename(srs + '.new', srs);
+ 	writefile(info, message + '\n');
+ 	writefile(rwf, rw_json);
+-	if (sig)
++	if (sig) {
+ 		writefile(sigf, sig);
++		persist(tag, sig);
++	}
+ 	return { ok: true, path: srs, message: message + missing_note, changed: true,
+ 		answers: norm[3], answers_changed: rw_changed };
+ };
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 21bd212..40c9961 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -17,8 +17,8 @@ import {
+ 	removeBlankAttrs, validation, HP_DIR, RUN_DIR
+ } from 'homeproxy';
+ import {
+-	adguard_is, adguard_build, adguard_add_answer, adguard_host_name, adguard_alias_cache, ADGUARD_MANIFEST,
+-	ALIAS_RUN
++	adguard_is, adguard_build, adguard_add_answer, adguard_host_name, adguard_alias_cache, adguard_persist_prune,
++	ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
+ 
+ const ubus = connect();
+@@ -1891,6 +1891,9 @@ if (dns_pool || length(dns_rule_backup_messages)) {
+ 		writefile(ALIAS_RUN, sprintf('%.J\n', alias_used));
+ 	else
+ 		unlink(ALIAS_RUN);
++	/* only the custom routing builds AdGuard rule sets */
++	if (routing_mode === 'custom')
++		adguard_persist_prune(built);
+ }
+ 
+ /* The DNS rules of sing-box by index (the "match[N]" of its log) and the
