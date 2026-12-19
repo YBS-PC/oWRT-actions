@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 20:15:03 +0000
+Subject: [PATCH] perf: AdGuard rule sets are not rebuilt when their lists are
+ the same
+Requires: 027-adguard-rule-sets
+
+generate_client.uc built every AdGuard rule set at each start: the
+lists were read and normalized line by line ($ctag, comments, answers)
+before the result was compared with the last one. With lists of 300 000
+rules that took about 20 s on a router, and a reload generates twice
+(the check before the stop, then the start).
+
+- adguard_build keeps a signature of what the rule set is built from:
+  the MD5 sums of the list files (md5sum) and the rules of the settings.
+  The same signature and the files of the last build there: that rule
+  set is used, nothing is read or converted.
+- normalize() takes a line with no "$", blank or tab as it is: most
+  lines of a list (||example.com^, a domain) need nothing else.
+
+The rule sets are the same as before: the text, the answers and the
+binary rule set built from a list of 317 000 rules and from lists with
+$ctag, comments, /regex/, $dnsrewrite and hosts lines are byte for byte
+the ones built before.
+
+Checked: a list of 317 000 rules on x86: the generator 9.07 s -> 0.06 s
+with the same list, a new list 10.9 s -> 2.4 s; a changed file of the
+same size and time, a changed rule of the settings, a list that comes
+or goes, a new answer and a missing binary rule set rebuild it;
+update_rulesets.uc and the generator (55 sets of settings, both cores)
+as before.
+---
+ root/etc/homeproxy/scripts/adguard.uc | 75 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 74 insertions(+), 1 deletion(-)
+
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index 9fe5ec1..a77b8e0 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -135,6 +135,13 @@ function normalize(text) {
+ 			continue;
+ 		}
+ 
++		/* most lines (||example.com^, a domain): nothing to change; a
++		 * modifier needs "$", a comment or a hosts line a blank */
++		if (index(t, '$') < 0 && index(t, ' ') < 0 && index(t, '\t') < 0) {
++			push(out, t);
++			continue;
++		}
++
+ 		let rule = t;
+ 		/* the modifiers of a /regex/ rule start after its closing slash */
+ 		const re = match(rule, /^(@@)?\/.*\/(\$[^\/]*)?$/);
+@@ -189,6 +196,47 @@ export function adguard_check_text(file) {
+ 	return res;
+ };
+ 
++/* What the texts of cfgs are: the MD5 sums of the files (md5sum of
++ * busybox, some milliseconds for a list of 10 MB) and the rules of the
++ * settings. The same signature as at the last build: the rule set is that
++ * one, normalize() and the converter are not run again (a list of 300 000
++ * rules takes them many seconds on a router, at every start and twice in
++ * a reload). */
++const SIG_VERSION = '1';
++function file_of(cfg) {
++	return (cfg.type === 'local') ? cfg.path : (cfg.type === 'remote') ? adguard_cache_path(cfg) : null;
++}
++function texts_signature(cfgs) {
++	let sig = [ SIG_VERSION ], files = [];
++	for (let cfg in cfgs) {
++		const path = file_of(cfg);
++		if (path && stat(path)?.type === 'file')
++			push(files, path);
++	}
++	let sums = {};
++	if (length(files)) {
++		const fd = popen('md5sum ' + join(' ', map(files, shq)) + ' 2>/dev/null');
++		for (let l in split(fd ? fd.read('all') : '', '\n')) {
++			const m = match(l, /^([0-9a-f]{32})  (.+)$/);
++			if (m)
++				sums[m[2]] = m[1];
++		}
++		fd?.close();
++	}
++	for (let cfg in cfgs) {
++		const path = file_of(cfg);
++		if (cfg.type === 'inline')
++			push(sig, 'inline:' + adguard_text(cfg));
++		else if (path && sums[path])
++			push(sig, `${path}:${sums[path]}`);
++		else if (path && stat(path))
++			return null;
++		else
++			push(sig, `${path}:none`);
++	}
++	return join('\n', sig) + '\n';
++}
++
+ /* Builds the rule set "tag" from the texts of cfgs (one, or several that
+  * one rule names: then their exceptions cover each other, as in AdGuard
+  * Home). Returns { ok, path, message, changed }. The files are replaced only
+@@ -196,6 +244,26 @@ export function adguard_check_text(file) {
+ export function adguard_build(tag, cfgs) {
+ 	mkdir_p(ADGUARD_RUN);
+ 
++	const sigf = `${ADGUARD_RUN}/${tag}.sig`, sig = texts_signature(cfgs);
++	if (sig && readfile(sigf) === sig) {
++		const srs = `${ADGUARD_RUN}/${tag}.srs`, info = readfile(`${ADGUARD_RUN}/${tag}.info`);
++		let answers = null;
++		try {
++			answers = json(readfile(`${ADGUARD_RUN}/${tag}.answers`) || 'null');
++		} catch (e) {
++			answers = null;
++		}
++		if (stat(srs) && info != null && type(answers) === 'object') {
++			let missing = [];
++			for (let cfg in cfgs)
++				if (cfg.type !== 'inline' && index(sig, file_of(cfg) + ':none\n') >= 0)
++					push(missing, cfg.label || cfg['.name']);
++			return { ok: true, path: srs, message: trim(info) + (length(missing) ? `, no list yet: ${join(', ', missing)}` : ''),
++				changed: false, answers: answers, answers_changed: false };
++		}
++	}
++	unlink(sigf);
++
+ 	let text = '', missing = [];
+ 	for (let cfg in cfgs) {
+ 		const t = adguard_text(cfg);
+@@ -215,9 +283,12 @@ export function adguard_build(tag, cfgs) {
+ 	      info = `${ADGUARD_RUN}/${tag}.info`, rwf = `${ADGUARD_RUN}/${tag}.answers`;
+ 	const missing_note = length(missing) ? `, no list yet: ${join(', ', missing)}` : '';
+ 	const rw_changed = (readfile(rwf) !== rw_json);
+-	if (readfile(txt) === text && stat(srs) && !rw_changed)
++	if (readfile(txt) === text && stat(srs) && !rw_changed) {
++		if (sig)
++			writefile(sigf, sig);
+ 		return { ok: true, path: srs, message: trim(readfile(info) || '') + missing_note, changed: false,
+ 			answers: norm[3], answers_changed: false };
++	}
+ 
+ 	writefile(txt + '.new', text);
+ 	const res = convert(txt + '.new', srs + '.new');
+@@ -251,6 +322,8 @@ export function adguard_build(tag, cfgs) {
+ 	rename(srs + '.new', srs);
+ 	writefile(info, message + '\n');
+ 	writefile(rwf, rw_json);
++	if (sig)
++		writefile(sigf, sig);
+ 	return { ok: true, path: srs, message: message + missing_note, changed: true,
+ 		answers: norm[3], answers_changed: rw_changed };
+ };
