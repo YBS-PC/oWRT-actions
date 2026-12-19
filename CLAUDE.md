@@ -103,7 +103,7 @@
 | `.github/workflows/Universal_WRT_Builder.yml` | сборка: job `setup` (матрица), `build`, `notify` (итог в Telegram) |
 | `.github/workflows/Cleanup.yml` | удаление старых запусков и артефактов |
 | `.github/workflows/Cleanup_All.yml` | удаление всех завершённых запусков (только вручную) |
-| `.github/workflows/Check.yml`, `sh/check-repo.sh` | проверка файлов и серий патчей (на `BASE` и на последнем коммите автора): после загрузки и вручную; итог в Telegram |
+| `.github/workflows/Check.yml`, `sh/check-repo.sh`, `sh/ucode-check.sh` | проверка файлов и серий патчей (на `BASE` и на последнем коммите автора; файлы ucode — компиляцией ucode из OpenWrt 25.12): после загрузки и вручную; итог в Telegram |
 | `sh/WRT-part1.sh` … `part3.sh` | шаги сборки: подготовка, фиды и `.config`, сторонние пакеты и патчи |
 | `sh/feeds-from-repo.sh`, `patch-drift.sh`, `verify-sha256.sh` | фиды, сверка патчей с исходниками, проверка загрузок |
 | `config/WRT.config`, `config/conf/<устройство>` | общий и посекционный `.config`; правила записи — `config/config_rules.txt` |
@@ -176,6 +176,10 @@
   Комментарии в workflow — короткие (1–2 строки):
   подробности — в `docs/wrt-builder-reference.html`.
 - Патч: `git apply --check` на исходниках с коммита из `BASE`.
+- Файлы ucode из патчей: компиляция ucode тех версий, что в OpenWrt 25.12
+  (два последних выпуска и ветка; старая строже — например, требует `;`
+  после `export function … {}`). Новый ucode такие ошибки пропускает.
+  Это делает `sh/check-repo.sh` (через `sh/ucode-check.sh`).
 - Всё сразу (как workflow Check, нужна сеть): `bash sh/check-repo.sh <каталог отчёта>`
   на копии `origin/main` с изменёнными файлами.
 - Перечитать изменённые строки на соответствие правилам 2 и 3.

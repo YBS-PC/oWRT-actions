@@ -1,7 +1,7 @@
 #!/bin/bash
 #=================================================
-# Проверка репозитория: workflow Check.yml (после загрузки файлов, раз в
-# сутки и вручную) или локально: sh/check-repo.sh [каталог для отчёта].
+# Проверка репозитория: workflow Check.yml (после загрузки файлов и
+# вручную) или локально: sh/check-repo.sh [каталог для отчёта].
 #
 # 1. Файлы: workflow (разбор YAML, длина выражений run — см. CLAUDE.md),
 #    bash -n для sh/*.sh, busybox ash -n для скриптов из files/, shellcheck
@@ -12,6 +12,9 @@
 #    patches/README.md, без ветки — ветка автора по умолчанию):
 #    - коммит из BASE: серия ложится по очереди, «хеш до» каждого файла
 #      совпадает (sh/patch-drift.sh) — иначе ошибка;
+#    - там же файлы ucode из патчей компилируются ucode из OpenWrt 25.12:
+#      двух последних выпусков и ветки (sh/ucode-check.sh; нужны cmake и
+#      libjson-c-dev) — иначе ошибка;
 #    - последний коммит ветки: сколько новых коммитов и что сделала бы с
 #      серией сборка на этом коде (проверки — в том же порядке, что в
 #      part2/part3). Патч не лёг бы — предупреждение и что это значит для
@@ -197,6 +200,66 @@ drift_on() {
     esac
 }
 
+# ucode из OpenWrt 25.12: два последних выпуска и ветка (на роутере может быть
+# любая из них, старая строже). Сборки — в UCODE_CACHE, по коммиту ucode.
+UC_BR=openwrt-25.12
+UCODE_CACHE=${UCODE_CACHE:-$HOME/.cache/check-ucode}
+UCV=()          # «каталог|подпись»
+: > "$WORK/ucode.md"
+ucode_build() { # адрес коммит каталог
+    local _src=$WORK/ucode-src
+    rm -rf "$_src" "$3"
+    retry git clone -q --filter=blob:none --no-checkout "$1" "$_src" 2>/dev/null &&
+        git -C "$_src" checkout -q --detach "$2" 2>/dev/null &&
+        cmake -S "$_src" -B "$_src/build" -DCMAKE_INSTALL_PREFIX="$3" -DCMAKE_BUILD_TYPE=Release \
+            -DUBUS_SUPPORT=OFF -DUCI_SUPPORT=OFF -DULOOP_SUPPORT=OFF -DRTNL_SUPPORT=OFF \
+            -DNL80211_SUPPORT=OFF -DDIGEST_SUPPORT=OFF >/dev/null 2>&1 &&
+        make -C "$_src/build" -j"$(nproc)" >/dev/null 2>&1 &&
+        make -C "$_src/build" install >/dev/null 2>&1 && [ -x "$3/bin/ucode" ]
+    local _r=$?
+    rm -rf "$_src"
+    [ "$_r" = 0 ] || rm -rf "$3"
+    return "$_r"
+}
+ucode_prepare() {
+    local _ref _mk _url _sha _lbl _d _keep=" " _order=() _u
+    declare -A _lbls=() _urls=()
+    if ! have cmake || ! [ -e /usr/include/json-c/json.h ]; then
+        warn "ucode: нет cmake или libjson-c-dev — компиляция файлов ucode пропущена"
+        return
+    fi
+    for _ref in $(retry git ls-remote --tags --refs https://github.com/openwrt/openwrt.git "v${UC_BR#openwrt-}.*" 2>/dev/null |
+                  sed -n 's|.*refs/tags/||p' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 2) "$UC_BR"; do
+        _lbl=${_ref#v}; [ "$_ref" = "$UC_BR" ] && _lbl="ветка $UC_BR"
+        if ! _mk=$(retry curl -fsSL --max-time 30 "https://raw.githubusercontent.com/openwrt/openwrt/$_ref/package/utils/ucode/Makefile"); then
+            warn "ucode: не удалось получить Makefile ucode ($_lbl) — эта версия не проверена"
+            continue
+        fi
+        _url=$(sed -n 's/^PKG_SOURCE_URL[:?]*=[[:space:]]*//p' <<< "$_mk" | head -n 1)
+        _sha=$(sed -n 's/^PKG_SOURCE_VERSION[:?]*=[[:space:]]*//p' <<< "$_mk" | head -n 1)
+        [[ "$_sha" =~ ^[0-9a-f]{40}$ && "$_url" == https://* ]] || continue
+        [ -n "${_lbls[$_sha]:-}" ] || _order+=("$_sha")
+        _lbls[$_sha]="${_lbls[$_sha]:+${_lbls[$_sha]}, }$_lbl"; _urls[$_sha]=$_url
+    done
+    mkdir -p "$UCODE_CACHE"
+    for _sha in "${_order[@]}"; do
+        _d=$UCODE_CACHE/$_sha; _keep="$_keep$_sha "
+        if [ -x "$_d/bin/ucode" ] || ucode_build "${_urls[$_sha]}" "$_sha" "$_d"; then
+            UCV+=("$_d|${_lbls[$_sha]}")
+            # shellcheck disable=SC2016  # обратные кавычки — разметка Markdown
+            printf -- '- %s: [`%s`](%s/commit/%s)\n' "${_lbls[$_sha]}" "${_sha:0:7}" "${_urls[$_sha]%.git}" "$_sha" >> "$WORK/ucode.md"
+        else
+            warn "ucode ${_lbls[$_sha]}: не собрался — этой версией файлы ucode не проверены"
+        fi
+    done
+    # Прежние сборки (каталоги с именем-коммитом), которые больше не нужны
+    for _d in "$UCODE_CACHE"/*; do
+        _u=${_d##*/}
+        [[ -d "$_d" && "$_u" =~ ^[0-9a-f]{40}$ && "$_keep" != *" $_u "* ]] && rm -rf "$_d"
+    done
+}
+ucode_prepare
+
 for _s in "${SERIES[@]}"; do
     _dir=patches/$_s/
     read -r _ _repo _br _ < <(awk -v d="$_s" '$1 == d' "$WORK/map.txt")
@@ -270,6 +333,24 @@ for _s in "${SERIES[@]}"; do
     fi
     [ "$_bres" = ok ] || err "$_s: на коммите из BASE ${_base:0:7} — $_bres"
 
+    # --- файлы ucode после серии на BASE: компилируются ucode OpenWrt 25.12 ---
+    if [ "$_bres" = ok ] && [ ${#UCV[@]} -gt 0 ]; then
+        _ucf=()
+        while IFS= read -r _f; do
+            case "/$_f" in
+                *.uc|*.ut|*.mjs|*/rpcd/ucode/*) _ucf+=("$_f") ;;
+                *) [ -f "$_pkg/$_f" ] && head -n 1 "$_pkg/$_f" | grep -q '^#!/usr/bin/ucode' && _ucf+=("$_f") ;;
+            esac
+        done < <(sed "s|^/||; s|^${_sub:+$_sub/}||" "$WORK/paths")
+        if [ ${#_ucf[@]} -gt 0 ]; then
+            for _v in "${UCV[@]}"; do
+                while IFS= read -r _l; do
+                    [ -n "$_l" ] && err "$_s: не компилируется ucode ${_v#*|} — $_l"
+                done < <(bash "$ROOT/sh/ucode-check.sh" "${_v%%|*}" "$_pkg" "${_ucf[@]}")
+            done
+        fi
+    fi
+
     # --- последний коммит ветки: как сделала бы сборка ---
     git -C "$_g" checkout -q -f --detach "$_head" 2>/dev/null && git -C "$_g" clean -q -fdx 2>/dev/null
     _ok=" "; _skipf=""; _bad=(); _applied=0; _present=0; _cnt=0
@@ -337,6 +418,12 @@ NE=$(grep -c . "$OUT/errors.txt"); NW=$(grep -c . "$OUT/warnings.txt")
     echo "| Серия | Репозиторий, ветка | BASE | Новых коммитов | Последний коммит |"
     echo "|---|---|---|---|---|"
     cat "$WORK/series.md"
+    if [ -s "$WORK/ucode.md" ]; then
+        echo
+        echo "Файлы ucode из патчей (после серии на BASE) скомпилированы ucode из OpenWrt:"
+        echo
+        cat "$WORK/ucode.md"
+    fi
 } > "$OUT/summary.md"
 echo ">>> Ошибок: $NE, предупреждений: $NW"
 [ "$NE" -eq 0 ]
