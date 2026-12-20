@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 08:38:35 +0000
+Subject: [PATCH] feat(client): DNS cache size
+Requires: 040-optimistic-dns-cache
+
+"DNS cache size" in the DNS settings sets dns.cache_capacity of sing-box:
+how many answers the memory cache keeps (the least recently used one goes
+first). The cache keeps the answers of each DNS server apart, so a name
+asked from three servers at once takes three entries. Not set, the
+generator writes 16384 with about 1 GB of RAM or more and 4096 below
+(sing-box itself takes 1024); the other routing modes get the same
+default. A value outside 1024..1048576 is left out with a line in the log.
+With "Disable DNS cache" the field is hidden and nothing is written.
+
+With sing-box 1.14 "Store RDRC" writes cache_file.store_dns: the whole
+DNS cache is then kept in that file instead of the memory cache, and the
+size has no effect. The description of "Store RDRC" says so now.
+
+Checked: sing-box 1.14.10, race of three servers, 20000 names: RSS grows
+by about 1 KB an entry and stops at the size (1024: +8 MB, 4096: +13 MB,
+16384: +27 MB, 65536: +57 MB), nothing is allocated before; the generator
+with the size unset, set, wrong, with "Disable DNS cache" and with "Store
+RDRC" on sing-box 1.14.10, 1.14.9-extended-2.7.5 and 1.13.21 (sing-box
+check), all other configs unchanged.
+---
+ .../luci-static/resources/view/homeproxy/client.js | 12 +++++++-
+ po/ru/homeproxy.po                                 | 33 ++++++++++++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc      | 20 +++++++++++++
+ 3 files changed, 64 insertions(+), 1 deletion(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index d6ad259..fdb57e4 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1182,6 +1182,15 @@ return view.extend({
+ 		so = ss.option(form.Flag, 'disable_cache_expire', _('Disable cache expire'));
+ 		so.depends('disable_cache', '0');
+ 
++		so = ss.option(form.Value, 'cache_capacity', _('DNS cache size'),
++			_('How many answers the DNS cache keeps; the oldest unused one goes first. Each DNS server has its own answers: a name asked from three servers at once takes three. An answer takes about 1 KB of memory, only when it is kept. Default: 16384 with 1 GB of memory or more, 4096 with less. Has no effect when "Store RDRC" is on with sing-box 1.14 or newer: the cache is kept in a file then.'));
++		so.datatype = 'range(1024, 1048576)';
++		so.placeholder = _('Automatic');
++		so.value('4096');
++		so.value('16384');
++		so.value('65536');
++		so.depends('disable_cache', '0');
++
+ 		so = ss.option(form.Flag, 'optimistic_cache', _('Optimistic DNS cache'),
+ 			_('An expired answer of the cache is given at once and asked again in the background, so a client does not wait for the DNS server. Needs sing-box 1.14 or newer.'));
+ 		so.depends({ disable_cache: '0', disable_cache_expire: '0' });
+@@ -1203,7 +1212,8 @@ return view.extend({
+ 
+ 		so = ss.option(form.Flag, 'cache_file_store_rdrc', _('Store RDRC'),
+ 			_('Store rejected DNS response cache.<br/>' +
+-			'The check results of <code>Address filter DNS rule items</code> will be cached until expiration.'));
++			'The check results of <code>Address filter DNS rule items</code> will be cached until expiration.') + '<br/>' +
++			_('With sing-box 1.14 or newer the whole DNS cache is kept in a file of the running HomeProxy: it stays over a restart of the service (not of the router), its size is not limited, expired answers are removed by sing-box.'));
+ 
+ 		so = ss.option(form.Value, 'cache_file_rdrc_timeout', _('RDRC timeout'),
+ 			_('Timeout of rejected DNS response cache in seconds. <code>604800 (7d)</code> is used by default.'));
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 9a58df9..202a372 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3968,3 +3968,36 @@ msgstr ""
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:1195
+ msgid "a duration, e.g. 12h"
+ msgstr "длительность, например 12h"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js:1185
++msgid "DNS cache size"
++msgstr "Размер DNS-кеша"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js:1186
++msgid ""
++"How many answers the DNS cache keeps; the oldest unused one goes first. Each "
++"DNS server has its own answers: a name asked from three servers at once takes "
++"three. An answer takes about 1 KB of memory, only when it is kept. Default: "
++"16384 with 1 GB of memory or more, 4096 with less. Has no effect when \"Store "
++"RDRC\" is on with sing-box 1.14 or newer: the cache is kept in a file then."
++msgstr ""
++"Сколько ответов хранит DNS-кеш; первым вытесняется тот, что дольше всех не "
++"нужен. У каждого DNS-сервера свои ответы: имя, которое спросили у трёх "
++"серверов сразу, занимает три. Ответ занимает около 1 КБ памяти, и только "
++"пока он хранится. По умолчанию: 16384 при памяти от 1 ГБ, 4096 при меньшей. "
++"Не действует, если включено «Хранить RDRC» и sing-box 1.14 или новее: тогда "
++"кеш хранится в файле."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js:1188
++msgid "Automatic"
++msgstr "Автоматически"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js:1216
++msgid ""
++"With sing-box 1.14 or newer the whole DNS cache is kept in a file of the "
++"running HomeProxy: it stays over a restart of the service (not of the "
++"router), its size is not limited, expired answers are removed by sing-box."
++msgstr ""
++"С sing-box 1.14 и новее в файле работающего HomeProxy хранится весь DNS-кеш: "
++"он сохраняется при перезапуске службы (но не роутера), его размер не "
++"ограничен, истёкшие ответы sing-box удаляет сам."
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index eaa6fc3..244e2ee 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -107,6 +107,7 @@ const ipv6_support = uci.get(uciconfig, ucimain, 'ipv6_support') || '0';
+ let main_node, main_udp_node, dedicated_udp_node, default_outbound, default_outbound_dns,
+     domain_strategy, dns_server, china_dns_server, dns_default_strategy, dns_default_server,
+     dns_disable_cache, dns_disable_cache_expire, dns_optimistic, dns_optimistic_timeout, dns_client_subnet,
++    dns_cache_capacity,
+     cache_file_store_rdrc, cache_file_rdrc_timeout, direct_domain_list, proxy_domain_list;
+ 
+ if (routing_mode !== 'custom') {
+@@ -140,6 +141,7 @@ if (routing_mode !== 'custom') {
+ 	dns_disable_cache_expire = uci.get(uciconfig, ucidnssetting, 'disable_cache_expire');
+ 	dns_optimistic = uci.get(uciconfig, ucidnssetting, 'optimistic_cache');
+ 	dns_optimistic_timeout = uci.get(uciconfig, ucidnssetting, 'optimistic_timeout');
++	dns_cache_capacity = uci.get(uciconfig, ucidnssetting, 'cache_capacity');
+ 	dns_client_subnet = uci.get(uciconfig, ucidnssetting, 'client_subnet');
+ 	cache_file_store_rdrc = uci.get(uciconfig, ucidnssetting, 'cache_file_store_rdrc'),
+ 	cache_file_rdrc_timeout = uci.get(uciconfig, ucidnssetting, 'cache_file_rdrc_timeout');
+@@ -733,6 +735,23 @@ function dns_rule_with_backup(cfg, rule) {
+ 	return rules;
+ }
+ 
++/* DNS cache size: entries of the memory cache (one per name, type and
++ * DNS server: a name asked from three servers at once takes three), sing-box
++ * takes 1024 at least. Not set: 16384 with about 1 GB of RAM or more, 4096
++ * below. An entry takes about 1 KB and only when it is filled. With
++ * cache_file and store_dns sing-box keeps the cache in that file instead, and
++ * this has no effect. */
++function dns_cache_size() {
++	if (!isEmpty(dns_cache_capacity)) {
++		const v = int(dns_cache_capacity);
++		if (v >= 1024 && v <= 1048576)
++			return v;
++		foreign_warn('DNS cache size', `"${dns_cache_capacity}" is not from 1024 to 1048576, the default is used`);
++	}
++	const mem = match(readfile('/proc/meminfo') || '', /MemTotal:[ \t]+([0-9]+) kB/);
++	return (mem && int(mem[1]) >= 900000) ? 16384 : 4096;
++}
++
+ /* Default settings */
+ config.dns = {
+ 	servers: [
+@@ -761,6 +780,7 @@ config.dns = {
+ 	strategy: dns_default_strategy,
+ 	disable_cache: strToBool(dns_disable_cache),
+ 	disable_expire: strToBool(dns_disable_cache_expire),
++	cache_capacity: strToBool(dns_disable_cache) ? null : dns_cache_size(),
+ 	client_subnet: dns_client_subnet
+ };
+ /* Optimistic DNS cache (sing-box 1.14+): an expired answer is given at

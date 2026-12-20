@@ -12,9 +12,9 @@
 #    patches/README.md, без ветки — ветка автора по умолчанию):
 #    - коммит из BASE: серия ложится по очереди, «хеш до» каждого файла
 #      совпадает (sh/patch-drift.sh) — иначе ошибка;
-#    - там же файлы ucode из патчей компилируются ucode из OpenWrt 25.12:
-#      двух последних выпусков и ветки (sh/ucode-check.sh; нужны cmake и
-#      libjson-c-dev) — иначе ошибка;
+#    - там же файлы ucode из патчей компилируются ucode из OpenWrt 25.12
+#      (двух последних выпусков и ветки, с патчами пакета OpenWrt;
+#      sh/ucode-check.sh; нужны cmake и libjson-c-dev) — иначе ошибка;
 #    - последний коммит ветки: сколько новых коммитов и что сделала бы с
 #      серией сборка на этом коде (проверки — в том же порядке, что в
 #      part2/part3). Патч не лёг бы — предупреждение и что это значит для
@@ -201,29 +201,38 @@ drift_on() {
 }
 
 # ucode из OpenWrt 25.12: два последних выпуска и ветка (на роутере может быть
-# любая из них, старая строже). Сборки — в UCODE_CACHE, по коммиту ucode.
+# любая из них, старая строже), с патчами пакета OpenWrt — как в прошивке.
+# Сборки — в UCODE_CACHE, каталог «коммит ucode-хеш патчей».
 UC_BR=openwrt-25.12
 UCODE_CACHE=${UCODE_CACHE:-$HOME/.cache/check-ucode}
 UCV=()          # «каталог|подпись»
 : > "$WORK/ucode.md"
-ucode_build() { # адрес коммит каталог
+ucode_patches() { # каталог-патчей исходники
+    local _p
+    for _p in "$1"/*.patch; do
+        [ -e "$_p" ] || continue
+        patch -d "$2" -p1 -s -f < "$_p" >/dev/null 2>&1 || return 1
+    done
+}
+ucode_build() { # адрес коммит каталог-патчей каталог
     local _src=$WORK/ucode-src
-    rm -rf "$_src" "$3"
+    rm -rf "$_src" "$4"
     retry git clone -q --filter=blob:none --no-checkout "$1" "$_src" 2>/dev/null &&
         git -C "$_src" checkout -q --detach "$2" 2>/dev/null &&
-        cmake -S "$_src" -B "$_src/build" -DCMAKE_INSTALL_PREFIX="$3" -DCMAKE_BUILD_TYPE=Release \
+        ucode_patches "$3" "$_src" &&
+        cmake -S "$_src" -B "$_src/build" -DCMAKE_INSTALL_PREFIX="$4" -DCMAKE_BUILD_TYPE=Release \
             -DUBUS_SUPPORT=OFF -DUCI_SUPPORT=OFF -DULOOP_SUPPORT=OFF -DRTNL_SUPPORT=OFF \
             -DNL80211_SUPPORT=OFF -DDIGEST_SUPPORT=OFF >/dev/null 2>&1 &&
         make -C "$_src/build" -j"$(nproc)" >/dev/null 2>&1 &&
-        make -C "$_src/build" install >/dev/null 2>&1 && [ -x "$3/bin/ucode" ]
+        make -C "$_src/build" install >/dev/null 2>&1 && [ -x "$4/bin/ucode" ]
     local _r=$?
     rm -rf "$_src"
-    [ "$_r" = 0 ] || rm -rf "$3"
+    [ "$_r" = 0 ] || rm -rf "$4"
     return "$_r"
 }
 ucode_prepare() {
-    local _ref _mk _url _sha _lbl _d _keep=" " _order=() _u
-    declare -A _lbls=() _urls=()
+    local _ref _o _mk _url _sha _key _lbl _d _keep=" " _order=() _u _n=0
+    declare -A _lbls=() _urls=() _shas=() _pdir=()
     if ! have cmake || ! [ -e /usr/include/json-c/json.h ]; then
         warn "ucode: нет cmake или libjson-c-dev — компиляция файлов ucode пропущена"
         return
@@ -231,31 +240,40 @@ ucode_prepare() {
     for _ref in $(retry git ls-remote --tags --refs https://github.com/openwrt/openwrt.git "v${UC_BR#openwrt-}.*" 2>/dev/null |
                   sed -n 's|.*refs/tags/||p' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 2) "$UC_BR"; do
         _lbl=${_ref#v}; [ "$_ref" = "$UC_BR" ] && _lbl="ветка $UC_BR"
-        if ! _mk=$(retry curl -fsSL --max-time 30 "https://raw.githubusercontent.com/openwrt/openwrt/$_ref/package/utils/ucode/Makefile"); then
-            warn "ucode: не удалось получить Makefile ucode ($_lbl) — эта версия не проверена"
+        # Пакет ucode из OpenWrt: Makefile и patches/
+        _n=$((_n + 1)); _o=$WORK/owrt-$_n
+        if ! retry git clone -q --depth 1 --filter=blob:none --sparse -b "$_ref" https://github.com/openwrt/openwrt.git "$_o" 2>/dev/null ||
+           ! git -C "$_o" sparse-checkout set package/utils/ucode 2>/dev/null ||
+           ! _mk=$(cat "$_o/package/utils/ucode/Makefile" 2>/dev/null); then
+            warn "ucode: не удалось получить пакет ucode из OpenWrt ($_lbl) — эта версия не проверена"
             continue
         fi
         _url=$(sed -n 's/^PKG_SOURCE_URL[:?]*=[[:space:]]*//p' <<< "$_mk" | head -n 1)
         _sha=$(sed -n 's/^PKG_SOURCE_VERSION[:?]*=[[:space:]]*//p' <<< "$_mk" | head -n 1)
         [[ "$_sha" =~ ^[0-9a-f]{40}$ && "$_url" == https://* ]] || continue
-        [ -n "${_lbls[$_sha]:-}" ] || _order+=("$_sha")
-        _lbls[$_sha]="${_lbls[$_sha]:+${_lbls[$_sha]}, }$_lbl"; _urls[$_sha]=$_url
+        _key=$_sha-$(cat "$_o"/package/utils/ucode/patches/*.patch 2>/dev/null | sha1sum | cut -c1-8)
+        if [ -z "${_lbls[$_key]:-}" ]; then
+            _order+=("$_key"); _urls[$_key]=$_url; _shas[$_key]=$_sha
+            _pdir[$_key]=$_o/package/utils/ucode/patches
+        fi
+        _lbls[$_key]="${_lbls[$_key]:+${_lbls[$_key]}, }$_lbl"
     done
     mkdir -p "$UCODE_CACHE"
-    for _sha in "${_order[@]}"; do
-        _d=$UCODE_CACHE/$_sha; _keep="$_keep$_sha "
-        if [ -x "$_d/bin/ucode" ] || ucode_build "${_urls[$_sha]}" "$_sha" "$_d"; then
-            UCV+=("$_d|${_lbls[$_sha]}")
+    for _key in "${_order[@]}"; do
+        _d=$UCODE_CACHE/$_key; _keep="$_keep$_key "; _sha=${_shas[$_key]}
+        if [ -x "$_d/bin/ucode" ] || ucode_build "${_urls[$_key]}" "$_sha" "${_pdir[$_key]}" "$_d"; then
+            UCV+=("$_d|${_lbls[$_key]}")
             # shellcheck disable=SC2016  # обратные кавычки — разметка Markdown
-            printf -- '- %s: [`%s`](%s/commit/%s)\n' "${_lbls[$_sha]}" "${_sha:0:7}" "${_urls[$_sha]%.git}" "$_sha" >> "$WORK/ucode.md"
+            printf -- '- %s: [`%s`](%s/commit/%s) с патчами OpenWrt (%s)\n' "${_lbls[$_key]}" "${_sha:0:7}" \
+                "${_urls[$_key]%.git}" "$_sha" "$(find "${_pdir[$_key]}" -name '*.patch' 2>/dev/null | wc -l)" >> "$WORK/ucode.md"
         else
-            warn "ucode ${_lbls[$_sha]}: не собрался — этой версией файлы ucode не проверены"
+            warn "ucode ${_lbls[$_key]}: не собрался — этой версией файлы ucode не проверены"
         fi
     done
-    # Прежние сборки (каталоги с именем-коммитом), которые больше не нужны
+    # Прежние сборки, которые больше не нужны
     for _d in "$UCODE_CACHE"/*; do
         _u=${_d##*/}
-        [[ -d "$_d" && "$_u" =~ ^[0-9a-f]{40}$ && "$_keep" != *" $_u "* ]] && rm -rf "$_d"
+        [[ -d "$_d" && "$_u" =~ ^[0-9a-f]{40}(-[0-9a-f]{8})?$ && "$_keep" != *" $_u "* ]] && rm -rf "$_d"
     done
 }
 ucode_prepare

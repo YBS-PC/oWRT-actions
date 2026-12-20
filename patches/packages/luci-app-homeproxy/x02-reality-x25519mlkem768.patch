@@ -79,7 +79,7 @@ index 3648b87..2ff98bf 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 9a58df9..9f773f9 100644
+index 202a372..c7d19c8 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3725,6 +3725,21 @@ msgstr "без изменений"
@@ -105,7 +105,7 @@ index 9a58df9..9f773f9 100644
  msgid "Local DNS records"
  msgstr "Локальные DNS-записи"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index c7d1a07..49b5183 100755
+index 7a873e1..9c84c63 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -14,7 +14,7 @@ import { cursor } from 'uci';
@@ -117,7 +117,7 @@ index c7d1a07..49b5183 100755
  } from 'homeproxy';
  import {
  	adguard_is, adguard_build, adguard_add_answer, adguard_host_name, adguard_alias_cache, adguard_persist_prune,
-@@ -538,6 +538,24 @@ function xhttp_transport(node) {
+@@ -540,6 +540,24 @@ function xhttp_transport(node) {
  }
  /* xhttp transport end */
  
@@ -142,7 +142,7 @@ index c7d1a07..49b5183 100755
  function generate_outbound(node) {
  	if (type(node) !== 'object' || isEmpty(node))
  		return null;
-@@ -638,7 +656,8 @@ function generate_outbound(node) {
+@@ -640,7 +658,8 @@ function generate_outbound(node) {
  			reality: (node.tls_reality === '1') ? {
  				enabled: true,
  				public_key: node.tls_reality_public_key,
@@ -247,6 +247,3 @@ index aa78c63..4f3b864 100644
  
  			return features;
  		}
--- 
-2.43.0
-
