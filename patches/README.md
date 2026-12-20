@@ -104,7 +104,7 @@
 | `feeds/luciappbandix/` | [timsaya/luci-app-bandix](https://github.com/timsaya/luci-app-bandix) | [`108369b`](https://github.com/timsaya/luci-app-bandix/commit/108369b8da05f01296a3ed0210a2ab60809712e5) | 27.10.2026 |
 | `feeds/luciappbandixplus/` | [timsaya/luci-app-bandix-plus](https://github.com/timsaya/luci-app-bandix-plus) | [`c4f002f`](https://github.com/timsaya/luci-app-bandix-plus/commit/c4f002f74f3a0f4aeb79fb5d35f5a7bbd3392a1f) | 21.10.2026 |
 | `feeds/luciappxray/` | [yichya/luci-app-xray](https://github.com/yichya/luci-app-xray) | [`4d5a6fd`](https://github.com/yichya/luci-app-xray/commit/4d5a6fd7fc4d2fbbcd7f70f1319da06b91ec1d56) | 22.09.2026 |
-| `feeds/netshift/` | [yandexru45/netshift](https://github.com/yandexru45/netshift) | [`5424548`](https://github.com/yandexru45/netshift/commit/5424548f27ae0ceb0a70ae1eb4ba7322086b9536) | 13.12.2026 |
+| `feeds/netshift/` | [yandexru45/netshift](https://github.com/yandexru45/netshift) | [`ff76a7b`](https://github.com/yandexru45/netshift/commit/ff76a7b314f47381bcf309ae24b99bb7a000ec51) | 20.12.2026 |
 | `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`bc90b12`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/bc90b12dd2ca54b956b207973cddb75aa1b79def) | 09.12.2026 |
 | `feeds/podkop/` | [itdoginfo/podkop](https://github.com/itdoginfo/podkop) | [`c654bf5`](https://github.com/itdoginfo/podkop/commit/c654bf5da75309754e3fb63b9441981db65fff68) | 24.10.2026 |
 | `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `legacy` | [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) | 03.12.2026 |
@@ -476,9 +476,9 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 
 ### netshift — `feeds/netshift/` (2)
 
-Вариант `netshift`, фид [yandexru45/netshift](https://github.com/yandexru45/netshift) (0.9.16).
+Вариант `netshift`, фид [yandexru45/netshift](https://github.com/yandexru45/netshift) (0.9.17).
 
-Патчи сняты с коммита [`5424548`](https://github.com/yandexru45/netshift/commit/5424548f27ae0ceb0a70ae1eb4ba7322086b9536) от 13.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`ff76a7b`](https://github.com/yandexru45/netshift/commit/ff76a7b314f47381bcf309ae24b99bb7a000ec51) от 20.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **001. Разбор ссылок.** Правильно читаются логин и пароль socks5 со
   спецсимволами и ссылки VLESS/Trojan с транспортом http. Ссылки без
