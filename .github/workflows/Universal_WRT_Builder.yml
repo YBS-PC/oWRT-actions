@@ -271,7 +271,7 @@ jobs:
             # default: его ядро по умолчанию, артефакт шифруется (шаг Encrypt).
             if [ "$sb" = "default" ]; then
               case "$v" in
-                homeproxy) sb=extended ;;                
+                homeproxy) sb=extended ;;
                 podkop)    sb=podkop-engine ;;
                 tachyon|tachyon2) ;;
                 forkop)    [ "$fk" = "forkop" ] && sb=forkop-base || sb=extended ;;

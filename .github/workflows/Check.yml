@@ -58,12 +58,13 @@ jobs:
       run: |
         rc=0
         bash sh/check-repo.sh "$RUNNER_TEMP/check" || rc=$?
-        # Ключ кеша — коммиты собранных версий ucode
-        echo "ucode=check-ucode-$(ls "$UCODE_CACHE" 2>/dev/null | cut -c1-12 | paste -sd- -)" >> "$GITHUB_OUTPUT"
+        # Ключ кеша — по собранным версиям ucode (имена каталогов)
+        l=$(ls "$UCODE_CACHE" 2>/dev/null)
+        echo "ucode=${l:+check-ucode-$(printf '%s' "$l" | sha1sum | cut -c1-16)}" >> "$GITHUB_OUTPUT"
         exit "$rc"
 
     - name: Save ucode builds
-      if: ${{ !cancelled() && steps.check.outputs.ucode != 'check-ucode-' && steps.check.outputs.ucode != steps.ucode-cache.outputs.cache-matched-key }}
+      if: ${{ !cancelled() && steps.check.outputs.ucode != '' && steps.check.outputs.ucode != steps.ucode-cache.outputs.cache-matched-key }}
       uses: actions/cache/save@v6
       with:
         path: ${{ runner.temp }}/check-ucode
