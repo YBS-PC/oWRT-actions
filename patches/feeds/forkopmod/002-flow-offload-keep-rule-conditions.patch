@@ -6,7 +6,7 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-nft/flow_offload.uc (1.0.16) после перезагрузки fw4 заменяет правило
+nft/flow_offload.uc после перезагрузки fw4 заменяет правило
 «flow add @ft» в цепочке inet fw4 forward на «ct mark 0 meta l4proto
 { tcp, udp } flow add @ft», собранное заново. Остальные условия
 правила при этом пропадают: правило, в шаблон которого добавлено

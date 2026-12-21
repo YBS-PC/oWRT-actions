@@ -43,19 +43,22 @@ status_view» в start_test) вместо {"success": true, "message":
 ниже list_update_if_due, start_test — ниже status_view). После патча
 вызовов до объявления нет (кроме filter() в routing/list_cache.uc: там
 вызов до объявления берёт встроенную filter() ucode с тем же
-результатом). Проверено с ucode 8592205 (как в OpenWrt 25.12): все 82
-модуля компилируются (ucode -c).
+результатом). Проверено ucode обеих версий из OpenWrt 25.12: все 84
+файла ucode компилируются.
 
 prerm: с apk (OpenWrt 25.12+) тело Package/forkop/prerm встраивается в
 общий /bin/sh-скрипт pre-deinstall, поэтому ucode-код там — синтаксическая
 ошибка, и «apk del forkop» падал. Переписан на POSIX sh, логика прежняя.
 
-Тесты проекта (ucode 8592205): с патчем и без него результаты одинаковы,
-из 95 проходят 94; installer_owner.sh падает в обоих случаях (сторож по
-времени в среде проверки). Места выше тестами не покрыты.
+Тесты проекта (обе версии ucode): с патчем из 96 проходят 93.
+installer_owner.sh и sing_box_runtime.sh падают и без патча (среда
+проверки); package_lifecycle.sh требует ucode-обработчик в Makefile, а
+prerm выше нарочно на sh. Места выше тестами не покрыты.
 
-Перевыпуск: код патча прежний; у автора изменился nft/apply.uc —
-перенесены строка index и номера строк.
+Перевыпуск: код патча прежний; у автора изменились Makefile,
+diagnostics/runtime.uc, nft/apply.uc, service/lifecycle.uc,
+service/state.uc и service/ui.uc — перенесены строки index и номера
+строк.
 ---
  forkop/Makefile                                    | 12 ++--
  forkop/files/usr/lib/components/action.uc          |  8 ++-
@@ -71,7 +74,7 @@ prerm: с apk (OpenWrt 25.12+) тело Package/forkop/prerm встраивае�
  11 files changed, 157 insertions(+), 153 deletions(-)
 
 diff --git a/forkop/Makefile b/forkop/Makefile
-index 7ad0e8f0..b7a0325a 100644
+index d8a6f71e..55bebe4a 100644
 --- a/forkop/Makefile
 +++ b/forkop/Makefile
 @@ -40,12 +40,12 @@ define Build/Compile
@@ -199,10 +202,10 @@ index 3e40293b..10be8a39 100644
      service_state_success([ "run-pending-reload-if-requested", PENDING_RELOAD_FILE, SERVICE_INIT ]);
  }
 diff --git a/forkop/files/usr/lib/diagnostics/runtime.uc b/forkop/files/usr/lib/diagnostics/runtime.uc
-index 7283c2df..52e04be5 100644
+index 409625a4..472dc286 100644
 --- a/forkop/files/usr/lib/diagnostics/runtime.uc
 +++ b/forkop/files/usr/lib/diagnostics/runtime.uc
-@@ -2144,6 +2144,27 @@ function clash_proxy_document(base_url, auth, tag) {
+@@ -2186,6 +2186,27 @@ function clash_proxy_document(base_url, auth, tag) {
      }
  }
  
@@ -230,7 +233,7 @@ index 7283c2df..52e04be5 100644
  function remember_group_probe(base_url, auth, group, body) {
      let parsed = null;
      try {
-@@ -2170,27 +2191,6 @@ function remember_group_probe(base_url, auth, group, body) {
+@@ -2212,27 +2233,6 @@ function remember_group_probe(base_url, auth, group, body) {
      }
  }
  
@@ -259,10 +262,10 @@ index 7283c2df..52e04be5 100644
      let base_url = clash_api_url();
      let test_url = latency_test_url();
 diff --git a/forkop/files/usr/lib/nft/apply.uc b/forkop/files/usr/lib/nft/apply.uc
-index 84df63b1..8160b9e9 100644
+index b45c4a76..cc3a7f38 100644
 --- a/forkop/files/usr/lib/nft/apply.uc
 +++ b/forkop/files/usr/lib/nft/apply.uc
-@@ -2636,11 +2636,6 @@ function apply_hostname_key(value) {
+@@ -2652,11 +2652,6 @@ function apply_hostname_key(value) {
      return value;
  }
  
@@ -274,7 +277,7 @@ index 84df63b1..8160b9e9 100644
  function apply_lease_paths() {
      return [
          "/tmp/dhcp.leases",
-@@ -2703,6 +2698,11 @@ function apply_ips_from_lease_name(name) {
+@@ -2719,6 +2714,11 @@ function apply_ips_from_lease_name(name) {
      return index.name_to_ips[wanted];
  }
  
@@ -483,7 +486,7 @@ index a52bcbf7..d994fe6e 100644
      let data = command_output_from_args([ BIN_PATH, "get_status" ]);
      try {
 diff --git a/forkop/files/usr/lib/service/lifecycle.uc b/forkop/files/usr/lib/service/lifecycle.uc
-index 95fdf8b7..37dfbab5 100644
+index 73caf92e..ed090b9e 100644
 --- a/forkop/files/usr/lib/service/lifecycle.uc
 +++ b/forkop/files/usr/lib/service/lifecycle.uc
 @@ -210,6 +210,11 @@ function stop_sing_box_service() {
@@ -511,7 +514,7 @@ index 95fdf8b7..37dfbab5 100644
      return {
          FORKOP_CONFIG_NAME: CONFIG_NAME,
 diff --git a/forkop/files/usr/lib/service/state.uc b/forkop/files/usr/lib/service/state.uc
-index cfe5678e..dd277677 100644
+index 63460e20..658de1bf 100644
 --- a/forkop/files/usr/lib/service/state.uc
 +++ b/forkop/files/usr/lib/service/state.uc
 @@ -286,6 +286,15 @@ function lock_dir_write_owner(lock_dir, owner_pid) {
@@ -547,7 +550,7 @@ index cfe5678e..dd277677 100644
      if (!ensure_parent_dir(path))
          exit(1);
 diff --git a/forkop/files/usr/lib/service/ui.uc b/forkop/files/usr/lib/service/ui.uc
-index 0dfaf9a8..ff7cd736 100644
+index ccd7d940..2509abcf 100644
 --- a/forkop/files/usr/lib/service/ui.uc
 +++ b/forkop/files/usr/lib/service/ui.uc
 @@ -290,6 +290,22 @@ function print_service_status_text(running, enabled) {
