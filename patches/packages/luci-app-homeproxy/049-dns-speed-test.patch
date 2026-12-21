@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 15:55:25 +0000
+Subject: [PATCH] feat(status): speed test of the DNS servers
+Requires: 032-dns-check-journal-stats 046-node-delay-test
+
+"Speed of the DNS servers" on the status page: each DNS server of the
+running configuration that asks over the net (UDP, TCP, TLS, HTTPS,
+QUIC, HTTP/3) gets some names (example.com, example.org and example.net
+by default) one after another, without the cache, through the route it
+has there (direct, through a node). rpcd makes a configuration of its own
+from the running one (the same servers and outbounds, a DNS inbound per
+server), dns_test.sh runs it and asks, all servers at once; the times are
+those sing-box logs for each exchange, so starting a program is not in
+them. The same server under several names is tested once. Average, min,
+max and the queries without an answer.
+
+Checked: sing-box 1.14.10, servers answering in 20 and 200 ms, a closed
+port and an address with no server: 20-21 ms, 201 ms, no answer 2/2;
+the page in Chromium.
+---
+ .../resources/view/homeproxy/status.js        |  84 +++++++++++
+ po/ru/homeproxy.po                            |  48 +++++++
+ root/etc/homeproxy/scripts/dns_test.sh        |  42 ++++++
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 131 ++++++++++++++++++
+ 4 files changed, 305 insertions(+)
+ create mode 100644 root/etc/homeproxy/scripts/dns_test.sh
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index bef8a30..f24cc44 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -818,6 +818,87 @@ function getSnapshots() {
+ 	return map_el;
+ }
+ 
++/* Speed test of the DNS servers of the running configuration (rpcd dns_test) */
++function getDnsTest() {
++	const callDnsTest = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'dns_test',
++		params: ['names'],
++		expect: { '': {} }
++	});
++
++	const names_el = E('input', {
++		'type': 'text',
++		'class': 'cbi-input-text',
++		'style': 'width: 24em;',
++		'value': 'example.com example.org example.net'
++	});
++	const result_el = E('div', { 'style': 'margin-top: 8px;' });
++	const builtin = {
++		'default-dns': _('Default DNS (issued by WAN)'),
++		'system-dns': _('System DNS')
++	};
++	const ms = (v) => {
++		if (v == null)
++			return '—';
++		const color = (v < 50) ? 'green' : (v < 200) ? '#c60' : 'red';
++		return E('span', { 'style': 'color: ' + color + ';' }, '%d ms'.format(v));
++	};
++
++	const show = (res) => {
++		if (!res.result) {
++			dom.content(result_el, E('p', { 'style': 'color: red;' }, {
++				'not running': _('HomeProxy is not running.'),
++				'busy': _('Another test is running, try again in a minute.'),
++				'bad names': _('Expecting: %s').format(_('1 to 10 domain names')),
++				'no servers': _('No DNS servers to test.')
++			}[res.error] || _('Unknown error: %s').format(res.error || '')));
++			return;
++		}
++		const td = (c) => E('td', { 'class': 'td' }, c);
++		const servers = res.servers.slice().sort((a, b) => (a.avg ?? 1e9) - (b.avg ?? 1e9));
++		dom.content(result_el, E('table', { 'class': 'table' }, [
++			E('tr', { 'class': 'tr table-titles' }, [
++				E('th', { 'class': 'th' }, _('DNS server')),
++				E('th', { 'class': 'th' }, _('Address')),
++				E('th', { 'class': 'th' }, _('Average')),
++				E('th', { 'class': 'th' }, _('Min')),
++				E('th', { 'class': 'th' }, _('Max')),
++				E('th', { 'class': 'th' }, _('No answer'))
++			]),
++			...servers.map((s) => E('tr', { 'class': 'tr' }, [
++				td([ builtin[s.tag] || s.label, ...(s.also || []).map((l) => E('div', { 'style': 'font-size: smaller;' }, builtin[l] || l)) ]),
++				td('%s://%s'.format(s.type, s.server)),
++				td(ms(s.avg)),
++				td(ms(s.min)),
++				td(ms(s.max)),
++				td(s.failed ? E('span', { 'style': 'color: red;' }, '%d / %d'.format(s.failed, s.failed + s.ok)) : '0')
++			]))
++		]));
++	};
++
++	const run = () => {
++		dom.content(result_el, E('em', {}, _('Testing...')));
++		return L.resolveDefault(callDnsTest(names_el.value), { result: false, error: 'rpc' }).then(show);
++	};
++
++	return E('div', { 'class': 'cbi-map' }, [
++		E('h3', { 'name': 'content' }, _('Speed of the DNS servers')),
++		E('div', { 'class': 'cbi-section' }, [
++			E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap;' }, [
++				names_el,
++				E('button', {
++					'class': 'btn cbi-button cbi-button-action',
++					'style': 'margin-left: 4px;',
++					'click': ui.createHandlerFn(this, run)
++				}, [ _('Test') ])
++			]),
++			E('small', {}, _('Each DNS server of the running configuration gets these names one after another, without the cache, through the route it has there (direct or through a node). The time is the one sing-box measures for the answer. Some seconds; servers that do not answer take up to 3 s a name.')),
++			result_el
++		])
++	]);
++}
++
+ return view.extend({
+ 	render() {
+ 		let m, s, o;
+@@ -876,6 +957,9 @@ return view.extend({
+ 		o = s.option(form.DummyValue, '_dns_check');
+ 		o.render = L.bind(getDnsCheck, this);
+ 
++		o = s.option(form.DummyValue, '_dns_test');
++		o.render = L.bind(getDnsTest, this);
++
+ 		o = s.option(form.DummyValue, '_dns_journal');
+ 		o.render = L.bind(getDnsJournal, this);
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index b3c08b4..5ef429e 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4340,3 +4340,51 @@ msgstr ""
+ "С этой опцией новые соединения в WAN отбрасываются, пока правила не вернутся "
+ "(клиенты повторят их), но не дольше 60 с. Открытые соединения и собственный "
+ "трафик роутера не затрагиваются; остановку службы опция не касается."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "1 to 10 domain names"
++msgstr "от 1 до 10 имён доменов"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Another test is running, try again in a minute."
++msgstr "Уже идёт другая проверка, повторите через минуту."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Average"
++msgstr "Среднее"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"Each DNS server of the running configuration gets these names one after "
++"another, without the cache, through the route it has there (direct or "
++"through a node). The time is the one sing-box measures for the answer. Some "
++"seconds; servers that do not answer take up to 3 s a name."
++msgstr ""
++"Каждый DNS-сервер работающей конфигурации получает эти имена по очереди, без "
++"кеша, тем путём, что задан в ней (напрямую или через узел). Время — то, что "
++"sing-box намерил до ответа. Занимает несколько секунд; сервер, который не "
++"отвечает, — до 3 с на имя."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "HomeProxy is not running."
++msgstr "HomeProxy не запущен."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Max"
++msgstr "Макс."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Min"
++msgstr "Мин."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No DNS servers to test."
++msgstr "Нет DNS-серверов для проверки."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No answer"
++msgstr "Без ответа"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Speed of the DNS servers"
++msgstr "Скорость DNS-серверов"
+diff --git a/root/etc/homeproxy/scripts/dns_test.sh b/root/etc/homeproxy/scripts/dns_test.sh
+new file mode 100644
+index 0000000..d3140d8
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/dns_test.sh
+@@ -0,0 +1,42 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# Speed test of DNS servers (rpcd dns_test): runs sing-box with the test
++# configuration rpcd made from the running one (a DNS inbound per server on
++# consecutive ports, the cache off, the debug log to a file) and sends each
++# server the names one after another, all servers at once. sing-box logs the
++# time of every exchange; rpcd reads it from the log.
++#   dns_test.sh <config> <first port> <servers> <name>...
++
++CONF="$1"
++PORT="$2"
++COUNT="$3"
++shift 3
++
++/usr/bin/sing-box run -c "$CONF" >"/dev/null" 2>&1 &
++SB_PID="$!"
++
++i=0
++while [ "$i" -lt 50 ]; do
++	netstat -lnu 2>"/dev/null" | grep -q "127.0.0.1:$PORT " && break
++	kill -0 "$SB_PID" 2>"/dev/null" || break
++	usleep 100000 2>"/dev/null" || sleep 1
++	i=$((i + 1))
++done
++
++PIDS=""
++i=0
++while [ "$i" -lt "$COUNT" ]; do
++	(
++		for name in "$@"; do
++			nslookup -type=a -port="$((PORT + i))" -timeout=3 -retry=1 "$name" 127.0.0.1 >"/dev/null" 2>&1
++		done
++	) &
++	PIDS="$PIDS $!"
++	i=$((i + 1))
++done
++
++[ -z "$PIDS" ] || wait $PIDS
++kill "$SB_PID" 2>"/dev/null"
++wait "$SB_PID" 2>"/dev/null"
++exit 0
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 36e6295..bef7aaa 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -1014,6 +1014,137 @@ const methods = {
+ 		}
+ 	},
+ 
++	/* Speed test of the DNS servers of the running configuration: a sing-box
++	 * of its own with the same servers and outbounds, a DNS inbound per
++	 * server, the cache off; dns_test.sh sends the names, the times are those
++	 * sing-box logs for each exchange. */
++	dns_test: {
++		args: { names: 'names' },
++		call: function(req) {
++			let names = filter(split(lc(trim(req.args?.names || 'example.com example.org example.net')), /[ \t,]+/),
++				(n) => length(n) && length(n) <= 253 && match(n, /^[a-z0-9_-]+(\.[a-z0-9_-]+)+$/));
++			if (!length(names) || length(names) > 10)
++				return { result: false, error: 'bad names' };
++
++			let conf = null;
++			try {
++				conf = json(readfile(`${RUN_DIR}/sing-box-c.json`) || 'null');
++			} catch (e) {
++				conf = null;
++			}
++			if (!conf?.dns?.servers)
++				return { result: false, error: 'not running' };
++
++			const lock = `${RUN_DIR}/node-test.lock`;
++			if (system(`mkdir ${lock} 2>/dev/null`) !== 0) {
++				if (time() - (stat(lock)?.mtime || 0) < 60)
++					return { result: false, error: 'busy' };
++				system(`rm -rf ${lock}; mkdir ${lock}`);
++			}
++
++			const uci = cursor();
++			uci.load('homeproxy');
++			/* the servers to test: those that ask a DNS server over the net */
++			let servers = [], seen = {};
++			for (let sv in conf.dns.servers) {
++				if (!(sv.type in [ 'udp', 'tcp', 'tls', 'https', 'quic', 'h3' ]) || sv.tag === 'dnsmasq-lan')
++					continue;
++				/* the same server under other names: one test, all names */
++				const key = sprintf('%J', { ...sv, tag: null });
++				const m = match(sv.tag, /^cfg-(.+)-dns$/);
++				const label = m ? (uci.get('homeproxy', m[1], 'label') || m[1]) : sv.tag;
++				if (seen[key] != null) {
++					push(servers[seen[key]].also, label);
++					continue;
++				}
++				seen[key] = length(servers);
++				push(servers, {
++					tag: sv.tag,
++					label: label,
++					also: [],
++					type: sv.type,
++					server: sv.server + (sv.server_port ? ':' + sv.server_port : '')
++				});
++			}
++			if (!length(servers)) {
++				system(`rm -rf ${lock}`);
++				return { result: false, error: 'no servers' };
++			}
++
++			let port = 5346;
++			while (port < 5400 && port_busy(port))
++				port++;
++			const log = `${lock}/sing-box.log`;
++			const test = {
++				log: { level: 'debug', output: log, timestamp: false },
++				dns: {
++					servers: conf.dns.servers,
++					rules: map(servers, (sv, i) => ({ inbound: [ `dns-test-${i}` ], action: 'route', server: sv.tag })),
++					final: servers[0].tag,
++					disable_cache: true
++				},
++				inbounds: map(servers, (sv, i) => ({
++					type: 'direct', tag: `dns-test-${i}`, network: 'udp', listen: '127.0.0.1', listen_port: port + i
++				})),
++				endpoints: conf.endpoints,
++				outbounds: conf.outbounds,
++				route: {
++					rules: [ { inbound: map(servers, (sv, i) => `dns-test-${i}`), action: 'hijack-dns' } ],
++					final: 'direct-out'
++				}
++			};
++			for (let k in [ 'default_domain_resolver', 'default_interface', 'auto_detect_interface', 'default_mark' ])
++				if (conf.route?.[k] != null)
++					test.route[k] = conf.route[k];
++			if (conf.endpoints == null)
++				delete test.endpoints;
++			writefile(`${lock}/test.json`, sprintf('%J\n', test));
++			system(`sh ${HP_DIR}/scripts/dns_test.sh ${lock}/test.json ${port} ${length(servers)} ` +
++				join(' ', map(names, shellquote)));
++
++			/* [id time] inbound/direct[dns-test-N]: inbound packet connection ...
++			 * [id time] dns: exchanged <name> <rcode> <ttl> / exchange failed */
++			let conn = {}, res = map(servers, () => ({ times: [], failed: 0 }));
++			for (let l in split(readfile(log) || '', '\n')) {
++				l = replace(l, /\x1b\[[0-9;]*m/g, '');
++				const m = match(l, /\[([0-9]+) ([0-9.]+)(ms|s)\] (.*)$/);
++				if (!m)
++					continue;
++				const c = match(m[4], /^inbound\/direct\[dns-test-([0-9]+)\]: inbound/);
++				if (c) {
++					conn[m[1]] = int(c[1]);
++					continue;
++				}
++				const i = conn[m[1]];
++				if (i == null)
++					continue;
++				const ms = (m[3] === 's') ? +m[2] * 1000 : +m[2];
++				/* "exchanged <name> <rcode> <ttl>" (debug); the info line
++				 * with the answer follows it */
++				if (match(m[4], /^dns: exchanged [^ ]+ [A-Z]+ [0-9]+$/))
++					push(res[i].times, ms);
++				else if (match(m[4], /^dns: exchange failed /))
++					res[i].failed++;
++			}
++			system(`rm -rf ${lock}`);
++
++			for (let i, sv in servers) {
++				const t = res[i].times;
++				sv.ok = length(t);
++				sv.failed = res[i].failed;
++				if (length(t)) {
++					let sum = 0;
++					for (let x in t)
++						sum += x;
++					sv.avg = int(sum / length(t) + 0.5);
++					sv.min = int(min(...t) + 0.5);
++					sv.max = int(max(...t) + 0.5);
++				}
++			}
++			return { result: true, names: names, servers: servers };
++		}
++	},
++
+ 	adguard_status: {
+ 		call: function() {
+ 			const uci = cursor();

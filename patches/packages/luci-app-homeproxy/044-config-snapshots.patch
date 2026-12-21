@@ -1,0 +1,428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 15:38:47 +0000
+Subject: [PATCH] feat: snapshots of the settings
+Requires: 008-check-config-before-stop 018-cache-persist 028-dns-journal
+
+Snapshots of /etc/config/homeproxy in /etc/homeproxy/snapshots (flash,
+kept over a sysupgrade), "<epoch>-<label>.conf": after every start with
+settings sing-box took (config.snapshots, off by default), on demand and
+before a restore; the settings as in the newest snapshot make none, the
+newest config.snapshots_keep (10, 1..50) are kept. The init script takes
+them (extra command "snapshot"); the status page lists them and puts one
+back (the settings as they are first become a snapshot, LuCI changes not
+applied are dropped, HomeProxy reloads) or deletes it. The two options
+are written with a cursor of their own, so changes staged in LuCI are not
+committed with them and HomeProxy does not reload. Rule set files and
+certificates are not in a snapshot.
+
+Checked: busybox ash, off/on, the same settings twice, keep 3 of 5, a bad
+keep; rpcd list, take, restore (before-restore taken, staged changes
+removed), delete, a bad id, settings; the page in Chromium.
+---
+ Makefile                                      |  1 +
+ .../resources/view/homeproxy/status.js        | 99 +++++++++++++++++++
+ po/ru/homeproxy.po                            | 87 ++++++++++++++++
+ root/etc/init.d/homeproxy                     | 41 ++++++++
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 91 ++++++++++++++++-
+ 5 files changed, 318 insertions(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 0958f64..cad02e4 100644
+--- a/Makefile
++++ b/Makefile
+@@ -19,6 +19,7 @@ define Package/luci-app-homeproxy/conffiles
+ /etc/homeproxy/certs/
+ /etc/homeproxy/ruleset/
+ /etc/homeproxy/cache.db
++/etc/homeproxy/snapshots/
+ /etc/homeproxy/resources/direct_list.txt
+ /etc/homeproxy/resources/proxy_list.txt
+ endef
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 5c80d84..a85bf38 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -704,6 +704,102 @@ function getDnsJournal() {
+ 	]);
+ }
+ 
++/* Snapshots of the settings (/etc/config/homeproxy): the init script takes
++ * one after a start, on demand and before a snapshot is put back */
++function getSnapshots() {
++	const callList = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_list', expect: { '': {} } });
++	const callSettings = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_settings', params: ['enabled', 'keep'], expect: { '': {} } });
++	const callTake = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_take', expect: { '': {} } });
++	const callDelete = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_delete', params: ['id'], expect: { '': {} } });
++	const callRestore = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_restore', params: ['id'], expect: { '': {} } });
++
++	const labels = {
++		'auto': _('after a start'),
++		'manual': _('by hand'),
++		'before-restore': _('before a restore')
++	};
++	const enabled_el = E('input', { 'type': 'checkbox' });
++	const keep_el = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'style': 'width: 5em;', 'min': '1', 'max': '50' });
++	const table_el = E('table', { 'class': 'table' });
++	const map_el = E('div', { 'class': 'cbi-map' });
++
++	const fill = (st) => {
++		if (!st || !st.items)
++			return;
++		enabled_el.checked = !!st.enabled;
++		keep_el.value = st.keep || 10;
++		const td = (c) => E('td', { 'class': 'td' }, c);
++		const rows = st.items.map((i) => E('tr', { 'class': 'tr' }, [
++			td(new Date(i.time * 1000).toLocaleString()),
++			td(labels[i.label] || i.label),
++			td('%1024mB'.format(i.size || 0)),
++			td(i.current ? E('strong', {}, _('as now')) : ''),
++			td([
++				E('button', {
++					'class': 'btn cbi-button cbi-button-apply',
++					'disabled': i.current ? true : null,
++					'click': ui.createHandlerFn(this, () => {
++						if (!confirm(_('Put back the settings of %s? The settings as they are now are kept as a snapshot first, HomeProxy reloads.').format(new Date(i.time * 1000).toLocaleString())))
++							return;
++						return L.resolveDefault(callRestore(i.id), {}).then((r) => {
++							if (r.result) {
++								ui.addNotification(null, E('p', _('The settings are put back, HomeProxy reloads. Reload this page to see them in the forms.')), 'info');
++								fill(r);
++							} else
++								ui.addNotification(null, E('p', _('Unknown error: %s').format(r.error || '')));
++						});
++					})
++				}, [ _('Restore') ]),
++				' ',
++				E('button', {
++					'class': 'btn cbi-button cbi-button-remove',
++					'click': ui.createHandlerFn(this, () => L.resolveDefault(callDelete(i.id), {}).then(fill))
++				}, [ _('Delete') ])
++			])
++		]));
++		dom.content(table_el, [ titles, ...(rows.length ? rows :
++			[ E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': 5 }, E('em', {}, _('No snapshots yet.')))) ]) ]);
++	};
++
++	const titles = E('tr', { 'class': 'tr table-titles' }, [
++		E('th', { 'class': 'th' }, _('Time')),
++		E('th', { 'class': 'th' }, _('Taken')),
++		E('th', { 'class': 'th' }, _('Size')),
++		E('th', { 'class': 'th' }, ''),
++		E('th', { 'class': 'th' }, '')
++	]);
++	dom.content(table_el, [ titles, E('tr', { 'class': 'tr placeholder' },
++		E('td', { 'class': 'td', 'colspan': 5 }, E('em', {}, _('Collecting data...')))) ]);
++
++	dom.content(map_el, [
++		E('h3', { 'name': 'content' }, _('Snapshots of the settings')),
++		E('div', { 'class': 'cbi-section' }, [
++			E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap; gap: 4px;' }, [
++				E('label', {}, [ enabled_el, ' ', _('After a start') ]),
++				E('span', { 'style': 'margin-left: 1em;' }, _('Keep')),
++				keep_el,
++				E('button', {
++					'class': 'btn cbi-button cbi-button-save',
++					'click': ui.createHandlerFn(this, () => L.resolveDefault(callSettings(enabled_el.checked, parseInt(keep_el.value) || 10), {}).then((r) => {
++						if (r.result)
++							fill(r);
++						else
++							ui.addNotification(null, E('p', _('Expecting: %s').format(_('1 to 50 snapshots'))));
++					}))
++				}, [ _('Save') ]),
++				E('button', {
++					'class': 'btn cbi-button cbi-button-action',
++					'click': ui.createHandlerFn(this, () => L.resolveDefault(callTake(), {}).then(fill))
++				}, [ _('Take a snapshot now') ])
++			]),
++			E('small', {}, _('A copy of /etc/config/homeproxy on flash, kept over a sysupgrade: after every start with settings sing-box took (with "After a start"), on the button and before a restore; settings as in the newest snapshot make none. Rule set files and certificates are not in it. Restore puts the settings back and reloads HomeProxy; changes not applied in LuCI are dropped.')),
++			table_el
++		])
++	]);
++	L.resolveDefault(callList(), {}).then(fill);
++	return map_el;
++}
++
+ return view.extend({
+ 	render() {
+ 		let m, s, o;
+@@ -765,6 +861,9 @@ return view.extend({
+ 		o = s.option(form.DummyValue, '_dns_journal');
+ 		o.render = L.bind(getDnsJournal, this);
+ 
++		o = s.option(form.DummyValue, '_snapshots');
++		o.render = L.bind(getSnapshots, this);
++
+ 		o = s.option(form.DummyValue, '_homeproxy_logview');
+ 		o.render = L.bind(getRuntimeLog, this, o, _('HomeProxy'));
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 89ba30a..ddc0259 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4095,3 +4095,90 @@ msgstr "имени, распознанного в трафике"
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "the protocol of the traffic"
+ msgstr "протокола трафика"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "1 to 50 snapshots"
++msgstr "от 1 до 50 снимков"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"A copy of /etc/config/homeproxy on flash, kept over a sysupgrade: after "
++"every start with settings sing-box took (with \"After a start\"), on the "
++"button and before a restore; settings as in the newest snapshot make none. "
++"Rule set files and certificates are not in it. Restore puts the settings "
++"back and reloads HomeProxy; changes not applied in LuCI are dropped."
++msgstr ""
++"Копия /etc/config/homeproxy во флеш-памяти, сохраняется при обновлении "
++"прошивки: после каждого запуска с настройками, которые принял sing-box (если "
++"включено «После запуска»), по кнопке и перед восстановлением; настройки как "
++"в последнем снимке нового снимка не дают. Файлов наборов правил и "
++"сертификатов в нём нет. «Восстановить» возвращает настройки и перезагружает "
++"HomeProxy; не применённые в LuCI изменения отбрасываются."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "After a start"
++msgstr "После запуска"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Delete"
++msgstr "Удалить"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Keep"
++msgstr "Хранить"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No snapshots yet."
++msgstr "Снимков пока нет."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"Put back the settings of %s? The settings as they are now are kept as a "
++"snapshot first, HomeProxy reloads."
++msgstr ""
++"Вернуть настройки от %s? Текущие настройки сначала сохранятся снимком, "
++"HomeProxy перезагрузится."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Restore"
++msgstr "Восстановить"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Size"
++msgstr "Размер"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Snapshots of the settings"
++msgstr "Снимки настроек"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Take a snapshot now"
++msgstr "Сделать снимок сейчас"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Taken"
++msgstr "Когда снят"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"The settings are put back, HomeProxy reloads. Reload this page to see them "
++"in the forms."
++msgstr ""
++"Настройки возвращены, HomeProxy перезагружается. Обновите страницу, чтобы "
++"увидеть их в формах."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "after a start"
++msgstr "после запуска"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "as now"
++msgstr "как сейчас"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "before a restore"
++msgstr "перед восстановлением"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "by hand"
++msgstr "вручную"
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index dd5bfbf..6fbb6c2 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -357,6 +357,9 @@ start_service() {
+ 	fi
+ 
+ 	log "sing-box $(sing-box version -n) started."
++
++	# The configuration sing-box has just taken: a snapshot of the settings
++	snapshot_take "auto"
+ }
+ 
+ stop_service() {
+@@ -564,6 +567,44 @@ check_new_config() {
+ 	return "$ret"
+ }
+ 
++# Snapshots of the settings (/etc/config/homeproxy) in $SNAPSHOT_DIR, named
++# "<epoch>-<label>.conf": "auto" after a start with settings sing-box took
++# (config.snapshots), "manual" on demand and "before-restore" before a
++# snapshot is put back (rpcd snapshot_restore), whatever config.snapshots
++# says. The settings as the newest snapshot make none; the newest
++# config.snapshots_keep (10) are kept. On flash, kept over a sysupgrade.
++SNAPSHOT_DIR="$HP_DIR/snapshots"
++
++snapshot_take() {
++	local label="$1" enabled keep newest
++
++	config_load "$CONF"
++	config_get_bool enabled "config" "snapshots" "0"
++	[ "$label" != "auto" ] || [ "$enabled" = "1" ] || return 0
++	config_get keep "config" "snapshots_keep" "10"
++	case "$keep" in
++	""|*[!0-9]*) keep="10" ;;
++	esac
++	[ "$keep" -ge 1 ] || keep="1"
++	[ "$keep" -le 50 ] || keep="50"
++
++	mkdir -p "$SNAPSHOT_DIR" || return 1
++	newest="$(ls -1 "$SNAPSHOT_DIR"/*.conf 2>"/dev/null" | sort | tail -n 1)"
++	[ -n "$newest" ] && cmp -s "$newest" "/etc/config/$CONF" && return 0
++	cp "/etc/config/$CONF" "$SNAPSHOT_DIR/$(date +%s)-$label.conf" || return 1
++
++	ls -1 "$SNAPSHOT_DIR"/*.conf 2>"/dev/null" | sort -r | sed -n "$((keep + 1)),\$p" | \
++		while read -r newest; do rm -f "$newest"; done
++}
++
++extra_command "snapshot" "Save a snapshot of the settings: snapshot [auto|manual|before-restore]"
++snapshot() {
++	case "$1" in
++	auto|before-restore) snapshot_take "$1" ;;
++	*) snapshot_take "manual" ;;
++	esac
++}
++
+ # Generates and checks the configuration as reload and restart do, nothing is
+ # stopped. update_subscriptions.uc runs it before applying updated nodes.
+ extra_command "check_config" "Generate and check the configuration, the running service is kept"
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 61cb430..3ce88b8 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -7,7 +7,7 @@
+ 
+ 'use strict';
+ 
+-import { access, error, lstat, popen, readfile, stat, unlink, writefile } from 'fs';
++import { access, error, lsdir, lstat, popen, readfile, stat, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+ import { adguard_find, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
+ 
+@@ -378,6 +378,35 @@ function group_now(conf, tag) {
+ 	return res;
+ }
+ 
++/* Snapshots of the settings: the init script takes them ("snapshot"), here
++ * they are listed, put back and deleted. config.snapshots and
++ * config.snapshots_keep are written with a cursor of its own: changes
++ * staged in LuCI are not committed with them, and homeproxy is not reloaded. */
++const SNAPSHOT_DIR = `${HP_DIR}/snapshots`;
++
++function snapshot_path(id) {
++	return match(id || '', /^[0-9]+-(auto|manual|before-restore)$/) ? `${SNAPSHOT_DIR}/${id}.conf` : null;
++}
++
++function snapshots_state() {
++	const uci = cursor('/etc/config', `${RUN_DIR}/uci-snapshot`);
++	uci.load('homeproxy');
++	const cur = readfile('/etc/config/homeproxy');
++	let items = [];
++	for (let f in sort(lsdir(SNAPSHOT_DIR) || [], (a, b) => (a < b) ? 1 : ((a > b) ? -1 : 0))) {
++		const m = match(f, /^(([0-9]+)-(auto|manual|before-restore))\.conf$/);
++		if (!m)
++			continue;
++		const path = `${SNAPSHOT_DIR}/${f}`;
++		push(items, { id: m[1], time: int(m[2]), label: m[3], size: stat(path)?.size, current: readfile(path) === cur });
++	}
++	return {
++		enabled: uci.get('homeproxy', 'config', 'snapshots') === '1',
++		keep: int(uci.get('homeproxy', 'config', 'snapshots_keep') || '10') || 10,
++		items: items
++	};
++}
++
+ const methods = {
+ 	acllist_read: {
+ 		args: { type: 'type' },
+@@ -805,6 +834,66 @@ const methods = {
+ 		}
+ 	},
+ 
++	snapshot_list: {
++		call: function() {
++			return snapshots_state();
++		}
++	},
++
++	snapshot_settings: {
++		args: { enabled: false, keep: 0 },
++		call: function(req) {
++			const keep = int(req.args?.keep || 10);
++			if (keep < 1 || keep > 50)
++				return { result: false, error: 'bad keep' };
++			system(`mkdir -p ${RUN_DIR}/uci-snapshot`);
++			const uci = cursor('/etc/config', `${RUN_DIR}/uci-snapshot`);
++			uci.load('homeproxy');
++			uci.set('homeproxy', 'config', 'snapshots', req.args?.enabled ? '1' : '0');
++			uci.set('homeproxy', 'config', 'snapshots_keep', `${keep}`);
++			uci.commit('homeproxy');
++			return { result: true, ...snapshots_state() };
++		}
++	},
++
++	snapshot_take: {
++		call: function() {
++			system('/etc/init.d/homeproxy snapshot manual >/dev/null 2>&1');
++			return { result: true, ...snapshots_state() };
++		}
++	},
++
++	snapshot_delete: {
++		args: { id: 'id' },
++		call: function(req) {
++			const path = snapshot_path(req.args?.id);
++			if (!path || !stat(path))
++				return { result: false, error: 'no snapshot' };
++			unlink(path);
++			return { result: true, ...snapshots_state() };
++		}
++	},
++
++	snapshot_restore: {
++		args: { id: 'id' },
++		call: function(req) {
++			const id = req.args?.id;
++			const path = snapshot_path(id);
++			const content = path ? readfile(path) : null;
++			if (!content)
++				return { result: false, error: 'no snapshot' };
++			/* the settings as they are now: a snapshot first */
++			system('/etc/init.d/homeproxy snapshot before-restore >/dev/null 2>&1');
++			if (!writefile('/etc/config/homeproxy', content))
++				return { result: false, error: 'write failed' };
++			/* changes staged in LuCI were made on the settings before */
++			unlink('/tmp/.uci/homeproxy');
++			system(`echo "$(date '+%Y-%m-%d %H:%M:%S') [DAEMON] Settings restored from the snapshot ${id}." >> ${RUN_DIR}/homeproxy.log`);
++			system('/etc/init.d/homeproxy reload >/dev/null 2>&1 &');
++			return { result: true, ...snapshots_state() };
++		}
++	},
++
+ 	adguard_status: {
+ 		call: function() {
+ 			const uci = cursor();

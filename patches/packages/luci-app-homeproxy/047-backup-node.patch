@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 15:50:14 +0000
+Subject: [PATCH] feat(client): backup node, Direct in Fallback groups
+Requires: 025-fallback-group
+
+"Backup node" of the main node (config.main_backup_node, other modes
+than custom routing) and of a routing node with one node (backup_node):
+another node or Direct. The node then becomes a Fallback group (025) of
+the two: while the node fails the traffic goes through the backup one,
+and back when it works again; with Direct it goes out without a proxy
+meanwhile. "Skip a failed node for" applies. The Fallback lists of 025
+can have Direct too. A backup node that is gone is left out with a line
+in the log. Without the options the configuration is as before.
+
+Checked: the generator with a backup node, Direct, the same node, a node
+that is gone, Direct in both Fallback lists, on sing-box 1.14.10,
+1.14.9-extended-2.7.5 and 1.13.21 (sing-box check); a group of a dead
+node and Direct passes traffic on extended (fallback) and on 1.14.10
+(the URLTest group of 025).
+---
+ .../resources/view/homeproxy/client.js        | 33 ++++++++++++
+ po/ru/homeproxy.po                            | 18 +++++++
+ root/etc/homeproxy/scripts/generate_client.uc | 50 +++++++++++++++++--
+ 3 files changed, 97 insertions(+), 4 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 00948e8..4f718c0 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -260,11 +260,27 @@ return view.extend({
+ 		o.depends({'routing_mode': 'custom', '!reverse': true});
+ 		o.rmempty = false;
+ 
++		/* A backup node: a Fallback group of the main node and this one */
++		let backup_help = _('While the node fails, its traffic goes through the backup node, and back as soon as the node works again (a Fallback group of the two). Direct: meanwhile the traffic goes out without a proxy.');
++		o = s.taboption('routing', form.ListValue, 'main_backup_node', _('Backup node'),
++			backup_help + '<br/>' + fallback_help);
++		o.value('', _('None'));
++		o.value('direct-out', _('Direct'));
++		for (let i in proxy_nodes)
++			o.value(i, proxy_nodes[i]);
++		o.depends({'routing_mode': /^((?!custom).)+$/, 'main_node': /^(?!(nil|urltest|fallback)$)/});
++		o.validate = function(section_id, value) {
++			if (value && value === this.section.formvalue(section_id, 'main_node'))
++				return _('Expecting: %s').format(_('another node'));
++			return true;
++		}
++
+ 		o = s.taboption('routing', hp.CBIStaticList, 'main_fallback_nodes', _('Fallback nodes'),
+ 			_('Nodes in order of priority: the first one that connects is used.') + '<br/>' +
+ 			_('URLTest: the URLTest group of the nodes below, e.g. as the last item.') + '<br/>' +
+ 			fallback_help);
+ 		o.value('urltest', _('URLTest'));
++		o.value('direct-out', _('Direct'));
+ 		for (let i in proxy_nodes)
+ 			o.value(i, proxy_nodes[i]);
+ 		o.depends('main_node', 'fallback');
+@@ -282,6 +298,7 @@ return view.extend({
+ 		o.datatype = 'uinteger';
+ 		o.placeholder = '60';
+ 		o.depends('main_node', 'fallback');
++		o.depends({'routing_mode': /^((?!custom).)+$/, 'main_node': /^(?!(nil|urltest|fallback)$)/, 'main_backup_node': /.+/});
+ 
+ 		o = s.taboption('routing', hp.CBIStaticList, 'main_urltest_nodes', _('URLTest nodes'),
+ 			_('List of nodes to test.'));
+@@ -772,6 +789,7 @@ return view.extend({
+ 			delete this.keylist;
+ 			delete this.vallist;
+ 
++			this.value('direct-out', _('Direct'));
+ 			uci.sections(data[0], 'routing_node', (res) => {
+ 				if (res['.name'] !== section_id && res.enabled === '1')
+ 					this.value(res['.name'], String.format('[%s] %s', _('Routing node'), res.label || res['.name']));
+@@ -793,11 +811,26 @@ return view.extend({
+ 		}
+ 		so.modalonly = true;
+ 
++		so = ss.option(form.ListValue, 'backup_node', _('Backup node'),
++			backup_help + '<br/>' + fallback_help);
++		so.value('', _('None'));
++		so.value('direct-out', _('Direct'));
++		for (let i in proxy_nodes)
++			so.value(i, proxy_nodes[i]);
++		so.depends('node', /^(?!(urltest|fallback)$)/);
++		so.validate = function(section_id, value) {
++			if (value && value === this.section.formvalue(section_id, 'node'))
++				return _('Expecting: %s').format(_('another node'));
++			return true;
++		}
++		so.modalonly = true;
++
+ 		so = ss.option(form.Value, 'fallback_blacklist_timeout', _('Skip a failed node for'),
+ 			_('In seconds. During this time the node is tried only when the next ones fail too.'));
+ 		so.datatype = 'uinteger';
+ 		so.placeholder = '60';
+ 		so.depends('node', 'fallback');
++		so.depends({'node': /^(?!(urltest|fallback)$)/, 'backup_node': /.+/});
+ 		so.modalonly = true;
+ 		/* Routing nodes end */
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index f2ba7d7..0445621 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4304,3 +4304,21 @@ msgstr "отказ"
+ #: htdocs/luci-static/resources/view/homeproxy/node.js
+ msgid "timeout"
+ msgstr "нет ответа"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Backup node"
++msgstr "Резервный узел"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"While the node fails, its traffic goes through the backup node, and back as "
++"soon as the node works again (a Fallback group of the two). Direct: "
++"meanwhile the traffic goes out without a proxy."
++msgstr ""
++"Пока узел не работает, его трафик идёт через резервный узел, а когда узел "
++"снова работает — возвращается на него (группа Fallback из двух). «Напрямую»: "
++"на это время трафик идёт без прокси."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "another node"
++msgstr "другой узел"
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 2ab12a5..ebbd5b5 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -424,6 +424,23 @@ function generate_outbound(node) {
+ 	return outbound;
+ }
+ 
++/* Backup node of a node (config.main_backup_node, the backup_node of a
++ * routing node): a node or direct-out, used while the node fails (a
++ * Fallback group of the two). null when none, the same node or no node. */
++let backup_warned = {};
++function backup_of(section, node) {
++	const b = uci.get(uciconfig, section, (section === ucimain) ? 'main_backup_node' : 'backup_node');
++	if (isEmpty(b) || b === node)
++		return null;
++	if (b === 'direct-out' || uci.get(uciconfig, b) === ucinode)
++		return b;
++	if (!backup_warned[section]) {
++		backup_warned[section] = true;
++		foreign_warn(`Backup node "${b}" of ${section}`, 'no such node, left out');
++	}
++	return null;
++}
++
+ function get_outbound(cfg) {
+ 	if (isEmpty(cfg))
+ 		return null;
+@@ -452,7 +469,7 @@ function get_outbound(cfg) {
+ 			const node = uci.get(uciconfig, cfg, 'node');
+ 			if (isEmpty(node))
+ 				die(sprintf("%s's node is missing, please check your configuration.", cfg));
+-			else if (node === 'urltest' || node === 'fallback')
++			else if (node === 'urltest' || node === 'fallback' || backup_of(cfg, node))
+ 				return 'cfg-' + cfg + '-out';
+ 			else
+ 				return 'cfg-' + node + '-out';
+@@ -1434,6 +1451,8 @@ if (!isEmpty(main_node)) {
+ 				});
+ 				push(members, 'main-urltest-out');
+ 				urltest_nodes = [...urltest_nodes, ...filter(main_urltest_nodes, (l) => !~index(urltest_nodes, l))];
++			} else if (k === 'direct-out') {
++				push(members, k);
+ 			} else if (length(existing_nodes([k], 'Main Fallback'))) {
+ 				push(members, `cfg-${k}-out`);
+ 				if (!~index(urltest_nodes, k))
+@@ -1456,14 +1475,24 @@ if (!isEmpty(main_node)) {
+ 		urltest_nodes = main_urltest_nodes;
+ 	} else {
+ 		const main_node_cfg = uci.get_all(uciconfig, main_node) || {};
++		/* A backup node: main-out is a Fallback group of the main node
++		 * (main-primary-out) and the backup one */
++		const backup = (main_node_cfg['.type'] === 'node') ? backup_of(ucimain, main_node) : null;
++		const main_tag = backup ? 'main-primary-out' : 'main-out';
+ 		if (main_node_cfg['.type'] !== 'node') {
+ 			missing_outbound('main-out', main_node, 'Main node');
+ 		} else if (main_node_cfg.type === 'wireguard') {
+ 			push(config.endpoints, generate_endpoint(main_node_cfg));
+-			config.endpoints[length(config.endpoints)-1].tag = 'main-out';
++			config.endpoints[length(config.endpoints)-1].tag = main_tag;
+ 		} else {
+ 			push(config.outbounds, generate_outbound(main_node_cfg));
+-			config.outbounds[length(config.outbounds)-1].tag = 'main-out';
++			config.outbounds[length(config.outbounds)-1].tag = main_tag;
++		}
++		if (backup) {
++			if (backup !== 'direct-out' && !~index(urltest_nodes, backup))
++				push(urltest_nodes, backup);
++			fallback_outbound('main-out', [ main_tag, (backup === 'direct-out') ? backup : `cfg-${backup}-out` ],
++				'Main node with backup', strToTime(uci.get(uciconfig, ucimain, 'main_fallback_blacklist_timeout')));
+ 		}
+ 	}
+ 
+@@ -1527,7 +1556,9 @@ if (!isEmpty(main_node)) {
+ 			let members = [];
+ 			for (let k in cfg.fallback_nodes || []) {
+ 				const k_type = uci.get(uciconfig, k);
+-				if (k_type === ucinode) {
++				if (k === 'direct-out')
++					push(members, k);
++				else if (k_type === ucinode) {
+ 					push(members, `cfg-${k}-out`);
+ 					if (!~index(urltest_nodes, k))
+ 						push(urltest_nodes, k);
+@@ -1564,6 +1595,17 @@ if (!isEmpty(main_node)) {
+ 					};
+ 			}
+ 			push(routing_nodes, cfg.node);
++
++			/* A backup node: the routing node is a Fallback group of its
++			 * node and the backup one */
++			const backup = (outbound['.type'] === 'node') ? backup_of(cfg['.name'], cfg.node) : null;
++			if (backup) {
++				if (backup !== 'direct-out' && !~index(urltest_nodes, backup))
++					push(urltest_nodes, backup);
++				fallback_outbound('cfg-' + cfg['.name'] + '-out',
++					[ 'cfg-' + cfg.node + '-out', (backup === 'direct-out') ? backup : `cfg-${backup}-out` ],
++					`Routing node "${cfg.label || cfg['.name']}" with backup`, strToTime(cfg.fallback_blacklist_timeout));
++			}
+ 		}
+ 	});
+ 

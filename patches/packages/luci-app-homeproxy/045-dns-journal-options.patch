@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 15:40:47 +0000
+Subject: [PATCH] feat: DNS journal size, clients left out, periods of the statistics
+Requires: 032-dns-check-journal-stats 033-source-ip-client-hints
+
+"Size of the DNS journal" (dns.journal_size, 100..10000, 1000 as
+before): how many queries the journal keeps. "Clients left out of the
+journal" (dns.journal_exclude, addresses with the client hints of 033,
+127.0.0.1 is the router): their queries are not written, the DNS rules
+work for them as before; an IPv4-mapped address counts as IPv4. The
+statistics have a period: all the journal has (as before), the last
+hour, 24 hours or 7 days, with the number of queries in it and the time
+of the oldest one the journal has.
+
+Checked: dns_journal.uc on 750 queries of five clients, size 100,
+three addresses left out (one as ::ffff:); the generator with a size out
+of range (1000 and a line in the log); the form and the periods in
+Chromium.
+---
+ .../resources/view/homeproxy/client.js        | 13 +++++
+ .../resources/view/homeproxy/status.js        | 20 ++++++-
+ po/ru/homeproxy.po                            | 52 +++++++++++++++++++
+ root/etc/homeproxy/scripts/dns_journal.uc     | 18 +++++--
+ root/etc/homeproxy/scripts/generate_client.uc | 18 ++++++-
+ 5 files changed, 114 insertions(+), 7 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index e1f9ff7..00948e8 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1280,6 +1280,19 @@ return view.extend({
+ 			return this.super('load', section_id);
+ 		}
+ 		so.depends('journal', '1');
++
++		so = ss.option(form.Value, 'journal_size', _('Size of the DNS journal'),
++			_('How many queries the journal keeps (in RAM, about 150 bytes each). The statistics take the queries the journal has. The page Service Status reads the whole journal every few seconds: a big one makes it slower.'));
++		so.datatype = 'range(100, 10000)';
++		so.placeholder = '1000';
++		so.depends('journal', '1');
++
++		so = ss.option(form.DynamicList, 'journal_exclude', _('Clients left out of the journal'),
++			_('The queries of these addresses are not written to the journal and are not in the statistics; the DNS rules work for them as before. 127.0.0.1 and ::1: the router itself.'));
++		so.datatype = 'or(ip4addr("nomask"), ip6addr("nomask"))';
++		so.value('127.0.0.1', _('this router'));
++		addHostHints(so, hosts);
++		so.depends('journal', '1');
+ 		/* DNS settings end */
+ 
+ 		/* DNS servers start */
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index a85bf38..bef8a30 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -508,6 +508,13 @@ function getDnsJournal() {
+ 	});
+ 	const blocked_el = E('input', { 'type': 'checkbox' });
+ 	const stats_el = E('input', { 'type': 'checkbox' });
++	/* the period of the statistics, in seconds (0: all the journal has) */
++	const period_el = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto; margin-left: 4px;' }, [
++		E('option', { 'value': '0' }, _('all the journal keeps')),
++		E('option', { 'value': '3600' }, _('last hour')),
++		E('option', { 'value': '86400' }, _('last 24 hours')),
++		E('option', { 'value': '604800' }, _('last 7 days'))
++	]);
+ 	const stats_div = E('div', { 'style': 'align-items: flex-start; display: flex; flex-wrap: wrap; gap: 1em; margin-bottom: 1em;' });
+ 	const table = E('table', { 'class': 'table' });
+ 	const counts_el = E('span', { 'style': 'margin-left: 8px; font-weight: normal; font-size: smaller;' });
+@@ -558,9 +565,12 @@ function getDnsJournal() {
+ 			dom.content(stats_div, []);
+ 			return;
+ 		}
++		const period = parseInt(period_el.value) || 0;
++		const since = period ? Date.now() / 1000 - period : 0;
++		const in_period = entries.filter((e) => e.time >= since);
+ 		const top = (key, pick) => {
+ 			let c = {};
+-			for (let e of entries)
++			for (let e of in_period)
+ 				if (!pick || pick(e))
+ 					c[key(e)] = (c[key(e)] || 0) + 1;
+ 			return Object.entries(c).sort((a, b) => b[1] - a[1]).slice(0, 10);
+@@ -573,7 +583,13 @@ function getDnsJournal() {
+ 			...(rows.length ? rows.map((r) => E('tr', { 'class': 'tr' }, [ cell(r[0]), E('td', { 'class': 'td' }, r[1]) ])) :
+ 				[ E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': 2 }, _('No queries.'))) ])
+ 		]);
++		/* the journal keeps the last queries: the oldest one it has */
++		const oldest = entries.length ? entries[0].time : null;
+ 		dom.content(stats_div, [
++			E('div', { 'style': 'flex-basis: 100%;' }, E('small', {}, [
++				_('%d queries in the period, %d blocked.').format(in_period.length, in_period.filter((e) => e.result === 'blocked').length),
++				oldest ? ' ' + _('The journal has queries since %s.').format(when(oldest)) : ''
++			])),
+ 			tableOf(_('Blocked domains'), top((e) => e.domain, (e) => e.result === 'blocked'), (d) => domainCell(d)),
+ 			tableOf(_('Domains'), top((e) => e.domain), (d) => domainCell(d)),
+ 			tableOf(_('Clients'), top((e) => e.client), (c) => E('td', { 'class': 'td' }, clientName(c)))
+@@ -637,6 +653,7 @@ function getDnsJournal() {
+ 	filter_el.addEventListener('input', draw);
+ 	blocked_el.addEventListener('change', draw);
+ 	stats_el.addEventListener('change', draw);
++	period_el.addEventListener('change', drawStats);
+ 	/* new rows move the others down: no refresh under the pointer */
+ 	table.addEventListener('mouseenter', () => {
+ 		paused = true;
+@@ -685,6 +702,7 @@ function getDnsJournal() {
+ 			filter_el,
+ 			E('label', { 'style': 'margin-left: 8px;' }, [ blocked_el, ' ', _('Blocked only') ]),
+ 			E('label', { 'style': 'margin-left: 8px;' }, [ stats_el, ' ', _('Statistics') ]),
++			period_el,
+ 			E('button', {
+ 				'class': 'btn cbi-button cbi-button-action',
+ 				'style': 'margin-left: 4px;',
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index ddc0259..97e6900 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4182,3 +4182,55 @@ msgstr "перед восстановлением"
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "by hand"
+ msgstr "вручную"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%d queries in the period, %d blocked."
++msgstr "За период %d запросов, заблокировано %d."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Clients left out of the journal"
++msgstr "Клиенты вне журнала"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"How many queries the journal keeps (in RAM, about 150 bytes each). The "
++"statistics take the queries the journal has. The page Service Status reads "
++"the whole journal every few seconds: a big one makes it slower."
++msgstr ""
++"Сколько запросов хранит журнал (в оперативной памяти, около 150 байт на "
++"запрос). Статистика строится по запросам из журнала. Страница «Состояние "
++"службы» читает весь журнал каждые несколько секунд: большой журнал её "
++"замедляет."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Size of the DNS journal"
++msgstr "Размер журнала DNS"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The journal has queries since %s."
++msgstr "В журнале есть запросы с %s."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"The queries of these addresses are not written to the journal and are not in "
++"the statistics; the DNS rules work for them as before. 127.0.0.1 and ::1: "
++"the router itself."
++msgstr ""
++"Запросы с этих адресов не пишутся в журнал и не попадают в статистику; "
++"DNS-правила для них работают как прежде. 127.0.0.1 и ::1 — сам роутер."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "all the journal keeps"
++msgstr "всё, что есть в журнале"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "last 24 hours"
++msgstr "последние 24 часа"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "last 7 days"
++msgstr "последние 7 дней"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "last hour"
++msgstr "последний час"
+diff --git a/root/etc/homeproxy/scripts/dns_journal.uc b/root/etc/homeproxy/scripts/dns_journal.uc
+index 467b26e..f53fcf7 100755
+--- a/root/etc/homeproxy/scripts/dns_journal.uc
++++ b/root/etc/homeproxy/scripts/dns_journal.uc
+@@ -7,7 +7,9 @@
+  * to dns-journal.log: time, client, domain, query type, the DNS rule that
+  * decided and the result. generate_client.uc writes dns-journal.json with
+  * the controller, its secret and the DNS rules by index. The file keeps the
+- * last JOURNAL_KEEP queries. Run by the init script while the option is on.
++ * last JOURNAL_KEEP (dns.journal_size) queries, the clients of
++ * dns.journal_exclude are left out. Run by the init script while the option
++ * is on.
+  *
+  * The lines of sing-box this reads (one id per connection):
+  *   [id 0ms] inbound/direct[dns-in]: inbound packet connection from IP:port
+@@ -23,12 +25,17 @@ import { access, open, popen, readfile, rename } from 'fs';
+ 
+ const RUN_DIR = '/var/run/homeproxy';
+ const JOURNAL = RUN_DIR + '/dns-journal.log';
+-const JOURNAL_KEEP = 1000;
+-
+ const map = json(readfile(RUN_DIR + '/dns-journal.json') || 'null');
+ if (!map?.controller)
+ 	exit(1);
+ 
++/* dns.journal_size (generate_client.uc checks it) */
++const JOURNAL_KEEP = (int(map.keep) >= 100 && int(map.keep) <= 10000) ? int(map.keep) : 1000;
++/* dns.journal_exclude: clients left out */
++let excluded = {};
++for (let a in (map.exclude || []))
++	excluded[a] = true;
++
+ function shq(s) {
+ 	return `'${replace(s, "'", "'\\''")}'`;
+ }
+@@ -104,8 +111,9 @@ function parse(msg) {
+ 	/* a connection of a DNS inbound: the client */
+ 	let c = match(text, /^inbound\/[a-z]+\[([^\]]+)\]: inbound (packet )?connection from (.+):[0-9]+$/);
+ 	if (c) {
+-		if (dns_inbound[c[1]])
+-			conns[id] = { client: replace(c[3], /^\[(.*)\]$/, '$1'), seen: time(), pending: [] };
++		const client = replace(replace(c[3], /^\[(.*)\]$/, '$1'), /^::ffff:([0-9.]+)$/, '$1');
++		if (dns_inbound[c[1]] && !excluded[client])
++			conns[id] = { client: client, seen: time(), pending: [] };
+ 		return;
+ 	}
+ 	if (!conn)
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 64ad0fe..4f9c7c0 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -741,6 +741,18 @@ function dns_rule_with_backup(cfg, rule) {
+  * below. An entry takes about 1 KB and only when it is filled. With
+  * cache_file and store_dns sing-box keeps the cache in that file instead, and
+  * this has no effect. */
++function journal_keep() {
++	const v = uci.get(uciconfig, ucidnssetting, 'journal_size');
++	if (!v)
++		return 1000;
++	const n = match(v, /^[0-9]+$/) ? int(v) : 0;
++	if (n < 100 || n > 10000) {
++		foreign_warn('Size of the DNS journal', `${v} is not 100..10000, 1000 is used`);
++		return 1000;
++	}
++	return n;
++}
++
+ function dns_cache_size() {
+ 	if (!isEmpty(dns_cache_capacity)) {
+ 		const v = int(dns_cache_capacity);
+@@ -2004,7 +2016,11 @@ if (journal_api) {
+ 		controller: journal_api.controller,
+ 		secret: journal_api.secret,
+ 		inbounds: lan_dns ? [ 'dns-in', 'dns-lan' ] : [ 'dns-in' ],
+-		rules: dns_rule_map
++		rules: dns_rule_map,
++		/* dns.journal_size: the queries kept; dns.journal_exclude: clients
++		 * whose queries are not written */
++		keep: journal_keep(),
++		exclude: filter(uci.get(uciconfig, ucidnssetting, 'journal_exclude') || [], (a) => iptoarr(a))
+ 	}));
+ 	system(`chmod 600 ${RUN_DIR}/dns-journal.json`);
+ } else

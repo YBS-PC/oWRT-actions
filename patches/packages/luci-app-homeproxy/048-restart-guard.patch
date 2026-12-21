@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 15:51:40 +0000
+Subject: [PATCH] feat: hold new connections while restarting
+Requires: 009-dnsmasq-restart-only-on-change 015-foreign-settings
+
+"Hold new connections while restarting" (config.restart_guard, off by
+default): a reload or restart takes the firewall rules of HomeProxy down
+and puts them back, and a new connection of LAN in between goes straight
+to WAN. With the option the init script adds a table of its own
+(inet homeproxy_guard, fw4 does not touch it) before stop: new
+connections forwarded to the WAN devices (wan, wan6) are dropped, the
+clients send them again and meet the new rules. Open connections, LAN and
+the router's own traffic (the start needs it) are not affected. The
+table goes after the start, whatever its result, and in any case after
+60 s; a stop of the service and the boot are not covered.
+
+Checked: busybox ash and nft 1.0.9 in a network namespace: off, on,
+twice, cleared twice, no client outbound.
+---
+ .../resources/view/homeproxy/client.js        |  3 +
+ po/ru/homeproxy.po                            | 18 ++++++
+ root/etc/init.d/homeproxy                     | 57 +++++++++++++++++++
+ 3 files changed, 78 insertions(+)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 4f718c0..10bcea5 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -519,6 +519,9 @@ return view.extend({
+ 		o.default = o.enabled;
+ 		o.rmempty = false;
+ 
++		o = s.taboption('routing', form.Flag, 'restart_guard', _('Hold new connections while restarting'),
++			_('A reload or restart of HomeProxy takes its firewall rules down for some seconds, and a new connection of LAN meanwhile goes straight to WAN. With this option new connections to WAN are dropped until the rules are back (the clients send them again), at most 60 s. Open connections and the router\'s own traffic are not affected; a stop of the service is not covered.'));
++
+ 		/* Custom routing settings start */
+ 		/* Routing settings start */
+ 		o = s.taboption('routing', form.SectionValue, '_routing', form.NamedSection, 'routing', 'homeproxy');
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 0445621..b3c08b4 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4322,3 +4322,21 @@ msgstr ""
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "another node"
+ msgstr "другой узел"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Hold new connections while restarting"
++msgstr "Задерживать новые соединения при перезапуске"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"A reload or restart of HomeProxy takes its firewall rules down for some "
++"seconds, and a new connection of LAN meanwhile goes straight to WAN. With "
++"this option new connections to WAN are dropped until the rules are back (the "
++"clients send them again), at most 60 s. Open connections and the router's "
++"own traffic are not affected; a stop of the service is not covered."
++msgstr ""
++"Перезагрузка или перезапуск HomeProxy на несколько секунд снимает его "
++"правила firewall, и новое соединение из LAN в это время уходит прямо в WAN. "
++"С этой опцией новые соединения в WAN отбрасываются, пока правила не вернутся "
++"(клиенты повторят их), но не дольше 60 с. Открытые соединения и собственный "
++"трафик роутера не затрагиваются; остановку службы опция не касается."
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 6fbb6c2..66f6133 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -612,14 +612,69 @@ check_config() {
+ 	check_new_config
+ }
+ 
++# config.restart_guard: a reload or restart takes the firewall rules down
++# (stop) and puts them back (start); a new connection of LAN in between goes
++# straight to WAN. With the option, new connections forwarded to the WAN
++# devices are dropped meanwhile, in a table of their own that fw4 does not
++# touch; the clients send them again and they meet the new rules. The
++# connections already open, LAN and the router's own traffic (the start
++# needs it) are not affected. The table goes after the start, whatever its
++# result, and in any case after 60 s.
++GUARD_TABLE="homeproxy_guard"
++
++guard_set() {
++	local guard outbound_node routing_mode devs="" dev iface
++
++	config_load "$CONF"
++	config_get_bool guard "config" "restart_guard" "0"
++	[ "$guard" = "1" ] || return 0
++	config_get routing_mode "config" "routing_mode" "bypass_mainland_china"
++	if [ "$(known_routing_mode "$routing_mode")" != "custom" ]; then
++		config_get outbound_node "config" "main_node" "nil"
++	else
++		config_get outbound_node "routing" "default_outbound" "nil"
++	fi
++	[ "$outbound_node" != "nil" ] || return 0
++
++	for iface in wan wan6; do
++		dev="$(ubus call "network.interface.$iface" status 2>"/dev/null" | jsonfilter -e '@.l3_device')"
++		[ -n "$dev" ] || continue
++		case " $devs " in
++		*" \"$dev\" "*) ;;
++		*) devs="${devs:+$devs, }\"$dev\"" ;;
++		esac
++	done
++	[ -n "$devs" ] || return 0
++
++	nft -f - <<-EOF || return 0
++		table inet $GUARD_TABLE
++		delete table inet $GUARD_TABLE
++		table inet $GUARD_TABLE {
++			chain forward {
++				type filter hook forward priority filter - 10; policy accept;
++				oifname { $devs } ct state new counter drop
++			}
++		}
++	EOF
++	( sleep 60; nft delete table inet "$GUARD_TABLE" 2>"/dev/null" ) >"/dev/null" 2>&1 &
++	log "New connections of LAN to WAN are held while restarting."
++}
++
++guard_clear() {
++	nft delete table inet "$GUARD_TABLE" 2>"/dev/null" || return 0
++	log "New connections of LAN to WAN go on."
++}
++
+ reload_service() {
+ 	log "Reloading service..."
+ 
+ 	check_new_config || return 1
+ 	local dnsmasq_digest="$(dnsmasq_files_digest)"
+ 	HP_DNSMASQ_DEFER=1
++	guard_set
+ 	stop
+ 	start
++	guard_clear
+ 	restart_dnsmasq_if_changed "$dnsmasq_digest"
+ 	rm -f "$RUN_DIR/sing-box-c.json.checked" "$RUN_DIR/sing-box-s.json.checked"
+ }
+@@ -628,10 +683,12 @@ restart() {
+ 	check_new_config || return 1
+ 	local dnsmasq_digest="$(dnsmasq_files_digest)"
+ 	HP_DNSMASQ_DEFER=1
++	guard_set
+ 	trap '' TERM
+ 	stop "$@"
+ 	trap - TERM
+ 	start "$@"
++	guard_clear
+ 	restart_dnsmasq_if_changed "$dnsmasq_digest"
+ 	rm -f "$RUN_DIR/sing-box-c.json.checked" "$RUN_DIR/sing-box-s.json.checked"
+ }

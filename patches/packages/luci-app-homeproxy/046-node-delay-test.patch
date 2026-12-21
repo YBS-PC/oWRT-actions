@@ -1,0 +1,563 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 15:48:01 +0000
+Subject: [PATCH] feat(node): delay test of nodes
+Requires: 017-wan-dns-fallback
+
+The node tables get a column "Delay" with a button per node and buttons
+for all nodes of the table: TCP, HTTP and real delay, measured on the
+router. generate_client.uc with HP_NODE_TEST makes a configuration of
+only these nodes, as for the running one (nothing else is generated or
+written), behind one user each of a mixed inbound on 127.0.0.1, marked as
+homeproxy's own traffic; node_test.sh runs it in a sing-box of its own
+and measures with curl, all nodes at once:
+- TCP: a connection to the server of the node (direct), the time until
+  sing-box has it open (time_pretransfer); not for UDP nodes;
+- HTTP: a request to generate_204 through the node with a new
+  connection, the handshake of the node too (as URLTest);
+- real: the same request again over that connection.
+A node sing-box does not take is tested alone and marked, the others go
+on. One test at a time (lock), 20 nodes a call.
+
+Checked: local shadowsocks and VLESS servers, a closed port, a
+hysteria2 node and a node with a transport sing-box does not know: TCP
+1 ms, refused, "UDP" and "not taken"; HTTP through the live ones only;
+both tests of six nodes in 3 s; the page in Chromium.
+---
+ .../resources/view/homeproxy/node.js          | 137 ++++++++++++++++++
+ po/ru/homeproxy.po                            |  70 +++++++++
+ root/etc/homeproxy/scripts/generate_client.uc |  52 ++++++-
+ root/etc/homeproxy/scripts/node_test.sh       |  64 ++++++++
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 120 +++++++++++++++
+ 5 files changed, 439 insertions(+), 4 deletions(-)
+ create mode 100644 root/etc/homeproxy/scripts/node_test.sh
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
+index de350bc..d96c3b0 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/node.js
++++ b/htdocs/luci-static/resources/view/homeproxy/node.js
+@@ -5,8 +5,10 @@
+  */
+ 
+ 'use strict';
++'require dom';
+ 'require form';
+ 'require fs';
++'require rpc';
+ 'require uci';
+ 'require ui';
+ 'require view';
+@@ -14,6 +16,104 @@
+ 'require homeproxy as hp';
+ 'require tools.widgets as widgets';
+ 
++/* Delay test of nodes (rpcd node_test): the results of this page by section */
++const callNodeTest = rpc.declare({
++	object: 'luci.homeproxy',
++	method: 'node_test',
++	params: ['nodes', 'kind'],
++	expect: { '': {} }
++});
++
++let nodeDelays = {};
++
++function delayContent(sid) {
++	const d = nodeDelays[sid];
++	if (!d)
++		return '';
++	const ms = (v, name) => {
++		const color = (v < 300) ? 'green' : (v < 800) ? '#c60' : 'red';
++		return E('span', { 'style': 'color: ' + color + '; white-space: nowrap;' }, '%s %d ms'.format(name, v));
++	};
++	const bad = (text, title) => E('span', { 'style': 'color: red; white-space: nowrap;', 'title': title || '' }, text);
++	let parts = [];
++	if (d.busy)
++		parts.push(E('em', {}, _('Testing...')));
++	if (d.config)
++		parts.push(bad(_('not taken by sing-box'), d.config));
++	if ('tcp' in d)
++		parts.push((d.tcp != null) ? ms(d.tcp, 'TCP') : (d.tcp_error === 'udp') ?
++			E('span', { 'style': 'color: gray;', 'title': _('The node works over UDP.') }, 'TCP —') :
++			bad('TCP ' + ((d.tcp_error === 'refused') ? _('refused') : (d.tcp_error === 'timeout') ? _('timeout') : _('failed'))));
++	if ('http' in d) {
++		if (d.http != null) {
++			parts.push(ms(d.http, 'HTTP'));
++			if (d.real != null)
++				parts.push(ms(d.real, _('real')));
++		} else
++			parts.push(bad('HTTP ' + ((d.http_error === 'timeout') ? _('timeout') : _('failed'))));
++	}
++	return E('span', { 'style': 'display: inline-flex; flex-wrap: wrap; gap: 0 .6em;' }, parts);
++}
++
++function updateDelayCells() {
++	document.querySelectorAll('[data-hp-delay]').forEach((el) =>
++		dom.content(el, delayContent(el.getAttribute('data-hp-delay'))));
++}
++
++/* kinds: 'tcp', 'http'; 20 nodes a call */
++function runNodeTests(sids, kinds) {
++	sids = sids.filter((sid) => uci.get('homeproxy', sid));
++	if (!sids.length)
++		return Promise.resolve();
++	for (let sid of sids) {
++		nodeDelays[sid] = Object.assign({}, nodeDelays[sid] || {}, { busy: true });
++		for (let k of kinds) {
++			delete nodeDelays[sid][k];
++			if (k === 'http')
++				delete nodeDelays[sid].real;
++		}
++		delete nodeDelays[sid].config;
++	}
++	updateDelayCells();
++
++	let chain = Promise.resolve();
++	for (let i = 0; i < sids.length; i += 20) {
++		const chunk = sids.slice(i, i + 20);
++		for (let k of kinds)
++			chain = chain.then(() => L.resolveDefault(callNodeTest(chunk, k), {})).then((res) => {
++				if (!res.result) {
++					ui.addNotification(null, E('p', {
++						'busy': _('Another delay test is running, try again in a minute.'),
++						'no curl': _('The delay test needs curl.')
++					}[res.error] || _('Unknown error: %s').format(res.error || '')), 'warning');
++					return;
++				}
++				for (let sid of chunk) {
++					const r = (res.results || {})[sid] || {};
++					let d = nodeDelays[sid] || {};
++					if (r.error === 'config')
++						d.config = r.message || _('error');
++					else if (k === 'tcp') {
++						d.tcp = r.tcp ?? null;
++						d.tcp_error = r.error;
++					} else {
++						d.http = r.http ?? null;
++						d.real = r.real ?? null;
++						d.http_error = r.error;
++					}
++					nodeDelays[sid] = d;
++				}
++				updateDelayCells();
++			});
++	}
++	return chain.then(() => {
++		for (let sid of sids)
++			if (nodeDelays[sid])
++				delete nodeDelays[sid].busy;
++		updateDelayCells();
++	});
++}
++
+ function allowInsecureConfirm(ev, _section_id, value) {
+ 	if (value === '1' && !confirm(_('Are you sure to allow insecure?')))
+ 		ev.target.firstElementChild.checked = null;
+@@ -438,6 +538,43 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+ 		}
+ 	}
+ 
++	/* Delay test: a column of the results with a button for the node, and
++	 * buttons for all nodes of the table above it */
++	o = s.option(form.DummyValue, '_delay', _('Delay'));
++	o.modalonly = false;
++	o.textvalue = function(section_id) {
++		return E('div', { 'style': 'align-items: center; display: flex; gap: .5em;' }, [
++			E('button', {
++				'class': 'btn cbi-button cbi-button-action',
++				'title': _('TCP, HTTP and real delay of this node'),
++				'click': ui.createHandlerFn(this, () => runNodeTests([ section_id ], [ 'tcp', 'http' ]))
++			}, [ _('Test') ]),
++			E('span', { 'data-hp-delay': section_id }, delayContent(section_id))
++		]);
++	};
++
++	const renderContents = s.renderContents;
++	s.renderContents = function(cfgsections, nodes) {
++		const node = renderContents.apply(this, arguments);
++		const bar = E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: .5em;' }, [
++			E('button', {
++				'class': 'btn cbi-button cbi-button-action',
++				'click': ui.createHandlerFn(this, () => runNodeTests(cfgsections, [ 'tcp' ]))
++			}, [ _('TCP delay of all') ]),
++			E('button', {
++				'class': 'btn cbi-button cbi-button-action',
++				'click': ui.createHandlerFn(this, () => runNodeTests(cfgsections, [ 'http' ]))
++			}, [ _('HTTP and real delay of all') ]),
++			E('small', {}, _('TCP: a connection to the server of the node, without its protocol. HTTP: a request through the node with a new connection, the handshake of the node too (as URLTest measures). Real: the same request again over that connection, the time of data through the node. From the router, not from a client; the nodes need not be in use.'))
++		]);
++		const add = (el) => {
++			if (el && el.firstChild)
++				el.insertBefore(bar, el.firstChild);
++			return el;
++		};
++		return (node && typeof node.then === 'function') ? node.then(add) : add(node);
++	};
++
+ 	o = s.option(form.Value, 'label', _('Label'));
+ 	o.load = L.bind(hp.loadDefaultLabel, this, data[0]);
+ 	o.validate = L.bind(hp.validateUniqueValue, this, data[0], 'node', 'label');
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 97e6900..f2ba7d7 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4234,3 +4234,73 @@ msgstr "последние 7 дней"
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "last hour"
+ msgstr "последний час"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "Another delay test is running, try again in a minute."
++msgstr "Уже идёт другая проверка задержки, повторите через минуту."
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "Delay"
++msgstr "Задержка"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "HTTP and real delay of all"
++msgstr "HTTP и реальная задержка всех"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "TCP delay of all"
++msgstr "TCP-задержка всех"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "TCP, HTTP and real delay of this node"
++msgstr "TCP, HTTP и реальная задержка этого узла"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid ""
++"TCP: a connection to the server of the node, without its protocol. HTTP: a "
++"request through the node with a new connection, the handshake of the node "
++"too (as URLTest measures). Real: the same request again over that "
++"connection, the time of data through the node. From the router, not from a "
++"client; the nodes need not be in use."
++msgstr ""
++"TCP — соединение с сервером узла, без его протокола. HTTP — запрос через "
++"узел по новому соединению, вместе с рукопожатием узла (так меряет URLTest). "
++"Реальная — тот же запрос ещё раз по этому соединению: время прохождения "
++"данных через узел. Замер идёт с роутера, а не с клиента; узлы не обязательно "
++"должны использоваться."
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "Test"
++msgstr "Проверить"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "Testing..."
++msgstr "Проверка..."
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "The delay test needs curl."
++msgstr "Для проверки задержки нужен curl."
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "The node works over UDP."
++msgstr "Узел работает по UDP."
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "error"
++msgstr "ошибка"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "not taken by sing-box"
++msgstr "sing-box не принимает узел"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "real"
++msgstr "реальная"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "refused"
++msgstr "отказ"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "timeout"
++msgstr "нет ответа"
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 4f9c7c0..2ab12a5 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -71,11 +71,14 @@ if (!(routing_mode in [ 'bypass_mainland_china', 'custom', 'gfwlist', 'global',
+  * then one netifd got from another interface, and the public resolver only
+  * when there is none. wan-dns says what WAN had, the init script reloads
+  * when that is no longer so. */
++/* HP_NODE_TEST: only a configuration for the delay test of nodes (below) */
++const node_test = getenv('HP_NODE_TEST');
+ let wan_dns = ubus.call('network.interface', 'status', {'interface': 'wan'})?.['dns-server']?.[0];
+-writefile(RUN_DIR + '/wan-dns', `${wan_dns ?? ''}\n`);
+-if (wan_dns)
++if (!node_test)
++	writefile(RUN_DIR + '/wan-dns', `${wan_dns ?? ''}\n`);
++if (wan_dns && !node_test)
+ 	writefile(RUN_DIR + '/wan-dns.last', `${wan_dns}\n`);
+-else {
++else if (!wan_dns) {
+ 	let source = 'the last one of WAN';
+ 	wan_dns = trim(readfile(RUN_DIR + '/wan-dns.last') ?? '');
+ 
+@@ -95,7 +98,8 @@ else {
+ 		source = 'none known';
+ 		wan_dns = (routing_mode in ['proxy_mainland_china', 'global']) ? '8.8.8.8' : '223.5.5.5';
+ 	}
+-	foreign_warn('WAN', `no DNS server yet, ${wan_dns} is used (${source}), a reload follows when WAN has one`);
++	if (!node_test)
++		foreign_warn('WAN', `no DNS server yet, ${wan_dns} is used (${source}), a reload follows when WAN has one`);
+ }
+ 
+ const dns_port = uci.get(uciconfig, uciinfra, 'dns_port') || '5333';
+@@ -545,6 +549,46 @@ function ruleset_left_none(rules, kind, cfg) {
+ }
+ /* Config helper end */
+ 
++/* Delay test of nodes (rpcd node_test): HP_NODE_TEST names the file for a
++ * configuration with only the nodes of HP_NODE_TEST_NODES, made as for the
++ * running one. A mixed inbound on 127.0.0.1:HP_NODE_TEST_PORT has a user per
++ * node (the tag of its outbound) and direct-out for connections to the
++ * servers themselves; everything is marked as homeproxy's own traffic, the
++ * server names are resolved by the DNS server of WAN. Nothing else is
++ * generated or written. */
++if (node_test) {
++	const test = {
++		log: { level: 'error' },
++		dns: { servers: [ { tag: 'test-dns', type: 'udp', server: wan_dns, detour: 'direct-out' } ] },
++		inbounds: [],
++		endpoints: [],
++		outbounds: [ { type: 'direct', tag: 'direct-out', routing_mark: strToInt(self_mark) } ],
++		route: { rules: [], default_domain_resolver: 'test-dns', default_mark: strToInt(self_mark) }
++	};
++	let users = [ 'direct-out' ];
++	for (let sid in split(trim(getenv('HP_NODE_TEST_NODES') || ''), /[ \t]+/)) {
++		const node = uci.get_all(uciconfig, sid);
++		if (node?.['.type'] !== 'node')
++			continue;
++		push((node.type === 'wireguard') ? test.endpoints : test.outbounds,
++			(node.type === 'wireguard') ? generate_endpoint(node) : generate_outbound(node));
++		push(users, 'cfg-' + sid + '-out');
++	}
++	push(test.inbounds, {
++		type: 'mixed',
++		tag: 'test-in',
++		listen: '127.0.0.1',
++		listen_port: int(getenv('HP_NODE_TEST_PORT') || '5336'),
++		users: map(users, (u) => ({ username: u, password: u }))
++	});
++	test.route.rules = [
++		...map(users, (u) => ({ inbound: 'test-in', auth_user: [ u ], action: 'route', outbound: u })),
++		{ action: 'reject' }
++	];
++	writefile(node_test, sprintf('%.J\n', removeBlankAttrs(test)));
++	exit(0);
++}
++
+ const config = {};
+ 
+ /* Log */
+diff --git a/root/etc/homeproxy/scripts/node_test.sh b/root/etc/homeproxy/scripts/node_test.sh
+new file mode 100644
+index 0000000..e97e909
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/node_test.sh
+@@ -0,0 +1,64 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# Delay test of nodes (rpcd node_test): runs sing-box with the test
++# configuration of generate_client.uc (HP_NODE_TEST) and measures with curl
++# through its mixed inbound, all tests at once.
++#   node_test.sh <config> <port> <url> <result file>
++# The tests come on stdin, one a line:
++#   <tag> tcp <server> <port>   connection to the server itself (direct-out):
++#                               the time until sing-box has it open and
++#                               answers the SOCKS request (curl's
++#                               time_pretransfer of an HTTP request to it;
++#                               the curl of OpenWrt has no telnet or dict)
++#   <tag> http                  <url> twice through the node: the first
++#                               request with a new connection (the handshake
++#                               of the node too), the second one over it
++# The result file gets "<tag> <test> <curl exit code> <curl values>".
++
++CONF="$1"
++PORT="$2"
++URL="$3"
++OUT="$4"
++
++: > "$OUT"
++/usr/bin/sing-box run -c "$CONF" >"/dev/null" 2>&1 &
++SB_PID="$!"
++
++i=0
++while [ "$i" -lt 50 ]; do
++	netstat -lnt 2>"/dev/null" | grep -q "127.0.0.1:$PORT " && break
++	kill -0 "$SB_PID" 2>"/dev/null" || break
++	usleep 100000 2>"/dev/null" || sleep 1
++	i=$((i + 1))
++done
++
++PIDS=""
++while read -r tag kind host hport; do
++	case "$kind" in
++	tcp)
++		case "$host" in
++		*:*) host="[$host]" ;;
++		esac
++		(
++			r="$(curl -s -o "/dev/null" --noproxy '' --max-time 3 -x "socks5h://direct-out:direct-out@127.0.0.1:$PORT" \
++				-w '%{time_pretransfer}' "http://$host:$hport/" < "/dev/null")"
++			echo "$tag tcp $? $r" >> "$OUT"
++		) &
++		PIDS="$PIDS $!"
++		;;
++	http)
++		(
++			r="$(curl -s -o "/dev/null" --noproxy '' --max-time 8 -x "socks5h://$tag:$tag@127.0.0.1:$PORT" \
++				-w '%{http_code} %{time_total} ' "$URL" "$URL")"
++			echo "$tag http $? $r" >> "$OUT"
++		) &
++		PIDS="$PIDS $!"
++		;;
++	esac
++done
++
++[ -z "$PIDS" ] || wait $PIDS
++kill "$SB_PID" 2>"/dev/null"
++wait "$SB_PID" 2>"/dev/null"
++exit 0
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 3ce88b8..36e6295 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -407,6 +407,32 @@ function snapshots_state() {
+ 	};
+ }
+ 
++/* Delay test of nodes (rpcd node_test): generate_client.uc makes a
++ * configuration with the nodes (HP_NODE_TEST), node_test.sh runs it in a
++ * sing-box of its own and measures through it. One test at a time. */
++const NODE_TEST_URL = 'https://www.gstatic.com/generate_204';
++const NODE_TEST_UDP = [ 'hysteria', 'hysteria2', 'tuic', 'wireguard' ];
++
++function node_test_config(file, port, nodes) {
++	system(`HP_NODE_TEST=${shellquote(file)} HP_NODE_TEST_PORT=${int(port)} HP_NODE_TEST_NODES=${shellquote(join(' ', nodes))} ` +
++		`ucode -S ${HP_DIR}/scripts/generate_client.uc >/dev/null 2>&1`);
++	const fd = popen(`/usr/bin/sing-box check -c ${shellquote(file)} 2>&1`);
++	const out = fd ? fd.read('all') : '';
++	const code = fd ? fd.close() : 1;
++	if (code === 0)
++		return null;
++	let msg = replace(split(trim(out || ''), '\n')[0] || '', /\x1b\[[0-9;]*m/g, '');
++	msg = replace(replace(msg, /^[A-Z]+\[[0-9]+\] /, ''), /^decode config at [^:]+: /, '');
++	return trim(msg) || 'check failed';
++}
++
++function port_busy(port) {
++	const fd = popen('netstat -lnt 2>/dev/null');
++	const out = fd ? fd.read('all') : '';
++	fd?.close();
++	return index(out || '', `:${port} `) >= 0;
++}
++
+ const methods = {
+ 	acllist_read: {
+ 		args: { type: 'type' },
+@@ -894,6 +920,100 @@ const methods = {
+ 		}
+ 	},
+ 
++	node_test: {
++		args: { nodes: [], kind: 'kind' },
++		call: function(req) {
++			const kind = req.args?.kind;
++			let nodes = filter(req.args?.nodes || [], (n) => type(n) === 'string' && match(n, /^[A-Za-z0-9_]+$/));
++			if (!(kind in [ 'tcp', 'http' ]) || !length(nodes) || length(nodes) > 40)
++				return { result: false, error: 'bad request' };
++			if (!access('/usr/bin/curl'))
++				return { result: false, error: 'no curl' };
++
++			const lock = `${RUN_DIR}/node-test.lock`;
++			if (system(`mkdir -p ${RUN_DIR} && mkdir ${lock} 2>/dev/null`) !== 0) {
++				if (time() - (stat(lock)?.mtime || 0) < 60)
++					return { result: false, error: 'busy' };
++				system(`rm -rf ${lock}; mkdir ${lock}`);
++			}
++
++			let port = 5336;
++			while (port < 5346 && port_busy(port))
++				port++;
++
++			const uci = cursor();
++			uci.load('homeproxy');
++			let results = {}, tests = [], ok = [];
++			for (let n in nodes) {
++				const cfg = uci.get_all('homeproxy', n);
++				if (cfg?.['.type'] !== 'node') {
++					results[n] = { error: 'no node' };
++					continue;
++				}
++				if (kind === 'tcp' && (cfg.type in NODE_TEST_UDP)) {
++					results[n] = { tcp: null, error: 'udp' };
++					continue;
++				}
++				push(ok, n);
++			}
++
++			const file = `${lock}/test.json`;
++			/* a node sing-box does not take stops the whole configuration:
++			 * then each one alone, the others are tested together */
++			if (length(ok) && node_test_config(file, port, ok)) {
++				let good = [];
++				for (let n in ok) {
++					const err = node_test_config(file, port, [ n ]);
++					if (err)
++						results[n] = { error: 'config', message: err };
++					else
++						push(good, n);
++				}
++				ok = good;
++				if (length(ok))
++					node_test_config(file, port, ok);
++			}
++
++			if (length(ok)) {
++				for (let n in ok) {
++					const cfg = uci.get_all('homeproxy', n);
++					const tag = `cfg-${n}-out`;
++					if (kind === 'tcp')
++						push(tests, `${tag} tcp ${replace(cfg.address || '', /[\[\] \t]/g, '')} ${int(cfg.port) || 0}`);
++					else
++						push(tests, `${tag} http`);
++				}
++				writefile(`${lock}/tests`, join('\n', tests) + '\n');
++				system(`sh ${HP_DIR}/scripts/node_test.sh ${shellquote(file)} ${port} ${shellquote(NODE_TEST_URL)} ` +
++					`${lock}/result < ${lock}/tests`);
++
++				for (let l in split(readfile(`${lock}/result`) || '', '\n')) {
++					const f = split(trim(l), /[ \t]+/);
++					const m = match(f[0] || '', /^cfg-(.+)-out$/);
++					if (!m)
++						continue;
++					const code = int(f[2]);
++					if (f[1] === 'tcp') {
++						const t = +(f[3] || '0');
++						results[m[1]] = (t > 0) ? { tcp: int(t * 1000 + 0.5) } :
++							{ tcp: null, error: (code === 28) ? 'timeout' : (code === 97) ? 'refused' : 'failed' };
++					} else if (f[1] === 'http') {
++						const good = (c) => match(c || '', /^[23][0-9][0-9]$/);
++						results[m[1]] = good(f[3]) ? {
++							http: int(+f[4] * 1000 + 0.5),
++							real: good(f[5]) ? int(+f[6] * 1000 + 0.5) : null
++						} : { http: null, real: null, error: (code === 28) ? 'timeout' : 'failed' };
++					}
++				}
++				for (let n in ok)
++					results[n] ??= { error: 'failed' };
++			}
++
++			system(`rm -rf ${lock}`);
++			return { result: true, kind: kind, results: results };
++		}
++	},
++
+ 	adguard_status: {
+ 		call: function() {
+ 			const uci = cursor();

@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 15:26:57 +0000
+Subject: [PATCH] feat(client): answer DNS-SD queries locally
+Requires: 029-lan-dns-server 031-local-dns-records
+
+"Answer service discovery queries locally" in the DNS settings
+(dns.dns_sd_local, off by default): the queries of DNS service discovery
+over unicast DNS (RFC 6763: b, db, r, dr and lb._dns-sd._udp.<domain>,
+also for the reverse zones of the addresses of a device) get NXDOMAIN
+before all DNS rules. Devices ask them for every domain and address they
+have, the DNS servers have no zone for them, and with the DNS server of
+LAN they only waited for the servers (timeouts in the log, a burst of
+queries). Service discovery in LAN (mDNS, 224.0.0.251:5353) does not pass
+the DNS server. The DNS journal shows such an answer as "Answers of
+DNS-SD". Reverse lookups of LAN addresses already go to dnsmasq (029).
+
+Checked: sing-box 1.14.10, the rule first; lb._dns-sd._udp.<a public
+reverse zone>, b._dns-sd._udp.lan and db._dns-sd._udp.example.org get
+NXDOMAIN in 1-5 ms, _dns-sd._udp.example.org and other names go to the
+servers as before.
+---
+ .../resources/view/homeproxy/client.js        |  3 +++
+ po/ru/homeproxy.po                            | 22 +++++++++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc | 13 +++++++++++
+ 3 files changed, 38 insertions(+)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index fdb57e4..e1f9ff7 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1258,6 +1258,9 @@ return view.extend({
+ 			return (value === '53') ? _('Expecting: %s').format(_('a port other than 53')) : true;
+ 		}
+ 
++		so = ss.option(form.Flag, 'dns_sd_local', _('Answer service discovery queries locally'),
++			_('Queries of DNS service discovery (<code>b._dns-sd._udp.</code>, <code>lb._dns-sd._udp.</code> and the like, also for the reverse zones of the addresses of a device) get NXDOMAIN at once, before all DNS rules. Devices ask them for every domain and address they have, and the DNS servers have nothing for them. Service discovery in LAN (mDNS) does not use the DNS server and is not affected. Reverse lookups of LAN addresses go to dnsmasq anyway when the DNS server of LAN is on.'));
++
+ 		so = ss.option(form.Flag, 'journal', _('DNS journal'),
+ 			_('Keep the last 1000 DNS queries of the clients with the DNS rule that decided, on the page Service Status, with buttons that add a rule for the domain. sing-box then writes its debug log for it (through the Clash API, on 127.0.0.1 when it is not set), which costs some CPU. Through dnsmasq every query comes from the router; the clients are seen when sing-box is the DNS server of LAN.'));
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 202a372..63d9700 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4001,3 +4001,25 @@ msgstr ""
+ "С sing-box 1.14 и новее в файле работающего HomeProxy хранится весь DNS-кеш: "
+ "он сохраняется при перезапуске службы (но не роутера), его размер не "
+ "ограничен, истёкшие ответы sing-box удаляет сам."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Answer service discovery queries locally"
++msgstr "Отвечать на запросы обнаружения служб локально"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"Queries of DNS service discovery (<code>b._dns-sd._udp.</code>, "
++"<code>lb._dns-sd._udp.</code> and the like, also for the reverse zones of "
++"the addresses of a device) get NXDOMAIN at once, before all DNS rules. "
++"Devices ask them for every domain and address they have, and the DNS servers "
++"have nothing for them. Service discovery in LAN (mDNS) does not use the DNS "
++"server and is not affected. Reverse lookups of LAN addresses go to dnsmasq "
++"anyway when the DNS server of LAN is on."
++msgstr ""
++"Запросы обнаружения служб через DNS (<code>b._dns-sd._udp.</code>, "
++"<code>lb._dns-sd._udp.</code> и подобные, в том числе для обратных зон "
++"адресов устройства) сразу получают NXDOMAIN, до всех DNS-правил. Устройства "
++"спрашивают их для каждого своего домена и адреса, а у DNS-серверов ответа на "
++"них нет. Обнаружение служб в LAN (mDNS) идёт мимо DNS-сервера, его это не "
++"касается. Обратные запросы к адресам LAN при включённом DNS-сервере LAN и "
++"так уходят в dnsmasq."
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 244e2ee..0a9b5da 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -1061,6 +1061,19 @@ if (!isEmpty(main_node)) {
+ 		warn(`${getTime()} [DAEMON] DNS answers: ${length(answers)}\n`);
+ 	}
+ 
++	/* dns.dns_sd_local: the queries of DNS-SD service discovery over unicast
++	 * DNS (RFC 6763, "b._dns-sd._udp.<domain>" and the like, also for the
++	 * reverse zones of a device's addresses) get NXDOMAIN at once. Devices
++	 * ask them for every domain and address they have; without a zone that
++	 * serves them the queries only wait for the DNS servers. Local service
++	 * discovery (mDNS, 224.0.0.251:5353) does not pass the DNS server. */
++	if (uci.get(uciconfig, ucidnssetting, 'dns_sd_local') === '1') {
++		const r = { domain_regex: [ '^(b|db|r|dr|lb)\\._dns-sd\\._udp\\.' ], action: 'predefined', rcode: 'NXDOMAIN' };
++		config.dns.rules = [ r, ...(config.dns.rules || []) ];
++		dns_rules_backup = [ r, ...dns_rules_backup ];
++		push(dns_rule_origin, [ r, { label: 'DNS-SD', kind: 'answer' } ]);
++	}
++
+ 	if (isEmpty(config.dns.rules))
+ 		config.dns.rules = null;
+ 
