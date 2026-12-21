@@ -51,10 +51,10 @@ support-x25519mlkem768=true and only for REALITY.
  6 files changed, 103 insertions(+), 2 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index 447432c..f812bad 100644
+index 91c96f2..10365f6 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
-@@ -432,6 +432,9 @@ function parseShareLink(uri, features) {
+@@ -436,6 +436,9 @@ function parseShareLink(uri, features) {
  				tls_reality: (params.get('security') === 'reality') ? '1' : '0',
  				tls_reality_public_key: params.get('pbk') ? decodeURIComponent(params.get('pbk')) : null,
  				tls_reality_short_id: params.get('sid'),
@@ -64,7 +64,7 @@ index 447432c..f812bad 100644
  				tls_utls: features.with_utls ? params.get('fp') : null,
  				vless_flow: ['tls', 'reality'].includes(params.get('security')) ? params.get('flow') : null
  			};
-@@ -1412,6 +1415,13 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+@@ -1416,6 +1419,13 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
  		o.password = true;
  		o.depends('tls_reality', '1');
  		o.modalonly = true;
@@ -79,7 +79,7 @@ index 447432c..f812bad 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 5ef429e..6ac5b32 100644
+index a0d4eaf..abc45f8 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3725,6 +3725,21 @@ msgstr "без изменений"
@@ -204,7 +204,7 @@ index 2346f2c..ad89c88 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 7daa0f0..129a418 100644
+index 6eb86d1..aa528a5 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -47,6 +47,31 @@ function hasXHTTP() {
@@ -239,7 +239,7 @@ index 7daa0f0..129a418 100644
  /* "Check a domain" (rpcd dns_check): the DNS rules of the running
   * configuration for a domain and a query type, without a query. The client
   * (address, port, inbound...), the answer (ip_cidr...) and remote rule sets
-@@ -1265,6 +1290,7 @@ const methods = {
+@@ -1310,6 +1335,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = hasXHTTP();

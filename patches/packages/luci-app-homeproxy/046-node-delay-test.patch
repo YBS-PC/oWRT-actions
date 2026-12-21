@@ -12,7 +12,9 @@ written), behind one user each of a mixed inbound on 127.0.0.1, marked as
 homeproxy's own traffic; node_test.sh runs it in a sing-box of its own
 and measures with curl, all nodes at once:
 - TCP: a connection to the server of the node (direct), the time until
-  sing-box has it open (time_pretransfer); not for UDP nodes;
+  sing-box has it open (time_pretransfer); a node over UDP (Hysteria,
+  TUIC, WireGuard) has no TCP port on its server: an ICMP ping of the
+  server instead, with a hint that many servers do not answer it;
 - HTTP: a request to generate_204 through the node with a new
   connection, the handshake of the node too (as URLTest);
 - real: the same request again over that connection.
@@ -20,20 +22,21 @@ A node sing-box does not take is tested alone and marked, the others go
 on. One test at a time (lock), 20 nodes a call.
 
 Checked: local shadowsocks and VLESS servers, a closed port, a
-hysteria2 node and a node with a transport sing-box does not know: TCP
-1 ms, refused, "UDP" and "not taken"; HTTP through the live ones only;
+hysteria2 and a TUIC node and a node with a transport sing-box does not
+know: TCP 1 ms, refused, ping and "not taken"; HTTP through the live
+ones only;
 both tests of six nodes in 3 s; the page in Chromium.
 ---
- .../resources/view/homeproxy/node.js          | 137 ++++++++++++++++++
- po/ru/homeproxy.po                            |  70 +++++++++
+ .../resources/view/homeproxy/node.js          | 141 ++++++++++++++++++
+ po/ru/homeproxy.po                            |  82 ++++++++++
  root/etc/homeproxy/scripts/generate_client.uc |  52 ++++++-
- root/etc/homeproxy/scripts/node_test.sh       |  64 ++++++++
- root/usr/share/rpcd/ucode/luci.homeproxy      | 120 +++++++++++++++
- 5 files changed, 439 insertions(+), 4 deletions(-)
+ root/etc/homeproxy/scripts/node_test.sh       |  74 +++++++++
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 129 ++++++++++++++++
+ 5 files changed, 474 insertions(+), 4 deletions(-)
  create mode 100644 root/etc/homeproxy/scripts/node_test.sh
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index de350bc..d96c3b0 100644
+index de350bc..61d010e 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
 @@ -5,8 +5,10 @@
@@ -47,7 +50,7 @@ index de350bc..d96c3b0 100644
  'require uci';
  'require ui';
  'require view';
-@@ -14,6 +16,104 @@
+@@ -14,6 +16,108 @@
  'require homeproxy as hp';
  'require tools.widgets as widgets';
  
@@ -75,9 +78,12 @@ index de350bc..d96c3b0 100644
 +		parts.push(E('em', {}, _('Testing...')));
 +	if (d.config)
 +		parts.push(bad(_('not taken by sing-box'), d.config));
++	/* a node over UDP has no TCP port on its server: ICMP ping instead */
++	const udp_hint = _('The node works over UDP (QUIC): its server has no TCP port to connect to, so ICMP ping of the server is shown instead. Many servers do not answer ping; HTTP and real delay show whether the node works.');
 +	if ('tcp' in d)
 +		parts.push((d.tcp != null) ? ms(d.tcp, 'TCP') : (d.tcp_error === 'udp') ?
-+			E('span', { 'style': 'color: gray;', 'title': _('The node works over UDP.') }, 'TCP —') :
++			((d.ping != null) ? E('span', { 'title': udp_hint }, [ ms(d.ping, 'ping') ]) :
++				E('span', { 'style': 'color: gray; white-space: nowrap;', 'title': udp_hint }, _('ping: no answer'))) :
 +			bad('TCP ' + ((d.tcp_error === 'refused') ? _('refused') : (d.tcp_error === 'timeout') ? _('timeout') : _('failed'))));
 +	if ('http' in d) {
 +		if (d.http != null) {
@@ -130,6 +136,7 @@ index de350bc..d96c3b0 100644
 +						d.config = r.message || _('error');
 +					else if (k === 'tcp') {
 +						d.tcp = r.tcp ?? null;
++						d.ping = r.ping ?? null;
 +						d.tcp_error = r.error;
 +					} else {
 +						d.http = r.http ?? null;
@@ -152,7 +159,7 @@ index de350bc..d96c3b0 100644
  function allowInsecureConfirm(ev, _section_id, value) {
  	if (value === '1' && !confirm(_('Are you sure to allow insecure?')))
  		ev.target.firstElementChild.checked = null;
-@@ -438,6 +538,43 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+@@ -438,6 +542,43 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
  		}
  	}
  
@@ -183,7 +190,7 @@ index de350bc..d96c3b0 100644
 +				'class': 'btn cbi-button cbi-button-action',
 +				'click': ui.createHandlerFn(this, () => runNodeTests(cfgsections, [ 'http' ]))
 +			}, [ _('HTTP and real delay of all') ]),
-+			E('small', {}, _('TCP: a connection to the server of the node, without its protocol. HTTP: a request through the node with a new connection, the handshake of the node too (as URLTest measures). Real: the same request again over that connection, the time of data through the node. From the router, not from a client; the nodes need not be in use.'))
++			E('small', {}, _('TCP: a connection to the server of the node, without its protocol; for a node over UDP (Hysteria, TUIC, WireGuard) an ICMP ping of the server instead. HTTP: a request through the node with a new connection, the handshake of the node too (as URLTest measures). Real: the same request again over that connection, the time of data through the node. From the router, not from a client; the nodes need not be in use.'))
 +		]);
 +		const add = (el) => {
 +			if (el && el.firstChild)
@@ -197,14 +204,13 @@ index de350bc..d96c3b0 100644
  	o.load = L.bind(hp.loadDefaultLabel, this, data[0]);
  	o.validate = L.bind(hp.validateUniqueValue, this, data[0], 'node', 'label');
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 97e6900..f2ba7d7 100644
+index 4a48d1b..c0cb920 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -4234,3 +4234,73 @@ msgstr "последние 7 дней"
- #: htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -4235,6 +4235,58 @@ msgstr "последние 7 дней"
  msgid "last hour"
  msgstr "последний час"
-+
+ 
 +#: htdocs/luci-static/resources/view/homeproxy/node.js
 +msgid "Another delay test is running, try again in a minute."
 +msgstr "Уже идёт другая проверка задержки, повторите через минуту."
@@ -226,20 +232,6 @@ index 97e6900..f2ba7d7 100644
 +msgstr "TCP, HTTP и реальная задержка этого узла"
 +
 +#: htdocs/luci-static/resources/view/homeproxy/node.js
-+msgid ""
-+"TCP: a connection to the server of the node, without its protocol. HTTP: a "
-+"request through the node with a new connection, the handshake of the node "
-+"too (as URLTest measures). Real: the same request again over that "
-+"connection, the time of data through the node. From the router, not from a "
-+"client; the nodes need not be in use."
-+msgstr ""
-+"TCP — соединение с сервером узла, без его протокола. HTTP — запрос через "
-+"узел по новому соединению, вместе с рукопожатием узла (так меряет URLTest). "
-+"Реальная — тот же запрос ещё раз по этому соединению: время прохождения "
-+"данных через узел. Замер идёт с роутера, а не с клиента; узлы не обязательно "
-+"должны использоваться."
-+
-+#: htdocs/luci-static/resources/view/homeproxy/node.js
 +msgid "Test"
 +msgstr "Проверить"
 +
@@ -250,10 +242,6 @@ index 97e6900..f2ba7d7 100644
 +#: htdocs/luci-static/resources/view/homeproxy/node.js
 +msgid "The delay test needs curl."
 +msgstr "Для проверки задержки нужен curl."
-+
-+#: htdocs/luci-static/resources/view/homeproxy/node.js
-+msgid "The node works over UDP."
-+msgstr "Узел работает по UDP."
 +
 +#: htdocs/luci-static/resources/view/homeproxy/node.js
 +msgid "error"
@@ -274,6 +262,44 @@ index 97e6900..f2ba7d7 100644
 +#: htdocs/luci-static/resources/view/homeproxy/node.js
 +msgid "timeout"
 +msgstr "нет ответа"
++
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "No answer from the router in time."
+ msgstr "Роутер не ответил вовремя."
+@@ -4246,3 +4298,33 @@ msgstr "набора правил, не проверенного из-за не
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "not checked: no time left"
+ msgstr "не проверен: не хватило времени"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid ""
++"The node works over UDP (QUIC): its server has no TCP port to connect to, so "
++"ICMP ping of the server is shown instead. Many servers do not answer ping; "
++"HTTP and real delay show whether the node works."
++msgstr ""
++"Узел работает по UDP (QUIC): у его сервера нет TCP-порта для соединения, "
++"поэтому вместо TCP показан ICMP-пинг сервера. Многие серверы на пинг не "
++"отвечают; работает ли узел, показывают HTTP и реальная задержка."
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "ping: no answer"
++msgstr "пинг: нет ответа"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid ""
++"TCP: a connection to the server of the node, without its protocol; for a "
++"node over UDP (Hysteria, TUIC, WireGuard) an ICMP ping of the server "
++"instead. HTTP: a request through the node with a new connection, the "
++"handshake of the node too (as URLTest measures). Real: the same request "
++"again over that connection, the time of data through the node. From the "
++"router, not from a client; the nodes need not be in use."
++msgstr ""
++"TCP — соединение с сервером узла, без его протокола; для узла на UDP "
++"(Hysteria, TUIC, WireGuard) вместо него ICMP-пинг сервера. HTTP — запрос "
++"через узел по новому соединению, вместе с рукопожатием узла (так меряет "
++"URLTest). Реальная — тот же запрос ещё раз по этому соединению: время "
++"прохождения данных через узел. Замер идёт с роутера, а не с клиента; узлы не "
++"обязательно должны использоваться."
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
 index 4f9c7c0..2ab12a5 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
@@ -355,10 +381,10 @@ index 4f9c7c0..2ab12a5 100755
  /* Log */
 diff --git a/root/etc/homeproxy/scripts/node_test.sh b/root/etc/homeproxy/scripts/node_test.sh
 new file mode 100644
-index 0000000..e97e909
+index 0000000..a2592bb
 --- /dev/null
 +++ b/root/etc/homeproxy/scripts/node_test.sh
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,74 @@
 +#!/bin/sh
 +# SPDX-License-Identifier: GPL-2.0-only
 +#
@@ -372,6 +398,9 @@ index 0000000..e97e909
 +#                               answers the SOCKS request (curl's
 +#                               time_pretransfer of an HTTP request to it;
 +#                               the curl of OpenWrt has no telnet or dict)
++#   <tag> ping <server>         a node over UDP (Hysteria, TUIC, WireGuard):
++#                               its server has no TCP port to connect to,
++#                               ICMP ping instead (the best of two)
 +#   <tag> http                  <url> twice through the node: the first
 +#                               request with a new connection (the handshake
 +#                               of the node too), the second one over it
@@ -408,6 +437,13 @@ index 0000000..e97e909
 +		) &
 +		PIDS="$PIDS $!"
 +		;;
++	ping)
++		(
++			r="$(ping -c 2 -W 2 -q "$host" 2>"/dev/null" | sed -n 's|.* = \([0-9.]*\)/.*|\1|p')"
++			echo "$tag ping $? ${r:-0}" >> "$OUT"
++		) &
++		PIDS="$PIDS $!"
++		;;
 +	http)
 +		(
 +			r="$(curl -s -o "/dev/null" --noproxy '' --max-time 8 -x "socks5h://$tag:$tag@127.0.0.1:$PORT" \
@@ -424,10 +460,10 @@ index 0000000..e97e909
 +wait "$SB_PID" 2>"/dev/null"
 +exit 0
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 3ce88b8..36e6295 100644
+index 0668f31..6a06efc 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
-@@ -407,6 +407,32 @@ function snapshots_state() {
+@@ -415,6 +415,32 @@ function snapshots_state() {
  	};
  }
  
@@ -451,7 +487,7 @@ index 3ce88b8..36e6295 100644
 +}
 +
 +function port_busy(port) {
-+	const fd = popen('netstat -lnt 2>/dev/null');
++	const fd = popen('netstat -lntu 2>/dev/null');
 +	const out = fd ? fd.read('all') : '';
 +	fd?.close();
 +	return index(out || '', `:${port} `) >= 0;
@@ -460,7 +496,7 @@ index 3ce88b8..36e6295 100644
  const methods = {
  	acllist_read: {
  		args: { type: 'type' },
-@@ -894,6 +920,100 @@ const methods = {
+@@ -911,6 +937,109 @@ const methods = {
  		}
  	},
  
@@ -494,8 +530,9 @@ index 3ce88b8..36e6295 100644
 +					results[n] = { error: 'no node' };
 +					continue;
 +				}
++				/* a node over UDP: no TCP port on its server, ping instead */
 +				if (kind === 'tcp' && (cfg.type in NODE_TEST_UDP)) {
-+					results[n] = { tcp: null, error: 'udp' };
++					push(tests, `cfg-${n}-out ping ${replace(cfg.address || '', /[\[\] \t]/g, '')}`);
 +					continue;
 +				}
 +				push(ok, n);
@@ -518,7 +555,7 @@ index 3ce88b8..36e6295 100644
 +					node_test_config(file, port, ok);
 +			}
 +
-+			if (length(ok)) {
++			if (length(ok) || length(tests)) {
 +				for (let n in ok) {
 +					const cfg = uci.get_all('homeproxy', n);
 +					const tag = `cfg-${n}-out`;
@@ -537,9 +574,12 @@ index 3ce88b8..36e6295 100644
 +					if (!m)
 +						continue;
 +					const code = int(f[2]);
-+					if (f[1] === 'tcp') {
++					if (f[1] === 'ping') {
 +						const t = +(f[3] || '0');
-+						results[m[1]] = (t > 0) ? { tcp: int(t * 1000 + 0.5) } :
++						results[m[1]] = (t > 0) ? { tcp: null, ping: int(t + 0.5) || 1, error: 'udp' } : { tcp: null, ping: null, error: 'udp' };
++					} else if (f[1] === 'tcp') {
++						const t = +(f[3] || '0');
++						results[m[1]] = (t > 0) ? { tcp: int(t * 1000 + 0.5) || 1 } :
 +							{ tcp: null, error: (code === 28) ? 'timeout' : (code === 97) ? 'refused' : 'failed' };
 +					} else if (f[1] === 'http') {
 +						const good = (c) => match(c || '', /^[23][0-9][0-9]$/);
@@ -551,6 +591,11 @@ index 3ce88b8..36e6295 100644
 +				}
 +				for (let n in ok)
 +					results[n] ??= { error: 'failed' };
++				for (let t in tests) {
++					const m = match(t, /^cfg-(.+)-out ping /);
++					if (m)
++						results[m[1]] ??= { tcp: null, ping: null, error: 'udp' };
++				}
 +			}
 +
 +			system(`rm -rf ${lock}`);

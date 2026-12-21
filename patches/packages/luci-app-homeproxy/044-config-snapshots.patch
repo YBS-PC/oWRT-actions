@@ -40,10 +40,10 @@ index 0958f64..cad02e4 100644
  /etc/homeproxy/resources/proxy_list.txt
  endef
 diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
-index 5c80d84..a85bf38 100644
+index 7221d8d..43fc557 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/status.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/status.js
-@@ -704,6 +704,102 @@ function getDnsJournal() {
+@@ -706,6 +706,102 @@ function getDnsJournal() {
  	]);
  }
  
@@ -146,7 +146,7 @@ index 5c80d84..a85bf38 100644
  return view.extend({
  	render() {
  		let m, s, o;
-@@ -765,6 +861,9 @@ return view.extend({
+@@ -767,6 +863,9 @@ return view.extend({
  		o = s.option(form.DummyValue, '_dns_journal');
  		o.render = L.bind(getDnsJournal, this);
  
@@ -157,14 +157,13 @@ index 5c80d84..a85bf38 100644
  		o.render = L.bind(getRuntimeLog, this, o, _('HomeProxy'));
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 89ba30a..ddc0259 100644
+index 2faef85..ab10140 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -4095,3 +4095,90 @@ msgstr "имени, распознанного в трафике"
- #: htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -4096,6 +4096,93 @@ msgstr "имени, распознанного в трафике"
  msgid "the protocol of the traffic"
  msgstr "протокола трафика"
-+
+ 
 +#: htdocs/luci-static/resources/view/homeproxy/status.js
 +msgid "1 to 50 snapshots"
 +msgstr "от 1 до 50 снимков"
@@ -251,6 +250,10 @@ index 89ba30a..ddc0259 100644
 +#: htdocs/luci-static/resources/view/homeproxy/status.js
 +msgid "by hand"
 +msgstr "вручную"
++
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "No answer from the router in time."
+ msgstr "Роутер не ответил вовремя."
 diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
 index dd5bfbf..6fbb6c2 100755
 --- a/root/etc/init.d/homeproxy
@@ -311,7 +314,7 @@ index dd5bfbf..6fbb6c2 100755
  # stopped. update_subscriptions.uc runs it before applying updated nodes.
  extra_command "check_config" "Generate and check the configuration, the running service is kept"
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 61cb430..3ce88b8 100644
+index feecc97..0668f31 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -7,7 +7,7 @@
@@ -323,7 +326,7 @@ index 61cb430..3ce88b8 100644
  import { cursor } from 'uci';
  import { adguard_find, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
  
-@@ -378,6 +378,35 @@ function group_now(conf, tag) {
+@@ -386,6 +386,35 @@ function group_now(conf, tag) {
  	return res;
  }
  
@@ -359,7 +362,7 @@ index 61cb430..3ce88b8 100644
  const methods = {
  	acllist_read: {
  		args: { type: 'type' },
-@@ -805,6 +834,66 @@ const methods = {
+@@ -822,6 +851,66 @@ const methods = {
  		}
  	},
  

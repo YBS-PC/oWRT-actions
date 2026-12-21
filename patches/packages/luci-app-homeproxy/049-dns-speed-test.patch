@@ -13,24 +13,28 @@ from the running one (the same servers and outbounds, a DNS inbound per
 server), dns_test.sh runs it and asks, all servers at once; the times are
 those sing-box logs for each exchange, so starting a program is not in
 them. The same server under several names is tested once. Average, min,
-max and the queries without an answer.
+max and the queries without an answer. A test configuration sing-box
+does not take, or a test sing-box that gets no query (it did not
+start), is reported with the reason (sing-box check, its output, the
+errors of its log) instead of a table with no answers.
 
 Checked: sing-box 1.14.10, servers answering in 20 and 200 ms, a closed
 port and an address with no server: 20-21 ms, 201 ms, no answer 2/2;
-the page in Chromium.
+a configuration with an unknown transport and a sing-box that does not
+start: the reason is shown; the page in Chromium.
 ---
- .../resources/view/homeproxy/status.js        |  84 +++++++++++
- po/ru/homeproxy.po                            |  48 +++++++
- root/etc/homeproxy/scripts/dns_test.sh        |  42 ++++++
- root/usr/share/rpcd/ucode/luci.homeproxy      | 131 ++++++++++++++++++
- 4 files changed, 305 insertions(+)
+ .../resources/view/homeproxy/status.js        |  87 ++++++++++
+ po/ru/homeproxy.po                            |  56 +++++++
+ root/etc/homeproxy/scripts/dns_test.sh        |  43 +++++
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 150 ++++++++++++++++++
+ 4 files changed, 336 insertions(+)
  create mode 100644 root/etc/homeproxy/scripts/dns_test.sh
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
-index bef8a30..f24cc44 100644
+index 0bb6880..87cb881 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/status.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/status.js
-@@ -818,6 +818,87 @@ function getSnapshots() {
+@@ -820,6 +820,90 @@ function getSnapshots() {
  	return map_el;
  }
  
@@ -67,7 +71,10 @@ index bef8a30..f24cc44 100644
 +				'not running': _('HomeProxy is not running.'),
 +				'busy': _('Another test is running, try again in a minute.'),
 +				'bad names': _('Expecting: %s').format(_('1 to 10 domain names')),
-+				'no servers': _('No DNS servers to test.')
++				'no servers': _('No DNS servers to test.'),
++				'config': _('sing-box does not take the test configuration: %s').format(res.message || ''),
++				'no queries': _('The test sing-box got no queries (it did not start?)') + (res.message ? ': ' + res.message : '.'),
++				'rpc': _('No answer from the router in time.')
 +			}[res.error] || _('Unknown error: %s').format(res.error || '')));
 +			return;
 +		}
@@ -118,7 +125,7 @@ index bef8a30..f24cc44 100644
  return view.extend({
  	render() {
  		let m, s, o;
-@@ -876,6 +957,9 @@ return view.extend({
+@@ -878,6 +962,9 @@ return view.extend({
  		o = s.option(form.DummyValue, '_dns_check');
  		o.render = L.bind(getDnsCheck, this);
  
@@ -129,14 +136,13 @@ index bef8a30..f24cc44 100644
  		o.render = L.bind(getDnsJournal, this);
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index b3c08b4..5ef429e 100644
+index 0391f46..a0d4eaf 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -4340,3 +4340,51 @@ msgstr ""
- "С этой опцией новые соединения в WAN отбрасываются, пока правила не вернутся "
+@@ -4323,6 +4323,54 @@ msgstr ""
  "(клиенты повторят их), но не дольше 60 с. Открытые соединения и собственный "
  "трафик роутера не затрагиваются; остановку службы опция не касается."
-+
+ 
 +#: htdocs/luci-static/resources/view/homeproxy/status.js
 +msgid "1 to 10 domain names"
 +msgstr "от 1 до 10 имён доменов"
@@ -184,12 +190,28 @@ index b3c08b4..5ef429e 100644
 +#: htdocs/luci-static/resources/view/homeproxy/status.js
 +msgid "Speed of the DNS servers"
 +msgstr "Скорость DNS-серверов"
++
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "No answer from the router in time."
+ msgstr "Роутер не ответил вовремя."
+@@ -4364,3 +4412,11 @@ msgstr ""
+ "URLTest). Реальная — тот же запрос ещё раз по этому соединению: время "
+ "прохождения данных через узел. Замер идёт с роутера, а не с клиента; узлы не "
+ "обязательно должны использоваться."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "sing-box does not take the test configuration: %s"
++msgstr "sing-box не принимает тестовую конфигурацию: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The test sing-box got no queries (it did not start?)"
++msgstr "Тестовый sing-box не получил запросов (не запустился?)"
 diff --git a/root/etc/homeproxy/scripts/dns_test.sh b/root/etc/homeproxy/scripts/dns_test.sh
 new file mode 100644
-index 0000000..d3140d8
+index 0000000..ab59259
 --- /dev/null
 +++ b/root/etc/homeproxy/scripts/dns_test.sh
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,43 @@
 +#!/bin/sh
 +# SPDX-License-Identifier: GPL-2.0-only
 +#
@@ -205,7 +227,8 @@ index 0000000..d3140d8
 +COUNT="$3"
 +shift 3
 +
-+/usr/bin/sing-box run -c "$CONF" >"/dev/null" 2>&1 &
++# what sing-box says before its log is open goes to <config>.out
++/usr/bin/sing-box run -c "$CONF" >"$CONF.out" 2>&1 &
 +SB_PID="$!"
 +
 +i=0
@@ -233,10 +256,10 @@ index 0000000..d3140d8
 +wait "$SB_PID" 2>"/dev/null"
 +exit 0
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 36e6295..bef7aaa 100644
+index 6a06efc..a038e3b 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
-@@ -1014,6 +1014,137 @@ const methods = {
+@@ -1040,6 +1040,156 @@ const methods = {
  		}
  	},
  
@@ -325,20 +348,36 @@ index 36e6295..bef7aaa 100644
 +			if (conf.endpoints == null)
 +				delete test.endpoints;
 +			writefile(`${lock}/test.json`, sprintf('%J\n', test));
++			/* the configuration made from the running one: sing-box must take it */
++			const fd = popen(`/usr/bin/sing-box check -c ${lock}/test.json 2>&1`);
++			const check_out = fd ? fd.read('all') : '';
++			if ((fd ? fd.close() : 1) !== 0) {
++				system(`rm -rf ${lock}`);
++				return { result: false, error: 'config', message: trim(replace(replace(split(trim(check_out || ''), '\n')[0] || '',
++					/\x1b\[[0-9;]*m/g, ''), /^[A-Z]+\[[0-9]+\] (decode config at [^:]+: )?/, '')) };
++			}
 +			system(`sh ${HP_DIR}/scripts/dns_test.sh ${lock}/test.json ${port} ${length(servers)} ` +
 +				join(' ', map(names, shellquote)));
 +
 +			/* [id time] inbound/direct[dns-test-N]: inbound packet connection ...
 +			 * [id time] dns: exchanged <name> <rcode> <ttl> / exchange failed */
-+			let conn = {}, res = map(servers, () => ({ times: [], failed: 0 }));
++			let conn = {}, res = map(servers, () => ({ times: [], failed: 0 })), errors = [], seen_conn = false;
++			for (let l in split(readfile(`${lock}/test.json.out`) || '', '\n')) {
++				l = trim(replace(l, /\x1b\[[0-9;]*m/g, ''));
++				if (match(l, /^(FATAL|ERROR)/) && length(errors) < 3)
++					push(errors, l);
++			}
 +			for (let l in split(readfile(log) || '', '\n')) {
 +				l = replace(l, /\x1b\[[0-9;]*m/g, '');
++				if (match(l, /^(FATAL|ERROR)/) && length(errors) < 3)
++					push(errors, l);
 +				const m = match(l, /\[([0-9]+) ([0-9.]+)(ms|s)\] (.*)$/);
 +				if (!m)
 +					continue;
 +				const c = match(m[4], /^inbound\/direct\[dns-test-([0-9]+)\]: inbound/);
 +				if (c) {
 +					conn[m[1]] = int(c[1]);
++					seen_conn = true;
 +					continue;
 +				}
 +				const i = conn[m[1]];
@@ -353,6 +392,9 @@ index 36e6295..bef7aaa 100644
 +					res[i].failed++;
 +			}
 +			system(`rm -rf ${lock}`);
++			/* no query reached sing-box: it did not start or listen */
++			if (!seen_conn)
++				return { result: false, error: 'no queries', message: join(' / ', errors) || null };
 +
 +			for (let i, sv in servers) {
 +				const t = res[i].times;

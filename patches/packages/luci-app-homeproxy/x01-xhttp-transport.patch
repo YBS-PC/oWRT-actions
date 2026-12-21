@@ -88,10 +88,10 @@ limits and a bad table inside downloadSettings.
  5 files changed, 473 insertions(+), 11 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index d96c3b0..447432c 100644
+index 61d010e..91c96f2 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
-@@ -123,14 +123,44 @@ function allowInsecureConfirm(ev, _section_id, value) {
+@@ -127,14 +127,44 @@ function allowInsecureConfirm(ev, _section_id, value) {
   * ...) would make sing-box reject the whole configuration, so such a link is
   * not imported. "raw" is the newer Xray name of plain TCP. */
  const supported_transports = ['grpc', 'h2', 'http', 'httpupgrade', 'quic', 'ws'];
@@ -139,7 +139,7 @@ index d96c3b0..447432c 100644
  }
  
  function parseShareLink(uri, features) {
-@@ -318,7 +348,7 @@ function parseShareLink(uri, features) {
+@@ -322,7 +352,7 @@ function parseShareLink(uri, features) {
  			if (!url.username)
  				return null;
  			/* Unsupported transport */
@@ -148,7 +148,7 @@ index d96c3b0..447432c 100644
  				return null;
  
  			config = {
-@@ -344,6 +374,10 @@ function parseShareLink(uri, features) {
+@@ -348,6 +378,10 @@ function parseShareLink(uri, features) {
  					config.ws_path = config.ws_path.split('?ed=')[0];
  				}
  				break;
@@ -159,7 +159,7 @@ index d96c3b0..447432c 100644
  			}
  
  			break;
-@@ -377,7 +411,7 @@ function parseShareLink(uri, features) {
+@@ -381,7 +415,7 @@ function parseShareLink(uri, features) {
  			params = url.searchParams;
  
  			/* Unsupported transport */
@@ -168,7 +168,7 @@ index d96c3b0..447432c 100644
  				return null;
  			else if (params.get('type') === 'quic' && ((params.get('quicSecurity') && params.get('quicSecurity') !== 'none') || !features.with_quic))
  				return null;
-@@ -417,6 +451,10 @@ function parseShareLink(uri, features) {
+@@ -421,6 +455,10 @@ function parseShareLink(uri, features) {
  				config.httpupgrade_host = params.get('host') ? decodeURIComponent(params.get('host')) : null;
  				config.http_path = params.get('path') ? decodeURIComponent(params.get('path')) : null;
  				break;
@@ -179,7 +179,7 @@ index d96c3b0..447432c 100644
  			case 'ws':
  				config.ws_host = params.get('host') ? decodeURIComponent(params.get('host')) : null;
  				config.ws_path = params.get('path') ? decodeURIComponent(params.get('path')) : null;
-@@ -440,7 +478,7 @@ function parseShareLink(uri, features) {
+@@ -444,7 +482,7 @@ function parseShareLink(uri, features) {
  			if (uri.v != '2')
  				return null;
  			/* Unsupported transports */
@@ -188,7 +188,7 @@ index d96c3b0..447432c 100644
  				return null;
  			else if (uri.net === 'quic' && ((uri.type && uri.type !== 'none') || !features.with_quic))
  				return null;
-@@ -480,6 +518,13 @@ function parseShareLink(uri, features) {
+@@ -484,6 +522,13 @@ function parseShareLink(uri, features) {
  				config.httpupgrade_host = uri.host;
  				config.http_path = uri.path;
  				break;
@@ -202,7 +202,7 @@ index d96c3b0..447432c 100644
  			case 'ws':
  				config.ws_host = uri.host;
  				config.ws_path = uri.path;
-@@ -934,15 +979,24 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+@@ -938,15 +983,24 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
  	o.value('httpupgrade', _('HTTPUpgrade'));
  	o.value('quic', _('QUIC'));
  	o.value('ws', _('WebSocket'));
@@ -227,7 +227,7 @@ index d96c3b0..447432c 100644
  		else
  			desc.innerHTML = _('No TCP transport, plain HTTP is merged into the HTTP transport.');
  
-@@ -992,6 +1046,7 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+@@ -996,6 +1050,7 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
  	o = s.option(form.Value, 'http_path', _('Path'));
  	o.depends('transport', 'http');
  	o.depends('transport', 'httpupgrade');
@@ -235,7 +235,7 @@ index d96c3b0..447432c 100644
  	o.modalonly = true;
  
  	o = s.option(form.Value, 'http_method', _('Method'));
-@@ -1039,6 +1094,53 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+@@ -1043,6 +1098,53 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
  	o.modalonly = true;
  	/* WebSocket config end */
  
@@ -730,7 +730,7 @@ index 5e99ea6..2346f2c 100755
  				config.ws_host = uri.host;
  				config.ws_path = uri.path;
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index bef7aaa..7daa0f0 100644
+index a038e3b..6eb86d1 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -23,6 +23,30 @@ function hasKernelModule(kmod) {
@@ -764,7 +764,7 @@ index bef7aaa..7daa0f0 100644
  /* "Check a domain" (rpcd dns_check): the DNS rules of the running
   * configuration for a domain and a query type, without a query. The client
   * (address, port, inbound...), the answer (ip_cidr...) and remote rule sets
-@@ -1240,6 +1264,7 @@ const methods = {
+@@ -1285,6 +1309,7 @@ const methods = {
  			features.hp_has_tcp_brutal = hasKernelModule('brutal.ko');
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');

@@ -50,10 +50,10 @@ index e1f9ff7..00948e8 100644
  
  		/* DNS servers start */
 diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
-index a85bf38..bef8a30 100644
+index 43fc557..0bb6880 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/status.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/status.js
-@@ -508,6 +508,13 @@ function getDnsJournal() {
+@@ -510,6 +510,13 @@ function getDnsJournal() {
  	});
  	const blocked_el = E('input', { 'type': 'checkbox' });
  	const stats_el = E('input', { 'type': 'checkbox' });
@@ -67,7 +67,7 @@ index a85bf38..bef8a30 100644
  	const stats_div = E('div', { 'style': 'align-items: flex-start; display: flex; flex-wrap: wrap; gap: 1em; margin-bottom: 1em;' });
  	const table = E('table', { 'class': 'table' });
  	const counts_el = E('span', { 'style': 'margin-left: 8px; font-weight: normal; font-size: smaller;' });
-@@ -558,9 +565,12 @@ function getDnsJournal() {
+@@ -560,9 +567,12 @@ function getDnsJournal() {
  			dom.content(stats_div, []);
  			return;
  		}
@@ -81,7 +81,7 @@ index a85bf38..bef8a30 100644
  				if (!pick || pick(e))
  					c[key(e)] = (c[key(e)] || 0) + 1;
  			return Object.entries(c).sort((a, b) => b[1] - a[1]).slice(0, 10);
-@@ -573,7 +583,13 @@ function getDnsJournal() {
+@@ -575,7 +585,13 @@ function getDnsJournal() {
  			...(rows.length ? rows.map((r) => E('tr', { 'class': 'tr' }, [ cell(r[0]), E('td', { 'class': 'td' }, r[1]) ])) :
  				[ E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': 2 }, _('No queries.'))) ])
  		]);
@@ -95,7 +95,7 @@ index a85bf38..bef8a30 100644
  			tableOf(_('Blocked domains'), top((e) => e.domain, (e) => e.result === 'blocked'), (d) => domainCell(d)),
  			tableOf(_('Domains'), top((e) => e.domain), (d) => domainCell(d)),
  			tableOf(_('Clients'), top((e) => e.client), (c) => E('td', { 'class': 'td' }, clientName(c)))
-@@ -637,6 +653,7 @@ function getDnsJournal() {
+@@ -639,6 +655,7 @@ function getDnsJournal() {
  	filter_el.addEventListener('input', draw);
  	blocked_el.addEventListener('change', draw);
  	stats_el.addEventListener('change', draw);
@@ -103,7 +103,7 @@ index a85bf38..bef8a30 100644
  	/* new rows move the others down: no refresh under the pointer */
  	table.addEventListener('mouseenter', () => {
  		paused = true;
-@@ -685,6 +702,7 @@ function getDnsJournal() {
+@@ -687,6 +704,7 @@ function getDnsJournal() {
  			filter_el,
  			E('label', { 'style': 'margin-left: 8px;' }, [ blocked_el, ' ', _('Blocked only') ]),
  			E('label', { 'style': 'margin-left: 8px;' }, [ stats_el, ' ', _('Statistics') ]),
@@ -112,14 +112,13 @@ index a85bf38..bef8a30 100644
  				'class': 'btn cbi-button cbi-button-action',
  				'style': 'margin-left: 4px;',
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index ddc0259..97e6900 100644
+index ab10140..4a48d1b 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -4182,3 +4182,55 @@ msgstr "перед восстановлением"
- #: htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -4183,6 +4183,58 @@ msgstr "перед восстановлением"
  msgid "by hand"
  msgstr "вручную"
-+
+ 
 +#: htdocs/luci-static/resources/view/homeproxy/status.js
 +msgid "%d queries in the period, %d blocked."
 +msgstr "За период %d запросов, заблокировано %d."
@@ -171,6 +170,10 @@ index ddc0259..97e6900 100644
 +#: htdocs/luci-static/resources/view/homeproxy/status.js
 +msgid "last hour"
 +msgstr "последний час"
++
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "No answer from the router in time."
+ msgstr "Роутер не ответил вовремя."
 diff --git a/root/etc/homeproxy/scripts/dns_journal.uc b/root/etc/homeproxy/scripts/dns_journal.uc
 index 467b26e..f53fcf7 100755
 --- a/root/etc/homeproxy/scripts/dns_journal.uc

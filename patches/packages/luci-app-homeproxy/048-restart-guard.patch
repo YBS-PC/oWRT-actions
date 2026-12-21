@@ -38,14 +38,13 @@ index 4f718c0..10bcea5 100644
  		/* Routing settings start */
  		o = s.taboption('routing', form.SectionValue, '_routing', form.NamedSection, 'routing', 'homeproxy');
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 0445621..b3c08b4 100644
+index 3fe94b7..0391f46 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -4322,3 +4322,21 @@ msgstr ""
- #: htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -4305,6 +4305,24 @@ msgstr ""
  msgid "another node"
  msgstr "другой узел"
-+
+ 
 +#: htdocs/luci-static/resources/view/homeproxy/client.js
 +msgid "Hold new connections while restarting"
 +msgstr "Задерживать новые соединения при перезапуске"
@@ -63,6 +62,10 @@ index 0445621..b3c08b4 100644
 +"С этой опцией новые соединения в WAN отбрасываются, пока правила не вернутся "
 +"(клиенты повторят их), но не дольше 60 с. Открытые соединения и собственный "
 +"трафик роутера не затрагиваются; остановку службы опция не касается."
++
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "No answer from the router in time."
+ msgstr "Роутер не ответил вовремя."
 diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
 index 6fbb6c2..66f6133 100755
 --- a/root/etc/init.d/homeproxy

@@ -100,14 +100,13 @@ index 00948e8..4f718c0 100644
  		/* Routing nodes end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index f2ba7d7..0445621 100644
+index c0cb920..3fe94b7 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -4304,3 +4304,21 @@ msgstr "отказ"
- #: htdocs/luci-static/resources/view/homeproxy/node.js
+@@ -4287,6 +4287,24 @@ msgstr "отказ"
  msgid "timeout"
  msgstr "нет ответа"
-+
+ 
 +#: htdocs/luci-static/resources/view/homeproxy/client.js
 +msgid "Backup node"
 +msgstr "Резервный узел"
@@ -125,6 +124,10 @@ index f2ba7d7..0445621 100644
 +#: htdocs/luci-static/resources/view/homeproxy/client.js
 +msgid "another node"
 +msgstr "другой узел"
++
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "No answer from the router in time."
+ msgstr "Роутер не ответил вовремя."
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
 index 2ab12a5..ebbd5b5 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc

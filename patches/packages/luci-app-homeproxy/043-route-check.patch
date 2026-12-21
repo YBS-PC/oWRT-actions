@@ -17,21 +17,27 @@ HTTP, 53: DNS); on another port a match by name depends on sniffing.
 Conditions on the client (source address, port, process) and an unknown
 protocol make a rule "may match", the next rules are shown too.
 
+LuCI waits 20 s for rpcd, and rpcd answers one call at a time: a domain
+gets one IPv4 and one IPv6 address, an AdGuard rule set (names only) is
+matched by the name only, and after 10 s the rule sets left are shown as
+not checked. The page asks the DNS part first and the routing part
+after it, so a slow routing part does not take the DNS part with it.
+
 Checked: rpcd route_check on a configuration with a rule set, domain,
 IP, network+port, client and protocol rules: a domain by its address, by
 the rule set (an AdGuard exception does not match), UDP 443 rejected,
 an address alone, an unknown port (name from sniffing), a bad name; the
 page in Chromium.
 ---
- .../resources/view/homeproxy/status.js        | 113 +++++-
- po/ru/homeproxy.po                            |  72 ++++
+ .../resources/view/homeproxy/status.js        | 117 +++++-
+ po/ru/homeproxy.po                            |  84 +++++
  root/etc/homeproxy/scripts/generate_client.uc |  26 +-
  root/etc/init.d/homeproxy                     |   3 +-
- root/usr/share/rpcd/ucode/luci.homeproxy      | 321 +++++++++++++++++-
- 5 files changed, 519 insertions(+), 16 deletions(-)
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 338 +++++++++++++++++-
+ 5 files changed, 551 insertions(+), 17 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
-index 089115d..5c80d84 100644
+index 089115d..7221d8d 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/status.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/status.js
 @@ -12,6 +12,7 @@
@@ -75,7 +81,16 @@ index 089115d..5c80d84 100644
  	const map_el = E('div', { 'class': 'cbi-map' });
  
  	const deps = {
-@@ -294,12 +313,20 @@ function getDnsCheck() {
+@@ -259,7 +278,7 @@ function getDnsCheck() {
+ 	};
+ 	const setText = (rs) => {
+ 		const state = (rs[1] === true) ? _('matches') : (rs[1] === false) ? _('does not match') :
+-			(rs[2] === 'remote') ? _('remote, not checked') : _('no file');
++			(rs[2] === 'remote') ? _('remote, not checked') : (rs[2] === 'time') ? _('not checked: no time left') : _('no file');
+ 		return '%s (%s)'.format(rs[0], state);
+ 	};
+ 	const marks = {
+@@ -294,12 +313,21 @@ function getDnsCheck() {
  		return _('DNS rule');
  	};
  
@@ -83,7 +98,8 @@ index 089115d..5c80d84 100644
 +		'not running': _('HomeProxy is not running with the routing mode "Custom routing".'),
 +		'bad domain': _('Not a domain name.'),
 +		'bad target': _('Not a domain name or an address.'),
-+		'bad port': _('Not a port.')
++		'bad port': _('Not a port.'),
++		'rpc': _('No answer from the router in time.')
 +	}[e] || _('Unknown error: %s').format(e || ''));
 +
  	const show = (res) => {
@@ -100,7 +116,7 @@ index 089115d..5c80d84 100644
  			return;
  		}
  
-@@ -337,12 +364,77 @@ function getDnsCheck() {
+@@ -337,12 +365,78 @@ function getDnsCheck() {
  		]);
  	};
  
@@ -109,6 +125,7 @@ index 089115d..5c80d84 100644
 +		'client': _('the client'),
 +		'protocol': _('the protocol of the traffic'),
 +		'sniff': _('the name sniffed from the traffic'),
++		'time': _('a rule set not checked: no time left'),
 +		'regex': _('a regex sing-box takes and this check does not'),
 +		'other': _('other conditions')
 +	};
@@ -140,7 +157,7 @@ index 089115d..5c80d84 100644
 +			else
 +				head = [ name, ': ', routeAction(s), ' ', E('em', {},
 +					_('if it matches, it depends on: %s').format([...new Set((s.depends || []).map((d) => routeDeps[d] ||
-+						(/^(missing|remote):/.test(d) ? _('a rule set') : null)).filter((d) => d))].join(', ') || _('a rule set'))) ];
++						(/^(missing|remote):/.test(d) ? _('a rule set') : /^time:/.test(d) ? routeDeps.time : null)).filter((d) => d))].join(', ') || _('a rule set'))) ];
 +			let more = [];
 +			if (s.rule_sets && s.rule_sets.length)
 +				more.push(E('div', {}, _('Rule sets: %s').format(s.rule_sets.map(setText).join(', '))));
@@ -170,17 +187,17 @@ index 089115d..5c80d84 100644
 +		const is_ip = !!(validation.parseIPv4(d) || validation.parseIPv6(d));
 +		dom.content(result_el, is_ip ? '' : E('em', {}, _('Checking...')));
 +		dom.content(route_el, E('em', {}, _('Checking...')));
-+		return Promise.all([
-+			is_ip ? Promise.resolve(null) : L.resolveDefault(callDnsCheck(d, type_el.value), { result: false, error: 'rpc' }),
-+			L.resolveDefault(callRouteCheck(d, net_el.value, parseInt(port_el.value) || 443), { result: false, error: 'rpc' })
-+		]).then((r) => {
-+			show(r[0]);
-+			showRoute(r[1]);
-+		});
++		/* one after the other: rpcd answers one call at a time, and the
++		 * DNS part is there before the routing part */
++		return (is_ip ? Promise.resolve(null) :
++			L.resolveDefault(callDnsCheck(d, type_el.value), { result: false, error: 'rpc' })).then((r) => {
++			show(r);
++			return L.resolveDefault(callRouteCheck(d, net_el.value, parseInt(port_el.value) || 443), { result: false, error: 'rpc' });
++		}).then(showRoute);
  	};
  
  	domain_el.addEventListener('keydown', (ev) => {
-@@ -358,11 +450,13 @@ function getDnsCheck() {
+@@ -358,11 +452,13 @@ function getDnsCheck() {
  	};
  
  	dom.content(map_el, [
@@ -195,7 +212,7 @@ index 089115d..5c80d84 100644
  				E('button', {
  					'class': 'btn cbi-button cbi-button-action',
  					'style': 'margin-left: 4px;',
-@@ -370,7 +464,10 @@ function getDnsCheck() {
+@@ -370,7 +466,10 @@ function getDnsCheck() {
  				}, [ _('Check') ])
  			]),
  			E('small', {}, _('Which DNS rules of the running configuration apply to the domain, without a query. The client and the answer of a DNS server are not known here: a rule with conditions on them may match. A click on a domain in the DNS journal checks it.')),
@@ -208,10 +225,10 @@ index 089115d..5c80d84 100644
  	]);
  	return map_el;
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 63d9700..89ba30a 100644
+index 63d9700..2faef85 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -4023,3 +4023,75 @@ msgstr ""
+@@ -4023,3 +4023,87 @@ msgstr ""
  "них нет. Обнаружение служб в LAN (mDNS) идёт мимо DNS-сервера, его это не "
  "касается. Обратные запросы к адресам LAN при включённом DNS-сервере LAN и "
  "так уходят в dnsmasq."
@@ -287,6 +304,18 @@ index 63d9700..89ba30a 100644
 +#: htdocs/luci-static/resources/view/homeproxy/status.js
 +msgid "the protocol of the traffic"
 +msgstr "протокола трафика"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No answer from the router in time."
++msgstr "Роутер не ответил вовремя."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "a rule set not checked: no time left"
++msgstr "набора правил, не проверенного из-за нехватки времени"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "not checked: no time left"
++msgstr "не проверен: не хватило времени"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
 index 0a9b5da..64ad0fe 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
@@ -360,10 +389,10 @@ index b3a5406..dd5bfbf 100755
  	log "Service stopped."
  }
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 226590c..61cb430 100644
+index 226590c..feecc97 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
-@@ -54,9 +54,12 @@ function tag_sections(tag) {
+@@ -54,9 +54,15 @@ function tag_sections(tag) {
  	return m ? split(m[1], '+') : null;
  }
  
@@ -376,10 +405,13 @@ index 226590c..61cb430 100644
 +	const key = (value === ctx.domain) ? tag : `${tag}|${value}`;
 +	if (exists(ctx.sets, key))
 +		return ctx.sets[key];
++	/* route_check: rpc waits 20 s, a big rule set takes a while to load */
++	if (ctx.deadline && time() > ctx.deadline)
++		return { match: null, why: 'time' };
  
  	const def = ctx.rule_sets[tag];
  	let res = { match: null, why: null }, file = null, format = def?.format || 'source';
-@@ -70,7 +73,7 @@ function check_ruleset(ctx, tag) {
+@@ -70,7 +76,7 @@ function check_ruleset(ctx, tag) {
  		res.why = (def?.type === 'remote') ? 'remote' : 'missing';
  
  	if (file) {
@@ -388,7 +420,7 @@ index 226590c..61cb430 100644
  		const out = fd ? fd.read('all') : '';
  		const code = fd ? fd.close() : 1;
  		if (code === 0)
-@@ -80,7 +83,7 @@ function check_ruleset(ctx, tag) {
+@@ -80,7 +86,7 @@ function check_ruleset(ctx, tag) {
  		if (def.type === 'inline')
  			unlink(file);
  	}
@@ -397,7 +429,7 @@ index 226590c..61cb430 100644
  	return res;
  }
  
-@@ -166,6 +169,215 @@ function check_rule(ctx, r) {
+@@ -166,6 +172,220 @@ function check_rule(ctx, r) {
  	return [ st, uniq(deps) ];
  }
  
@@ -456,7 +488,10 @@ index 226590c..61cb430 100644
 +			if (match(l, /^Name:/))
 +				seen_name = true;
 +			const m = seen_name ? match(l, /^Address( [0-9]+)?:[ \t]*([0-9a-fA-F.:]+)$/) : null;
-+			if (m && iptoarr(m[2]) && !(m[2] in addrs) && length(addrs) < 4)
++			/* one address of each family: each one is a run of sing-box
++			 * per rule set */
++			if (m && iptoarr(m[2]) && !(m[2] in addrs) &&
++			    !length(filter(addrs, (a) => length(iptoarr(a)) === length(iptoarr(m[2])))))
 +				push(addrs, m[2]);
 +		}
 +		fd.close();
@@ -537,7 +572,9 @@ index 226590c..61cb430 100644
 +			continue;
 +		}
 +		let any = false, unknown = false;
-+		for (let v in [ ...(name ? [ name ] : []), ...addrs ]) {
++		/* AdGuard rule sets (homeproxy builds them) have names only */
++		const values = ctx.names_only[tag] ? (name ? [ name ] : []) : [ ...(name ? [ name ] : []), ...addrs ];
++		for (let v in values) {
 +			const res = check_ruleset(ctx, tag, v);
 +			if (res.match === true && v === name && !ctx.protocol) {
 +				unknown = true;
@@ -613,7 +650,7 @@ index 226590c..61cb430 100644
  const methods = {
  	acllist_read: {
  		args: { type: 'type' },
-@@ -494,6 +706,105 @@ const methods = {
+@@ -494,6 +714,114 @@ const methods = {
  		}
  	},
  
@@ -665,8 +702,17 @@ index 226590c..61cb430 100644
 +			const addrs = is_ip ? [ target ] : resolve_name(target);
 +			const protocol = (port === 443) ? ((network === 'udp') ? 'quic' : 'tls') :
 +				(port === 80 && network === 'tcp') ? 'http' : (port === 53) ? 'dns' : null;
++			let manifest = {};
++			try {
++				manifest = json(readfile(`${RUN_DIR}/adguard/manifest.json`) || '{}');
++			} catch (e) {
++				manifest = {};
++			}
++			let names_only = {};
++			for (let t in keys(manifest.built || {}))
++				names_only[t] = true;
 +			let ctx = { domain: is_ip ? null : target, addrs: addrs, network: network, port: port,
-+				protocol: protocol, sets: {}, rule_sets: {} };
++				protocol: protocol, sets: {}, rule_sets: {}, names_only: names_only, deadline: time() + 10 };
 +			for (let rs in (conf.route?.rule_set || []))
 +				ctx.rule_sets[rs.tag] = rs;
 +
