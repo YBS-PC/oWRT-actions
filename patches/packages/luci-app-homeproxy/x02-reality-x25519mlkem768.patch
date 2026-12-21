@@ -79,7 +79,7 @@ index 91c96f2..10365f6 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index a0d4eaf..abc45f8 100644
+index df505a7..2b204f6 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3725,6 +3725,21 @@ msgstr "без изменений"
@@ -204,7 +204,7 @@ index 2346f2c..ad89c88 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 6eb86d1..aa528a5 100644
+index 3aed56c..849198a 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -47,6 +47,31 @@ function hasXHTTP() {
@@ -239,7 +239,7 @@ index 6eb86d1..aa528a5 100644
  /* "Check a domain" (rpcd dns_check): the DNS rules of the running
   * configuration for a domain and a query type, without a query. The client
   * (address, port, inbound...), the answer (ip_cidr...) and remote rule sets
-@@ -1310,6 +1335,7 @@ const methods = {
+@@ -1320,6 +1345,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = hasXHTTP();

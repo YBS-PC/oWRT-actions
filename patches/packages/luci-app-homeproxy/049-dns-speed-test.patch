@@ -10,7 +10,8 @@ QUIC, HTTP/3) gets some names (example.com, example.org and example.net
 by default) one after another, without the cache, through the route it
 has there (direct, through a node). rpcd makes a configuration of its own
 from the running one (the same servers and outbounds, a DNS inbound per
-server), dns_test.sh runs it and asks, all servers at once; the times are
+server on a free port, skipping busy ones such as mDNS on 5353),
+dns_test.sh runs it and asks, all servers at once; the times are
 those sing-box logs for each exchange, so starting a program is not in
 them. The same server under several names is tested once. Average, min,
 max and the queries without an answer. A test configuration sing-box
@@ -21,20 +22,21 @@ errors of its log) instead of a table with no answers.
 Checked: sing-box 1.14.10, servers answering in 20 and 200 ms, a closed
 port and an address with no server: 20-21 ms, 201 ms, no answer 2/2;
 a configuration with an unknown transport and a sing-box that does not
-start: the reason is shown; the page in Chromium.
+start: the reason is shown; a busy port among them is skipped; the page
+in Chromium.
 ---
- .../resources/view/homeproxy/status.js        |  87 ++++++++++
- po/ru/homeproxy.po                            |  56 +++++++
- root/etc/homeproxy/scripts/dns_test.sh        |  43 +++++
- root/usr/share/rpcd/ucode/luci.homeproxy      | 150 ++++++++++++++++++
- 4 files changed, 336 insertions(+)
+ .../resources/view/homeproxy/status.js        |  88 ++++++++++
+ po/ru/homeproxy.po                            |  60 +++++++
+ root/etc/homeproxy/scripts/dns_test.sh        |  41 +++++
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 160 ++++++++++++++++++
+ 4 files changed, 349 insertions(+)
  create mode 100644 root/etc/homeproxy/scripts/dns_test.sh
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
-index 0bb6880..87cb881 100644
+index 0bb6880..37f701c 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/status.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/status.js
-@@ -820,6 +820,90 @@ function getSnapshots() {
+@@ -820,6 +820,91 @@ function getSnapshots() {
  	return map_el;
  }
  
@@ -72,6 +74,7 @@ index 0bb6880..87cb881 100644
 +				'busy': _('Another test is running, try again in a minute.'),
 +				'bad names': _('Expecting: %s').format(_('1 to 10 domain names')),
 +				'no servers': _('No DNS servers to test.'),
++				'no ports': _('No free ports for the test.'),
 +				'config': _('sing-box does not take the test configuration: %s').format(res.message || ''),
 +				'no queries': _('The test sing-box got no queries (it did not start?)') + (res.message ? ': ' + res.message : '.'),
 +				'rpc': _('No answer from the router in time.')
@@ -125,7 +128,7 @@ index 0bb6880..87cb881 100644
  return view.extend({
  	render() {
  		let m, s, o;
-@@ -878,6 +962,9 @@ return view.extend({
+@@ -878,6 +963,9 @@ return view.extend({
  		o = s.option(form.DummyValue, '_dns_check');
  		o.render = L.bind(getDnsCheck, this);
  
@@ -136,7 +139,7 @@ index 0bb6880..87cb881 100644
  		o.render = L.bind(getDnsJournal, this);
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 0391f46..a0d4eaf 100644
+index 0391f46..df505a7 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -4323,6 +4323,54 @@ msgstr ""
@@ -194,7 +197,7 @@ index 0391f46..a0d4eaf 100644
  #: htdocs/luci-static/resources/view/homeproxy/status.js
  msgid "No answer from the router in time."
  msgstr "Роутер не ответил вовремя."
-@@ -4364,3 +4412,11 @@ msgstr ""
+@@ -4364,3 +4412,15 @@ msgstr ""
  "URLTest). Реальная — тот же запрос ещё раз по этому соединению: время "
  "прохождения данных через узел. Замер идёт с роутера, а не с клиента; узлы не "
  "обязательно должны использоваться."
@@ -206,26 +209,30 @@ index 0391f46..a0d4eaf 100644
 +#: htdocs/luci-static/resources/view/homeproxy/status.js
 +msgid "The test sing-box got no queries (it did not start?)"
 +msgstr "Тестовый sing-box не получил запросов (не запустился?)"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No free ports for the test."
++msgstr "Нет свободных портов для проверки."
 diff --git a/root/etc/homeproxy/scripts/dns_test.sh b/root/etc/homeproxy/scripts/dns_test.sh
 new file mode 100644
-index 0000000..ab59259
+index 0000000..94a87c6
 --- /dev/null
 +++ b/root/etc/homeproxy/scripts/dns_test.sh
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,41 @@
 +#!/bin/sh
 +# SPDX-License-Identifier: GPL-2.0-only
 +#
 +# Speed test of DNS servers (rpcd dns_test): runs sing-box with the test
 +# configuration rpcd made from the running one (a DNS inbound per server on
-+# consecutive ports, the cache off, the debug log to a file) and sends each
++# the ports given, the cache off, the debug log to a file) and sends each
 +# server the names one after another, all servers at once. sing-box logs the
 +# time of every exchange; rpcd reads it from the log.
-+#   dns_test.sh <config> <first port> <servers> <name>...
++#   dns_test.sh <config> <port>,<port>,... <name>...
 +
 +CONF="$1"
-+PORT="$2"
-+COUNT="$3"
-+shift 3
++PORTS="$(echo "$2" | tr ',' ' ')"
++PORT="${PORTS%% *}"
++shift 2
 +
 +# what sing-box says before its log is open goes to <config>.out
 +/usr/bin/sing-box run -c "$CONF" >"$CONF.out" 2>&1 &
@@ -240,15 +247,13 @@ index 0000000..ab59259
 +done
 +
 +PIDS=""
-+i=0
-+while [ "$i" -lt "$COUNT" ]; do
++for p in $PORTS; do
 +	(
 +		for name in "$@"; do
-+			nslookup -type=a -port="$((PORT + i))" -timeout=3 -retry=1 "$name" 127.0.0.1 >"/dev/null" 2>&1
++			nslookup -type=a -port="$p" -timeout=3 -retry=1 "$name" 127.0.0.1 >"/dev/null" 2>&1
 +		done
 +	) &
 +	PIDS="$PIDS $!"
-+	i=$((i + 1))
 +done
 +
 +[ -z "$PIDS" ] || wait $PIDS
@@ -256,10 +261,10 @@ index 0000000..ab59259
 +wait "$SB_PID" 2>"/dev/null"
 +exit 0
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 6a06efc..a038e3b 100644
+index 6a06efc..30cee5f 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
-@@ -1040,6 +1040,156 @@ const methods = {
+@@ -1040,6 +1040,166 @@ const methods = {
  		}
  	},
  
@@ -320,9 +325,19 @@ index 6a06efc..a038e3b 100644
 +				return { result: false, error: 'no servers' };
 +			}
 +
-+			let port = 5346;
-+			while (port < 5400 && port_busy(port))
-+				port++;
++			/* a free port for each server: a busy one (mDNS on 5353, for one)
++			 * stops the whole sing-box */
++			const nfd = popen('netstat -lntu 2>/dev/null');
++			const listening = nfd ? (nfd.read('all') || '') : '';
++			nfd?.close();
++			let ports = [];
++			for (let p = 5346; p < 6000 && length(ports) < length(servers); p++)
++				if (index(listening, `:${p} `) < 0)
++					push(ports, p);
++			if (length(ports) < length(servers)) {
++				system(`rm -rf ${lock}`);
++				return { result: false, error: 'no ports' };
++			}
 +			const log = `${lock}/sing-box.log`;
 +			const test = {
 +				log: { level: 'debug', output: log, timestamp: false },
@@ -333,7 +348,7 @@ index 6a06efc..a038e3b 100644
 +					disable_cache: true
 +				},
 +				inbounds: map(servers, (sv, i) => ({
-+					type: 'direct', tag: `dns-test-${i}`, network: 'udp', listen: '127.0.0.1', listen_port: port + i
++					type: 'direct', tag: `dns-test-${i}`, network: 'udp', listen: '127.0.0.1', listen_port: ports[i]
 +				})),
 +				endpoints: conf.endpoints,
 +				outbounds: conf.outbounds,
@@ -356,7 +371,7 @@ index 6a06efc..a038e3b 100644
 +				return { result: false, error: 'config', message: trim(replace(replace(split(trim(check_out || ''), '\n')[0] || '',
 +					/\x1b\[[0-9;]*m/g, ''), /^[A-Z]+\[[0-9]+\] (decode config at [^:]+: )?/, '')) };
 +			}
-+			system(`sh ${HP_DIR}/scripts/dns_test.sh ${lock}/test.json ${port} ${length(servers)} ` +
++			system(`sh ${HP_DIR}/scripts/dns_test.sh ${lock}/test.json ${join(',', ports)} ` +
 +				join(' ', map(names, shellquote)));
 +
 +			/* [id time] inbound/direct[dns-test-N]: inbound packet connection ...
