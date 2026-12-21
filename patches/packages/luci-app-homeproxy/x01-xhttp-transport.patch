@@ -730,7 +730,7 @@ index 5e99ea6..2346f2c 100755
  				config.ws_host = uri.host;
  				config.ws_path = uri.path;
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 414a1bf..13d5b1c 100644
+index cb0313d..747eb8e 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -23,6 +23,30 @@ function hasKernelModule(kmod) {
@@ -764,7 +764,7 @@ index 414a1bf..13d5b1c 100644
  /* "Check a domain" (rpcd dns_check): the DNS rules of the running
   * configuration for a domain and a query type, without a query. The client
   * (address, port, inbound...), the answer (ip_cidr...) and remote rule sets
-@@ -1383,6 +1407,7 @@ const methods = {
+@@ -1391,6 +1415,7 @@ const methods = {
  			features.hp_has_tcp_brutal = hasKernelModule('brutal.ko');
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');

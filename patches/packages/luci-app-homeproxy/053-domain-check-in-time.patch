@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 20:49:26 +0000
+Subject: [PATCH] fix(status): the check of a domain answers in time with big AdGuard lists
+Requires: 032-dns-check-journal-stats 043-route-check
+
+"Check a domain or an address" ended with "No answer from the router in
+time" for its DNS part when a DNS rule has big lists in the AdGuard
+format. To show the lines that name the domain, rpcd built a regex for
+nearly every line with the last label of the domain (com, for one) in
+each list, and again for each DNS rule with the same list: with 300
+thousand rules longer than the 20 s LuCI waits. Now:
+- a line that is not a regex is compared with the domain as text first
+  (each part between the wildcards), a regex is built only when the text
+  is a part of it;
+- a list of several DNS rules is searched once;
+- the DNS part has the limit the routing part has (10 s), within a list
+  too: the rule sets and lists after it are shown as not checked, the
+  rest is answered.
+
+Checked: 676 names on 3000 lines of public lists and special cases
+(exceptions, |, ^, modifiers, wildcards, regex, hosts, comments, case,
+spaces) and 160 thousand generated lines give the same lines as before;
+rpcd dns_check with two DNS rules
+on six lists of 300 thousand rules: 25 s before, 1.4 s after, the same
+answer; the limit reached before a rule set and within a list; the
+answer past the limit in Chromium.
+---
+ .../resources/view/homeproxy/status.js        |  5 +++-
+ po/ru/homeproxy.po                            |  4 +++
+ root/etc/homeproxy/scripts/adguard.uc         | 28 +++++++++++++++++--
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 28 ++++++++++++-------
+ 4 files changed, 51 insertions(+), 14 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 39e75f8..e3e1216 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -342,7 +342,8 @@ function getDnsCheck() {
+ 				head = [ stepName(s), ': ', _('does not match') ];
+ 			else
+ 				head = [ stepName(s), ': ', actionText(s), ' ', E('em', {},
+-					_('if it matches, it depends on: %s').format((s.depends || []).filter((d) => deps[d]).map((d) => deps[d]).join(', ') || _('a rule set'))) ];
++					_('if it matches, it depends on: %s').format([...new Set((s.depends || []).map((d) => deps[d] ||
++						(/^time:/.test(d) ? routeDeps.time : null)).filter((d) => d))].join(', ') || _('a rule set'))) ];
+ 
+ 			let more = [];
+ 			if (s.rule_sets && s.rule_sets.length)
+@@ -354,6 +355,8 @@ function getDnsCheck() {
+ 					...(l.unchecked ? [ E('li', {}, E('em', {}, _('%d regex lines not checked').format(l.unchecked))) ] : [])
+ 				]));
+ 			}
++			if (s.lists_time)
++				more.push(E('div', {}, E('em', {}, _('Not all of its lists were searched for the domain: no time left.'))));
+ 			items.push(E('li', {}, [ ...head, ...more ]));
+ 		}
+ 		if (res.final)
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 5ba073f..4e30895 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4456,3 +4456,7 @@ msgstr "один набор ещё с %d списками: %s"
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "in the rule set of \"%s\", the numbers are there"
+ msgstr "в наборе «%s», числа указаны там"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Not all of its lists were searched for the domain: no time left."
++msgstr "Не все его списки просмотрены на этот домен: не хватило времени."
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index 40ffcf4..88ca632 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -581,13 +581,35 @@ function adguard_pattern(body) {
+  * A hint which lines block or allow it, the rule set itself is checked by
+  * sing-box. Returns { lines: up to limit [ line, mark ], unchecked }; mark:
+  * '' a rule, 'exception', 'answer', 'unused' (a modifier the converter
+- * leaves out). unchecked: regex lines POSIX regex cannot take. */
+-export function adguard_find(text, domain, limit) {
+-	let res = { lines: [], unchecked: 0 };
++ * leaves out). unchecked: regex lines POSIX regex cannot take. After the
++ * time deadline the search ends with what it has and late: true. */
++export function adguard_find(text, domain, limit, deadline) {
++	let res = { lines: [], unchecked: 0 }, n = 0;
+ 	const name = lc(domain), labels = split(name, '.'), tld = labels[length(labels) - 1];
+ 	for (let l in split(text || '', '\n')) {
+ 		if (length(res.lines) >= (limit || 20))
+ 			break;
++		if (deadline && !(++n % 2000) && time() > deadline) {
++			res.late = true;
++			break;
++		}
++		/* Nearly all lines are names: one applies only when it (each part
++		 * between the *) is a part of the name, a hosts line when it has the
++		 * name. A regex for each of them takes longer than LuCI waits with
++		 * big lists. */
++		if (index(l, '/') < 0) {
++			let p = lc(ltrim(l, '@| \t\r'));
++			const d = index(p, '$');
++			p = rtrim((d >= 0) ? substr(p, 0, d) : p, '^| \t\r');
++			if (index(p, ' ') >= 0 || index(p, '\t') >= 0) {
++				if (index(lc(l), name) < 0)
++					continue;
++			} else if (index(p, '*') < 0) {
++				if (index(name, p) < 0)
++					continue;
++			} else if (length(filter(split(p, '*'), (s) => index(name, trim(s, '^')) < 0)))
++				continue;
++		}
+ 		let t = trim(l);
+ 		if (!length(t) || substr(t, 0, 1) in [ '!', '#' ] || index(t, '##') >= 0 || index(t, '#@#') >= 0)
+ 			continue;
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 414a1bf..cb0313d 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -60,7 +60,7 @@ function check_ruleset(ctx, tag, value) {
+ 	const key = (value === ctx.domain) ? tag : `${tag}|${value}`;
+ 	if (exists(ctx.sets, key))
+ 		return ctx.sets[key];
+-	/* route_check: rpc waits 20 s, a big rule set takes a while to load */
++	/* rpc waits 20 s, a big rule set takes a while to load */
+ 	if (ctx.deadline && time() > ctx.deadline)
+ 		return { match: null, why: 'time' };
+ 
+@@ -791,7 +791,7 @@ const methods = {
+ 				manifest = {};
+ 			}
+ 
+-			let ctx = { domain: name, qtype: qtype, sets: {}, rule_sets: {} };
++			let ctx = { domain: name, qtype: qtype, sets: {}, rule_sets: {}, deadline: time() + 10 }, searched = {};
+ 			for (let rs in (conf.route?.rule_set || []))
+ 				ctx.rule_sets[rs.tag] = rs;
+ 
+@@ -814,23 +814,31 @@ const methods = {
+ 				};
+ 				for (let tag in as_list(r.rule_set)) {
+ 					const secs = tag_sections(tag);
+-					const st = ctx.sets[tag];
+-					push(step.rule_sets, [ secs ? join(' + ', map(secs, label_of)) : tag, st?.match, st?.why ]);
++					const st = check_ruleset(ctx, tag);
++					push(step.rule_sets, [ secs ? join(' + ', map(secs, label_of)) : tag, st.match, st.why ]);
+ 					/* AdGuard rule sets: the lines for this domain */
+ 					if (!secs || !exists(manifest.built || {}, tag))
+ 						continue;
+ 					for (let s in secs) {
+-						const cfg = uci.get_all('homeproxy', s);
+-						if (!cfg)
+-							continue;
+-						const found = adguard_find(adguard_text(cfg), name, 20);
++						/* a list of several rules is searched once */
++						if (!exists(searched, s)) {
++							if (time() > ctx.deadline) {
++								step.lists_time = true;
++								continue;
++							}
++							const cfg = uci.get_all('homeproxy', s);
++							searched[s] = cfg ? adguard_find(adguard_text(cfg), name, 20, ctx.deadline) : { lines: [], unchecked: 0 };
++						}
++						const found = searched[s];
++						if (found.late)
++							step.lists_time = true;
+ 						if (length(found.lines) || found.unchecked)
+ 							push(step.lists, { label: label_of(s), lines: found.lines, unchecked: found.unchecked });
+ 					}
+ 				}
+ 				/* a rule that does not match is shown when lines of its lists
+-				 * name the domain (an exception, for one) */
+-				if (res[0] === false && !length(step.lists))
++				 * name the domain (an exception, for one) or may name it */
++				if (res[0] === false && !length(step.lists) && !step.lists_time)
+ 					continue;
+ 				push(steps, step);
+ 				if (res[0] === true && action !== 'route-options') {
