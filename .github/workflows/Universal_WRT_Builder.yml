@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: 'Устройство (combo, full-combo — сборки из config/combo.txt, config/full-combo.txt; поля с * не учитываются)'
+        description: 'Устройство (combo и full-combo — сборки из config/combo.txt, config/full-combo.txt; поля с * не учитываются)'
         required: true
         default: 'combo'
         type: choice
