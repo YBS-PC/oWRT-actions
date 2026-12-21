@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 19:06:51 +0000
+Subject: [PATCH] feat(status): DNS journal buttons make their own DNS rules
+Requires: 028-dns-journal 050-journal-buttons-background
+
+"Allow" of the DNS journal worked only when the DNS rule that blocked
+has AdGuard rule sets, and "Block" only with a rule set of the type
+"Rules in the settings" in a blocking DNS rule; otherwise they ended
+with an error, and nothing showed where a rule should go. Now:
+- "Allow" for a DNS rule without AdGuard rule sets (for one, a rule by
+  query type) adds the name to the DNS rule "DNS journal: allowed"
+  (section journal_allow, route to the DNS server that is the default one
+  when the rule is made) with its rule
+  set "DNS journal: allowed" (journal_allow_set, rules in the settings);
+- "Block" with no such rule set adds it to "DNS journal: blocked"
+  (journal_block, NXDOMAIN, rule set journal_block_set);
+- these DNS rules are made when they are not there (one that is off is
+  turned on) and put first of all DNS rules, "allowed" before "blocked";
+  a name goes out of the other list of the two; "Allow" for a name that
+  "DNS journal: blocked" decided takes it out of that list, and for a
+  name under a blocked one adds it to "DNS journal: allowed";
+- the message names the rule set and the DNS rule.
+A DNS rule with AdGuard rule sets still gets an exception among them,
+"Block" still prefers the rule set of the DNS settings and the ones of
+blocking DNS rules. A name allowed this way is asked from that DNS
+server, not the server another DNS rule would choose.
+
+Checked: rpcd dns_journal_rule on settings with no rule set of that
+type and a DNS rule by query type: allow (both made, first, a reload),
+allow again (no reload), block (blocked made after allowed), block of an
+allowed name, allow of a name "DNS journal: blocked" decided and of a
+name under a blocked one, "blocked" made again after a moved
+"allowed" (it goes right after "allowed"); the
+generator puts the two DNS rules first, sing-box check passes.
+---
+ .../resources/view/homeproxy/status.js        |   4 +-
+ po/ru/homeproxy.po                            |   8 ++
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 111 +++++++++++++++---
+ 3 files changed, 108 insertions(+), 15 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 669460d..39e75f8 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -543,7 +543,9 @@ function getDnsJournal() {
+ 		return L.resolveDefault(callJournalRule(e.domain, action, e.rule || ''), {}).then((res) => {
+ 			if (res.result)
+ 				ui.addNotification(null, E('p', [
+-					_('%s: the rule is added to the rule set "%s".').format(e.domain, res.ruleset),
++					res.removed ? _('%s: the rule is removed from the rule set "%s".').format(e.domain, res.ruleset) :
++						_('%s: the rule is added to the rule set "%s".').format(e.domain, res.ruleset),
++					res.rule ? ' ' + _('It is in the DNS rule "%s", the first of the DNS rules.').format(res.rule) : '',
+ 					res.reload ? ' ' + _('HomeProxy reloads to take the new rule set.') : '',
+ 					res.building ? ' ' + _('The rule set is built anew in the background: with big lists it takes effect in up to a minute.') : ''
+ 				]), 'info');
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index a14a488..878eb41 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4432,3 +4432,11 @@ msgid ""
+ msgstr ""
+ "Набор правил пересобирается в фоне: с большими списками правило начнёт "
+ "действовать в течение минуты."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "It is in the DNS rule \"%s\", the first of the DNS rules."
++msgstr "Он в DNS-правиле «%s», первом из DNS-правил."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%s: the rule is removed from the rule set \"%s\"."
++msgstr "%s: правило убрано из набора правил «%s»."
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 552247a..414a1bf 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -598,21 +598,93 @@ const methods = {
+ 				uci.get('homeproxy', s, 'type') === 'inline' &&
+ 				uci.get('homeproxy', s, 'enabled') === '1');
+ 
+-			let target = null, created = false;
++			let target = null, created = false, own_rule = null;
++			/* The DNS rules "DNS journal: allowed" / "DNS journal: blocked"
++			 * (sections journal_allow, journal_block), first of all DNS rules,
++			 * each with a rule set of its own (journal_allow_set,
++			 * journal_block_set). Made when they are not there; one that is
++			 * off is turned on. Allowed names go to the DNS server that is the default
++			 * one when the rule is made. */
++			const journal_rule = (kind) => {
++				const sec = 'journal_' + kind, set = sec + '_set';
++				const label = (kind === 'allow') ? 'DNS journal: allowed' : 'DNS journal: blocked';
++				let made = false;
++				if (uci.get('homeproxy', set) !== 'ruleset') {
++					uci.set('homeproxy', set, 'ruleset');
++					uci.set('homeproxy', set, 'label', label);
++					uci.set('homeproxy', set, 'type', 'inline');
++					made = true;
++				}
++				if (uci.get('homeproxy', set, 'enabled') !== '1') {
++					uci.set('homeproxy', set, 'enabled', '1');
++					made = true;
++				}
++				if (uci.get('homeproxy', sec) !== 'dns_rule') {
++					uci.set('homeproxy', sec, 'dns_rule');
++					uci.set('homeproxy', sec, 'label', label);
++					uci.set('homeproxy', sec, 'mode', 'default');
++					if (kind === 'allow') {
++						uci.set('homeproxy', sec, 'action', 'route');
++						uci.set('homeproxy', sec, 'server', uci.get('homeproxy', 'dns', 'default_server') || 'default-dns');
++					} else {
++						uci.set('homeproxy', sec, 'action', 'predefined');
++						uci.set('homeproxy', sec, 'predefined_rcode', 'NXDOMAIN');
++					}
++					made = true;
++				}
++				if (uci.get('homeproxy', sec, 'enabled') !== '1') {
++					uci.set('homeproxy', sec, 'enabled', '1');
++					made = true;
++				}
++				if (!(set in list(uci.get('homeproxy', sec, 'rule_set')))) {
++					uci.set('homeproxy', sec, 'rule_set', [ ...list(uci.get('homeproxy', sec, 'rule_set')), set ]);
++					made = true;
++				}
++				/* first of the DNS rules: allowed before blocked */
++				let first = null, allow_at = null, pos = null;
++				uci.foreach('homeproxy', 'dns_rule', (r) => {
++					first ??= r['.index'];
++					if (r['.name'] === 'journal_allow')
++						allow_at = r['.index'];
++				});
++				pos = (kind === 'allow' || allow_at == null) ? first : allow_at + 1;
++				if (made && pos != null)
++					uci.reorder('homeproxy', sec, pos);
++				own_rule = uci.get('homeproxy', sec, 'label') || sec;
++				created ||= made;
++				return set;
++			};
++
++			/* blocked by "DNS journal: blocked": the name leaves its list */
++			/* (a name under a blocked parent one is not in the list: it is
++			 * allowed by "DNS journal: allowed" below) */
++			const blocked = list(uci.get('homeproxy', 'journal_block_set', 'rules')),
++			      unblocked = filter(blocked, (r) => r !== `||${domain}^`);
++			if (action === 'allow' && rule === 'journal_block' && uci.get('homeproxy', 'journal_block_set') === 'ruleset' &&
++			    length(unblocked) < length(blocked)) {
++				uci.set('homeproxy', 'journal_block_set', 'rules', unblocked);
++				uci.commit('homeproxy');
++				system(`ucode -S ${HP_DIR}/scripts/update_rulesets.uc local >/dev/null 2>&1 &`);
++				return { result: true, removed: true, ruleset: uci.get('homeproxy', 'journal_block_set', 'label') || 'journal_block_set',
++					reload: false, building: true };
++			}
++
+ 			if (action === 'allow') {
+-				if (!rule || uci.get('homeproxy', rule) !== 'dns_rule')
+-					return { result: false, error: 'no DNS rule' };
+-				/* an exception covers only the rules of AdGuard rule sets */
+-				if (!length(filter(list(uci.get('homeproxy', rule, 'rule_set')), (s) =>
+-				    uci.get('homeproxy', s) === 'ruleset' && uci.get('homeproxy', s, 'enabled') === '1' &&
+-				    (uci.get('homeproxy', s, 'type') === 'inline' || uci.get('homeproxy', s, 'format') === 'adguard'))))
+-					return { result: false, error: 'no AdGuard rule set' };
+-				for (let s in list(uci.get('homeproxy', rule, 'rule_set')))
++				/* a DNS rule with AdGuard rule sets gets an exception among
++				 * them; any other (no rule sets, another kind of block) the
++				 * DNS rule "DNS journal: allowed" before it */
++				const adguard_rule = rule && rule !== 'journal_block' && uci.get('homeproxy', rule) === 'dns_rule' &&
++					length(filter(list(uci.get('homeproxy', rule, 'rule_set')), (s) =>
++					uci.get('homeproxy', s) === 'ruleset' && uci.get('homeproxy', s, 'enabled') === '1' &&
++					(uci.get('homeproxy', s, 'type') === 'inline' || uci.get('homeproxy', s, 'format') === 'adguard')));
++				if (!adguard_rule)
++					target = journal_rule('allow');
++				for (let s in (target ? [] : list(uci.get('homeproxy', rule, 'rule_set'))))
+ 					if (inline(s)) {
+ 						target = s;
+ 						break;
+ 					}
+-				if (!target) {
++				if (!target && adguard_rule) {
+ 					target = rule + '_allow';
+ 					for (let i = 2; uci.get('homeproxy', target); i++)
+ 						target = rule + '_allow' + i;
+@@ -631,7 +703,8 @@ const methods = {
+ 					target = s;
+ 				else
+ 					uci.foreach('homeproxy', 'dns_rule', (r) => {
+-						if (target || r.enabled !== '1' || !(r.action in ['predefined', 'reject']))
++						if (target || r.enabled !== '1' || !(r.action in ['predefined', 'reject']) ||
++						    r['.name'] === 'journal_allow')
+ 							return;
+ 						for (let i in list(r.rule_set))
+ 							if (inline(i)) {
+@@ -640,15 +713,24 @@ const methods = {
+ 							}
+ 					});
+ 				if (!target)
+-					return { result: false, error: 'no rule set' };
++					target = journal_rule('block');
+ 			}
+ 
+-			const add = (action === 'allow') ? `@@||${domain}^$important` : `||${domain}^`,
++			/* the own rule sets list names, the others take an exception */
++			const own = (target in [ 'journal_allow_set', 'journal_block_set' ]);
++			if (own && !own_rule)
++				own_rule = uci.get('homeproxy', replace(target, /_set$/, ''), 'label');
++			const add = (action === 'allow' && !own) ? `@@||${domain}^$important` : `||${domain}^`,
+ 			      drop = (action === 'allow') ? `||${domain}^` : `@@||${domain}^$important`;
+-			let rules = filter(list(uci.get('homeproxy', target, 'rules')), (r) => r !== drop);
++			let rules = filter(list(uci.get('homeproxy', target, 'rules')), (r) => own ? true : r !== drop);
+ 			if (!(add in rules))
+ 				push(rules, add);
+ 			uci.set('homeproxy', target, 'rules', rules);
++			/* the name is no longer in the other own list */
++			const other = (action === 'allow') ? 'journal_block_set' : 'journal_allow_set';
++			if (uci.get('homeproxy', other) === 'ruleset')
++				uci.set('homeproxy', other, 'rules',
++					filter(list(uci.get('homeproxy', other, 'rules')), (r) => r !== `||${domain}^`));
+ 			uci.commit('homeproxy');
+ 
+ 			/* in the background: the rule sets of a DNS rule are built into
+@@ -663,6 +745,7 @@ const methods = {
+ 			return {
+ 				result: true,
+ 				ruleset: uci.get('homeproxy', target, 'label') || target,
++				rule: own_rule,
+ 				reload: created,
+ 				building: !created
+ 			};

@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 19:07:50 +0000
+Subject: [PATCH] feat(client): rules of each AdGuard list, the numbers of a merged rule set once
+Requires: 030-adguard-state-journal-view 038-adguard-build-cache
+
+The lists in the AdGuard format of a DNS rule are built into one rule
+set, and the column "State" of the rule sets showed the numbers of that
+rule set (taken rules, $ctag) at each list. Now each list shows its own
+number of rules (lines that are not comments), and the numbers of the
+merged rule set are shown once, at its first list, with the other lists
+in the hint; the other lists say in whose rule set they are. A list that
+is also built alone (in another DNS rule) shows that rule set too. The
+lines of a file are read one by one and their number is kept in the run
+directory while the file is the same.
+
+Checked: rpcd adguard_status on a DNS rule with an inline and a remote
+list (the remote one not downloaded yet) and a list built alone; the
+column in Chromium.
+---
+ .../resources/view/homeproxy/client.js        | 23 ++++++---
+ po/ru/homeproxy.po                            | 16 +++++++
+ root/etc/homeproxy/scripts/adguard.uc         | 47 +++++++++++++++++--
+ 3 files changed, 77 insertions(+), 9 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 10bcea5..ff70130 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -91,12 +91,23 @@ function renderAdguardState(section_id, states) {
+ 	const date = (t) => new Date(t * 1000).toLocaleString();
+ 	const red = (t) => E('span', { 'style': 'color: red;' }, t);
+ 	let lines = [];
+-	if (st.built.length)
+-		lines.push(adguardMessage(st.built[0]));
+-	else if (st.left_out)
+-		lines.push(red(_('left out of its rules: no list yet')));
+-	else
+-		lines.push(E('em', {}, _('not in a rule of the running configuration')));
++	const label = (s) => uci.get('homeproxy', s, 'label') || s;
++	if (st.lines != null)
++		lines.push(_('%d rules in the list').format(st.lines));
++	/* the lists of a DNS rule are built into one rule set: its numbers once,
++	 * at the first list */
++	if (st.together && st.together.length) {
++		if (st.first === section_id)
++			lines.push(E('span', { 'title': _('Built into one rule set with: %s').format(st.together.map(label).join(', ')) },
++				_('one rule set with %d more lists: %s').format(st.together.length, adguardMessage(st.merged || ''))));
++		else
++			lines.push(E('em', {}, _('in the rule set of "%s", the numbers are there').format(label(st.first))));
++	}
++	/* rule sets where this list is built alone */
++	st.built.forEach((b) => lines.push(adguardMessage(b)));
++	if (!(st.together && st.together.length) && !st.built.length)
++		lines.push(st.left_out ? red(_('left out of its rules: no list yet')) :
++			E('em', {}, _('not in a rule of the running configuration')));
+ 
+ 	if (st.type === 'remote') {
+ 		lines.push(st.file_time ? _('downloaded %s').format(date(st.file_time)) : red(_('not downloaded yet')));
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 878eb41..5ba073f 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4440,3 +4440,19 @@ msgstr "Он в DNS-правиле «%s», первом из DNS-правил."
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "%s: the rule is removed from the rule set \"%s\"."
+ msgstr "%s: правило убрано из набора правил «%s»."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "%d rules in the list"
++msgstr "%d правил в списке"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Built into one rule set with: %s"
++msgstr "Собран в один набор вместе с: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "one rule set with %d more lists: %s"
++msgstr "один набор ещё с %d списками: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "in the rule set of \"%s\", the numbers are there"
++msgstr "в наборе «%s», числа указаны там"
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index df35ab6..40ffcf4 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -13,7 +13,7 @@
+ 
+ 'use strict';
+ 
+-import { access, lsdir, popen, readfile, rename, stat, unlink, writefile } from 'fs';
++import { access, lsdir, open, popen, readfile, rename, stat, unlink, writefile } from 'fs';
+ 
+ export const ADGUARD_CACHE = '/etc/homeproxy/ruleset/adguard';
+ export const ADGUARD_RUN = '/var/run/homeproxy/adguard';
+@@ -492,6 +492,35 @@ export function adguard_download(cfg, proxy_port) {
+ /* The state of the AdGuard rule sets for LuCI: the file (download time or
+  * modification time), the last download, and the rule sets of the running
+  * configuration they are in, with their message ("N of M rules"). */
++/* Lines of a list that are not comments. A file is read line by line, the
++ * number is kept in the run directory while the file is the same. */
++function adguard_lines(cfg) {
++	const rule = (l) => {
++		l = trim(l);
++		return length(l) && !(substr(l, 0, 1) in [ '!', '#', '[' ]);
++	};
++	if (cfg.type === 'inline')
++		return length(filter((type(cfg.rules) === 'array') ? cfg.rules : (cfg.rules ? [ cfg.rules ] : []), rule));
++	const path = (cfg.type === 'local') ? cfg.path : (cfg.type === 'remote') ? adguard_cache_path(cfg) : null;
++	const st = path ? stat(path) : null;
++	if (!st)
++		return null;
++	const key = `${st.mtime} ${st.size}`, keep = `${ADGUARD_RUN}/${cfg['.name']}.lines`;
++	const kept = split(trim(readfile(keep) || ''), '|');
++	if (kept[0] === key)
++		return int(kept[1]);
++	const fd = open(path, 'r');
++	if (!fd)
++		return null;
++	let n = 0;
++	for (let l = fd.read('line'); length(l); l = fd.read('line'))
++		if (rule(l))
++			n++;
++	fd.close();
++	writefile(keep, `${key}|${n}\n`);
++	return n;
++}
++
+ export function adguard_status(cfgs) {
+ 	const manifest = json(readfile(ADGUARD_MANIFEST) || '{}') || {};
+ 	let res = {};
+@@ -507,9 +536,21 @@ export function adguard_status(cfgs) {
+ 		} catch (e) {
+ 			st.download = null;
+ 		}
++		/* the rules of this list: lines that are not comments */
++		st.lines = adguard_lines(cfg);
++		/* The lists of a DNS rule are built into one rule set: its numbers
++		 * are for all of them. "together": the other lists, "first": the
++		 * list the numbers are shown at. */
+ 		for (let tag, sections in (manifest.built || {}))
+-			if (name in sections)
+-				push(st.built, trim(readfile(`${ADGUARD_RUN}/${tag}.info`) || ''));
++			if (name in sections) {
++				const info = trim(readfile(`${ADGUARD_RUN}/${tag}.info`) || '');
++				if (length(sections) > 1 && !st.together) {
++					st.together = filter(sections, (s) => s !== name);
++					st.first = sections[0];
++					st.merged = info;
++				} else
++					push(st.built, info);
++			}
+ 		for (let tag, sections in (manifest.failed || {}))
+ 			if (name in sections)
+ 				st.left_out = true;
