@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 18:48:13 +0000
+Subject: [PATCH] fix(status): buttons of the DNS journal answer at once
+Requires: 028-dns-journal 038-adguard-build-cache
+
+"Allow" and "Block" of the DNS journal (028) write the rule and then
+built the AdGuard rule sets again before they answered. The rule sets of
+a DNS rule are built into one, and with big lists (300 000 rules) that
+takes longer than LuCI waits for rpcd (20 s): the page showed "Unknown
+error: rpc", although the rule was added. Now the rule sets are built in
+the background (update_rulesets.uc local, as before), the button answers
+at once, and the message says that the rule takes effect when the build
+is done.
+
+Several clicks no longer queue several builds: a "local" run that finds
+another run with the lock leaves adguard.pending and ends, and the run
+with the lock builds once more with the settings as they are then (it
+reads them after it has the lock). A button that adds a rule set and
+reloads waits for a build that runs, as the reload builds the rule sets
+too, and a reload that update_rulesets.uc makes runs while it still has
+the lock.
+
+Checked: rpcd dns_journal_rule for allow, block, a new exception rule
+set (a reload, as before), a DNS rule without AdGuard rule sets, a bad
+name and a rule that is gone: each answers in well under a second;
+update_rulesets.uc local with the lock held by another run (ends at once,
+leaves adguard.pending) and with a rule added while it builds (built
+again with it, no lock or mark left).
+---
+ .../resources/view/homeproxy/status.js        |  3 +-
+ po/ru/homeproxy.po                            |  8 ++
+ root/etc/homeproxy/scripts/update_rulesets.uc | 87 ++++++++++++-------
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 11 ++-
+ 4 files changed, 75 insertions(+), 34 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 37f701c..669460d 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -544,7 +544,8 @@ function getDnsJournal() {
+ 			if (res.result)
+ 				ui.addNotification(null, E('p', [
+ 					_('%s: the rule is added to the rule set "%s".').format(e.domain, res.ruleset),
+-					res.reload ? ' ' + _('HomeProxy reloads to take the new rule set.') : ''
++					res.reload ? ' ' + _('HomeProxy reloads to take the new rule set.') : '',
++					res.building ? ' ' + _('The rule set is built anew in the background: with big lists it takes effect in up to a minute.') : ''
+ 				]), 'info');
+ 			else
+ 				ui.addNotification(null, E('p', errors[res.error] || _('Unknown error: %s').format(res.error || '')), 'warning');
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index df505a7..a14a488 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4424,3 +4424,11 @@ msgstr "Тестовый sing-box не получил запросов (не з
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "No free ports for the test."
+ msgstr "Нет свободных портов для проверки."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"The rule set is built anew in the background: with big lists it takes effect "
++"in up to a minute."
++msgstr ""
++"Набор правил пересобирается в фоне: с большими списками правило начнёт "
++"действовать в течение минуты."
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index b3feb88..5eb9a9f 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -19,7 +19,7 @@
+ 
+ 'use strict';
+ 
+-import { mkdir, open, readfile, rmdir, stat } from 'fs';
++import { mkdir, open, readfile, rmdir, stat, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+ 
+ import { getTime, RUN_DIR } from 'homeproxy';
+@@ -28,11 +28,11 @@ import {
+ 	ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
+ 
+-const uci = cursor();
++let uci = cursor();
+ uci.load('homeproxy');
+ 
+ const mode = ARGV[0] || 'update', only = ARGV[1];
+-const lock = RUN_DIR + '/adguard.lock';
++const lock = RUN_DIR + '/adguard.lock', pending = RUN_DIR + '/adguard.pending';
+ 
+ function log(msg) {
+ 	const logfile = open(`${RUN_DIR}/homeproxy.log`, 'a');
+@@ -43,17 +43,28 @@ function log(msg) {
+ }
+ 
+ /* One run at a time; a lock older than 10 minutes is from a run that died.
+- * "local" (a rule added from the DNS journal) waits for the other run. */
++ * "local" (a rule added from the DNS journal) does not wait for the other
++ * run: it leaves adguard.pending, and the run with the lock builds once more
++ * with the settings as they are then. "force" waits. */
+ const lst = stat(lock);
+ if (lst && time() - lst.mtime > 600)
+ 	rmdir(lock);
+ let locked = mkdir(lock);
+-for (let i = 0; !locked && mode in [ 'local', 'force' ] && i < 60; i++) {
++if (!locked && mode === 'local') {
++	writefile(pending, '');
++	/* the other run may have ended meanwhile */
++	locked = mkdir(lock);
++}
++for (let i = 0; !locked && mode === 'force' && i < 60; i++) {
+ 	system('sleep 1');
+ 	locked = mkdir(lock);
+ }
+ if (!locked)
+ 	exit(0);
++/* the settings as they are now, with what the others left pending */
++unlink(pending);
++uci = cursor();
++uci.load('homeproxy');
+ 
+ const manifest = json(readfile(ADGUARD_MANIFEST) || '{}') || {};
+ const label = (s) => `"${uci.get('homeproxy', s, 'label') || s}"`;
+@@ -93,32 +104,37 @@ function cfgs_of(sections) {
+ 	return cfgs;
+ }
+ 
+-let reload = false;
+-for (let tag, sections in (manifest.built || {})) {
+-	const cfgs = cfgs_of(sections);
+-	if (!cfgs)
+-		continue;
+-
+-	const res = adguard_build(tag, cfgs);
+-	if (!res.ok)
+-		log(`${join(', ', map(sections, label))}: ${res.message}, the previous rule set stays`);
+-	else if (res.changed)
+-		log(`${join(', ', map(sections, label))}: ${res.message}`);
+-	/* answers are DNS rules of the configuration */
+-	if (res.ok && res.answers_changed && tag in (manifest.dns_tags || [])) {
+-		log(`${join(', ', map(sections, label))}: the answers changed, homeproxy reloads`);
+-		reload = true;
++function build_all() {
++	let reload = false;
++	for (let tag, sections in (manifest.built || {})) {
++		const cfgs = cfgs_of(sections);
++		if (!cfgs)
++			continue;
++
++		const res = adguard_build(tag, cfgs);
++		if (!res.ok)
++			log(`${join(', ', map(sections, label))}: ${res.message}, the previous rule set stays`);
++		else if (res.changed)
++			log(`${join(', ', map(sections, label))}: ${res.message}`);
++		/* answers are DNS rules of the configuration */
++		if (res.ok && res.answers_changed && tag in (manifest.dns_tags || [])) {
++			log(`${join(', ', map(sections, label))}: the answers changed, homeproxy reloads`);
++			reload = true;
++		}
+ 	}
+-}
+ 
+-for (let tag, sections in (manifest.failed || {})) {
+-	const cfgs = cfgs_of(sections);
+-	if (cfgs && adguard_build(tag, cfgs).ok) {
+-		log(`${join(', ', map(sections, label))}: can be built now, homeproxy reloads`);
+-		reload = true;
++	for (let tag, sections in (manifest.failed || {})) {
++		const cfgs = cfgs_of(sections);
++		if (cfgs && adguard_build(tag, cfgs).ok) {
++			log(`${join(', ', map(sections, label))}: can be built now, homeproxy reloads`);
++			reload = true;
++		}
+ 	}
++	return reload;
+ }
+ 
++let reload = build_all();
++
+ if (mode === 'update' && manifest.aliases) {
+ 	let used = null;
+ 	try {
+@@ -144,7 +160,18 @@ if (mode === 'update' && manifest.aliases) {
+ 		adguard_alias_save(cache);
+ }
+ 
+-rmdir(lock);
+-
+-if (reload)
+-	system('/etc/init.d/homeproxy reload >/dev/null 2>&1');
++/* rules added from the DNS journal while this run had the lock. A reload
++ * builds the rule sets too: it runs while the lock is held. */
++while (true) {
++	if (reload) {
++		system('/etc/init.d/homeproxy reload >/dev/null 2>&1');
++		reload = false;
++	}
++	rmdir(lock);
++	if (!stat(pending) || !mkdir(lock))
++		break;
++	unlink(pending);
++	uci = cursor();
++	uci.load('homeproxy');
++	reload = build_all();
++}
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 30cee5f..552247a 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -651,15 +651,20 @@ const methods = {
+ 			uci.set('homeproxy', target, 'rules', rules);
+ 			uci.commit('homeproxy');
+ 
++			/* in the background: the rule sets of a DNS rule are built into
++			 * one, and big lists take longer than LuCI waits for rpcd (20 s) */
++			/* a reload builds the rule sets too: after a build that runs */
+ 			if (created)
+-				system('/etc/init.d/homeproxy reload >/dev/null 2>&1 &');
++				system(`(n=0; while [ -d ${RUN_DIR}/adguard.lock ] && [ $n -lt 120 ]; do sleep 1; n=$((n + 1)); done; ` +
++					'/etc/init.d/homeproxy reload) >/dev/null 2>&1 &');
+ 			else
+-				system(`ucode -S ${HP_DIR}/scripts/update_rulesets.uc local >/dev/null 2>&1`);
++				system(`ucode -S ${HP_DIR}/scripts/update_rulesets.uc local >/dev/null 2>&1 &`);
+ 
+ 			return {
+ 				result: true,
+ 				ruleset: uci.get('homeproxy', target, 'label') || target,
+-				reload: created
++				reload: created,
++				building: !created
+ 			};
+ 		}
+ 	},
