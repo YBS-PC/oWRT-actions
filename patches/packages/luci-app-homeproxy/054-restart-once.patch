@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:44:14 +0000
+Subject: [PATCH] fix(init): a restart does not wait for background jobs, the configuration is made once
+Requires: 008-check-config-before-stop 017-wan-dns-fallback 027-adguard-rule-sets 048-restart-guard
+
+The init scripts of OpenWrt hold a lock while they run (flock on file
+descriptor 1000), and background jobs inherit it. Those of homeproxy
+sleep up to 60 s (the download of lists after a start, the reload for a
+new DNS server of WAN, the timer of "Hold new connections while
+restarting"), and the next call of the init script waited for them: a
+reload soon after a start, and "Take a snapshot now" in LuCI, where the page
+hung. Now:
+- the background jobs close that descriptor;
+- the timer of the held connections ends when they go on: it could take
+  the table of the next reload away;
+- no second reload for a DNS server of WAN that another reload has taken
+  in the meantime;
+- a background job does not start a service stopped in the meantime: its
+  reload ("reload bg") does nothing then.
+
+A reload made the configuration twice and checked it up to four times:
+before the service was stopped (008) and again in start, while the
+firewall rules were down. Now start takes the one that was checked. For
+check_config and a later start (the update of subscriptions) the .checked
+file does that as before; generate_client.uc writes it too when it has
+checked the same text itself (016, 026), and does not delete it.
+
+When the new configuration failed the check only sing-box-*.json came
+back. The other files of the generator (for the DNS journal, the update
+of the AdGuard rule sets, the checks in Service Status, the DNS server of
+LAN) stayed those of the refused configuration. Now all of them are saved
+before and put back.
+
+Checked with rc.common and procd.sh of OpenWrt 25.12 in busybox ash, the
+time of the sleeps cut to a tenth: a reload soon after a start 24 s
+before, 1 s now, a snapshot then 30 s and 0.04 s; one run of the
+generator and one check for a reload; after a refused configuration all
+16 files are the ones of before and the service was not stopped; client
+off, all off, stop, start, restart and check_config leave the same files
+as before; a service stopped before the first download of its lists,
+during it, or right after WAN got another DNS server stays stopped. 69
+test configurations on sing-box 1.14.10, 1.14.10-extended-2.7.6 and
+1.13.21 are the same as before.
+---
+ root/etc/homeproxy/scripts/generate_client.uc |  14 ++-
+ root/etc/init.d/homeproxy                     | 109 ++++++++++++------
+ 2 files changed, 85 insertions(+), 38 deletions(-)
+
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index ebbd5b54..2efc163e 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -1953,15 +1953,19 @@ system('mkdir -p ' + RUN_DIR);
+  * is asked: if it refuses the configuration with the backup DNS servers (of
+  * the DNS server and of DNS rules) but not one with fewer of them, those are
+  * left out and the log says why. */
++let checked_text = null;
+ function sing_box_check() {
+ 	const bin = '/usr/bin/sing-box', file = RUN_DIR + '/sing-box-c.check.json';
+-	writefile(file, sprintf('%.J\n', removeBlankAttrs(config)));
++	const text = sprintf('%.J\n', removeBlankAttrs(config));
++	writefile(file, text);
+ 	const fd = popen(`${bin} check -c ${file} 2>&1`);
+ 	const out = fd ? fd.read('all') : '';
+ 	const code = fd ? fd.close() : 1;
+ 	unlink(file);
+-	if (code === 0)
++	if (code === 0) {
++		checked_text = text;
+ 		return null;
++	}
+ 
+ 	const lines = filter(split(replace(out || '', /\x1b\[[0-9;]*m/g, ''), '\n'), (l) => length(trim(l)));
+ 	return replace(trim(lines[-1] || 'unknown error'), /^FATAL\[[0-9]+\] */, '');
+@@ -2119,4 +2123,8 @@ if (lan_dns)
+ else
+ 	unlink(RUN_DIR + '/lan-dns');
+ 
+-writefile(RUN_DIR + '/sing-box-c.json', sprintf('%.J\n', removeBlankAttrs(config)));
++/* checked above already: the init script does not check the same text again */
++const config_text = sprintf('%.J\n', removeBlankAttrs(config));
++if (config_text === checked_text)
++	writefile(RUN_DIR + '/sing-box-c.json.checked', config_text);
++writefile(RUN_DIR + '/sing-box-c.json', config_text);
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 66f6133b..037cc417 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -85,12 +85,13 @@ start_service() {
+ 
+ 	if [ "$outbound_node" != "nil" ]; then
+ 		# Generate/Validate client config
+-		ucode -S "$HP_DIR/scripts/generate_client.uc" 2>>"$LOG_PATH"
++		config_is_new "c" || ucode -S "$HP_DIR/scripts/generate_client.uc" 2>>"$LOG_PATH"
+ 
+ 		if [ ! -e "$RUN_DIR/sing-box-c.json" ]; then
+ 			log "Error: failed to generate client configuration."
+ 			return 1
+-		elif ! config_was_checked "c" && ! "$PROG" --disable-color check --config "$RUN_DIR/sing-box-c.json" 2>>"$LOG_PATH"; then
++		elif ! config_is_new "c" && ! config_was_checked "c" && \
++		     ! "$PROG" --disable-color check --config "$RUN_DIR/sing-box-c.json" 2>>"$LOG_PATH"; then
+ 			log "Error: wrong client configuration detected."
+ 			return 1
+ 		fi
+@@ -114,7 +115,9 @@ start_service() {
+ 			echo -e "17 * * * * ucode -S $HP_DIR/scripts/update_rulesets.uc #${CONF}_rulesets" >> "/etc/crontabs/root"
+ 			/etc/init.d/cron restart
+ 			if grep -qsE '"(remote|aliases)": true' "$RUN_DIR/adguard/manifest.json"; then
+-				( sleep 30; ucode -S "$HP_DIR/scripts/update_rulesets.uc" ) >"/dev/null" 2>&1 &
++				# not for a service stopped meanwhile
++				( sleep 30; [ ! -e "$RUN_DIR/sing-box-c.json" ] || ucode -S "$HP_DIR/scripts/update_rulesets.uc" ) \
++					1000>&- >"/dev/null" 2>&1 &
+ 			fi
+ 		fi
+ 
+@@ -238,12 +241,13 @@ start_service() {
+ 
+ 	if [ "$server_enabled" = "1" ]; then
+ 		# Generate/Validate server config
+-		ucode -S "$HP_DIR/scripts/generate_server.uc" 2>>"$LOG_PATH"
++		config_is_new "s" || ucode -S "$HP_DIR/scripts/generate_server.uc" 2>>"$LOG_PATH"
+ 
+ 		if [ ! -e "$RUN_DIR/sing-box-s.json" ]; then
+ 			log "Error: failed to generate server configuration."
+ 			return 1
+-		elif ! config_was_checked "s" && ! "$PROG" --disable-color check --config "$RUN_DIR/sing-box-s.json" 2>>"$LOG_PATH"; then
++		elif ! config_is_new "s" && ! config_was_checked "s" && \
++		     ! "$PROG" --disable-color check --config "$RUN_DIR/sing-box-s.json" 2>>"$LOG_PATH"; then
+ 			log "Error: wrong server configuration detected."
+ 			return 1
+ 		fi
+@@ -352,7 +356,9 @@ start_service() {
+ 		wan_dns="$(ubus call network.interface.wan status 2>"/dev/null" | jsonfilter -e '@["dns-server"][0]')"
+ 		if [ -n "$wan_dns" ] && [ "$wan_dns" != "$(cat "$RUN_DIR/wan-dns" 2>"/dev/null")" ]; then
+ 			log "WAN got DNS server $wan_dns while starting, reloading."
+-			( sleep 5; /etc/init.d/$CONF reload ) >"/dev/null" 2>&1 &
++			# not when a reload of the WAN trigger was faster
++			( sleep 5; [ "$wan_dns" = "$(cat "$RUN_DIR/wan-dns")" ] || /etc/init.d/$CONF reload bg ) \
++				1000>&- >"/dev/null" 2>&1 &
+ 		fi
+ 	fi
+ 
+@@ -417,10 +423,12 @@ stop_service() {
+ 	rm -rf "$DNSMASQ_DIR/../dnsmasq-homeproxy.conf" "$DNSMASQ_DIR"
+ 	restart_dnsmasq
+ 
+-	rm -f "$RUN_DIR/sing-box-c.json" "$RUN_DIR/sing-box-c.log" \
+-		"$RUN_DIR/sing-box-s.json" "$RUN_DIR/sing-box-s.log" \
+-		"$RUN_DIR/dns-journal.json" "$RUN_DIR/dns-rules.json" "$RUN_DIR/route-rules.json" \
+-		"$RUN_DIR/lan-dns"
++	# Within a reload or restart the files of the new configuration are
++	# there already, start_service takes them.
++	config_is_new "c" || rm -f "$RUN_DIR/sing-box-c.json" "$RUN_DIR/dns-journal.json" \
++		"$RUN_DIR/dns-rules.json" "$RUN_DIR/route-rules.json" "$RUN_DIR/lan-dns"
++	config_is_new "s" || rm -f "$RUN_DIR/sing-box-s.json"
++	rm -f "$RUN_DIR/sing-box-c.log" "$RUN_DIR/sing-box-s.log"
+ 
+ 	log "Service stopped."
+ }
+@@ -498,11 +506,26 @@ cache_save() {
+ # here, while the running instance keeps working, and on an error nothing is
+ # stopped. The generators write to the paths procd runs sing-box from, so the
+ # files of the running instance are saved first and put back on an error: a
+-# respawn must find the old, working configuration.
++# respawn must find the old, working configuration, and so must the DNS
++# journal, the update of the AdGuard rule sets and the page Service Status.
++# A configuration that passed is the one start_service takes: it is not
++# generated again while the firewall rules are down.
++CONFIG_FILES="sing-box-c.json dns-journal.json dns-rules.json route-rules.json lan-dns wan-dns \
++	adguard/manifest.json adguard/aliases.json sing-box-s.json"
++# "c", "s": generated and checked in this run of the script
++HP_NEW_CONFIG=""
++
++config_is_new() {
++	case " $HP_NEW_CONFIG " in
++	*" $1 "*) return 0 ;;
++	esac
++	return 1
++}
++
++# start skips "sing-box check" for the file check_config checked just before.
+ config_was_checked() {
+ 	local checked="$RUN_DIR/sing-box-$1.json.checked"
+ 
+-	# start_service skips "sing-box check" for the file checked just before.
+ 	[ -e "$checked" ] || return 1
+ 	cmp -s "$RUN_DIR/sing-box-$1.json" "$checked"
+ 	local ret="$?"
+@@ -512,6 +535,7 @@ config_was_checked() {
+ 
+ check_new_config() {
+ 	local routing_mode outbound_node server_enabled name gen generated="" ret=0
++	local saved="$RUN_DIR/running" file
+ 
+ 	config_load "$CONF"
+ 	config_get routing_mode "config" "routing_mode" "bypass_mainland_china"
+@@ -523,7 +547,13 @@ check_new_config() {
+ 	fi
+ 	config_get_bool server_enabled "server" "enabled" "0"
+ 
+-	mkdir -p "$RUN_DIR"
++	rm -rf "$saved"
++	mkdir -p "$saved/adguard"
++	for file in $CONFIG_FILES; do
++		[ ! -e "$RUN_DIR/$file" ] || cp -p "$RUN_DIR/$file" "$saved/$file"
++	done
++
++	HP_NEW_CONFIG=""
+ 	rm -f "$RUN_DIR/sing-box-c.json.checked" "$RUN_DIR/sing-box-s.json.checked"
+ 	for name in c s; do
+ 		if [ "$name" = "c" ]; then
+@@ -534,35 +564,34 @@ check_new_config() {
+ 			gen="generate_server.uc"
+ 		fi
+ 
+-		rm -f "$RUN_DIR/sing-box-$name.json.bak"
+-		# The previous file is moved away: a generator that fails before it
+-		# writes the new one must not leave the old one to pass the check.
+-		[ ! -e "$RUN_DIR/sing-box-$name.json" ] || \
+-			mv -f "$RUN_DIR/sing-box-$name.json" "$RUN_DIR/sing-box-$name.json.bak"
+-		generated="$generated $name"
++		# A generator that fails before it writes the new file must not
++		# leave the old one to pass the check.
++		rm -f "$RUN_DIR/sing-box-$name.json"
+ 		if ucode -S "$HP_DIR/scripts/$gen" 2>>"$LOG_PATH" && \
+ 		   [ -e "$RUN_DIR/sing-box-$name.json" ] && \
+-		   "$PROG" --disable-color check --config "$RUN_DIR/sing-box-$name.json" 2>>"$LOG_PATH"; then
+-			cp -p "$RUN_DIR/sing-box-$name.json" "$RUN_DIR/sing-box-$name.json.checked"
++		   { config_was_checked "$name" || \
++		     "$PROG" --disable-color check --config "$RUN_DIR/sing-box-$name.json" 2>>"$LOG_PATH"; }; then
++			generated="$generated $name"
+ 		else
+ 			ret=1
+ 			break
+ 		fi
+ 	done
+ 
+-	for name in $generated; do
+-		if [ "$ret" = "0" ]; then
+-			rm -f "$RUN_DIR/sing-box-$name.json.bak"
+-		elif [ -e "$RUN_DIR/sing-box-$name.json.bak" ]; then
+-			mv -f "$RUN_DIR/sing-box-$name.json.bak" "$RUN_DIR/sing-box-$name.json"
+-		else
+-			rm -f "$RUN_DIR/sing-box-$name.json"
+-		fi
+-	done
+-	if [ "$ret" != "0" ]; then
++	if [ "$ret" = "0" ]; then
++		HP_NEW_CONFIG="$generated"
++	else
++		for file in $CONFIG_FILES; do
++			if [ -e "$saved/$file" ]; then
++				mv -f "$saved/$file" "$RUN_DIR/$file"
++			else
++				rm -f "$RUN_DIR/$file"
++			fi
++		done
+ 		rm -f "$RUN_DIR/sing-box-c.json.checked" "$RUN_DIR/sing-box-s.json.checked"
+ 		log "Error: the new configuration failed the check, the running service is kept."
+ 	fi
++	rm -rf "$saved"
+ 
+ 	return "$ret"
+ }
+@@ -609,7 +638,12 @@ snapshot() {
+ # stopped. update_subscriptions.uc runs it before applying updated nodes.
+ extra_command "check_config" "Generate and check the configuration, the running service is kept"
+ check_config() {
+-	check_new_config
++	local name
++
++	check_new_config || return 1
++	for name in $HP_NEW_CONFIG; do
++		cp -p "$RUN_DIR/sing-box-$name.json" "$RUN_DIR/sing-box-$name.json.checked"
++	done
+ }
+ 
+ # config.restart_guard: a reload or restart takes the firewall rules down
+@@ -621,6 +655,7 @@ check_config() {
+ # needs it) are not affected. The table goes after the start, whatever its
+ # result, and in any case after 60 s.
+ GUARD_TABLE="homeproxy_guard"
++GUARD_TIMER=""
+ 
+ guard_set() {
+ 	local guard outbound_node routing_mode devs="" dev iface
+@@ -656,16 +691,22 @@ guard_set() {
+ 			}
+ 		}
+ 	EOF
+-	( sleep 60; nft delete table inet "$GUARD_TABLE" 2>"/dev/null" ) >"/dev/null" 2>&1 &
++	( sleep 60; nft delete table inet "$GUARD_TABLE" ) 1000>&- >"/dev/null" 2>&1 &
++	GUARD_TIMER="$!"
+ 	log "New connections of LAN to WAN are held while restarting."
+ }
+ 
+ guard_clear() {
++	# the timer must not take the table of the next reload away
++	[ -z "$GUARD_TIMER" ] || kill "$GUARD_TIMER" 2>"/dev/null"
++	GUARD_TIMER=""
+ 	nft delete table inet "$GUARD_TABLE" 2>"/dev/null" || return 0
+ 	log "New connections of LAN to WAN go on."
+ }
+ 
++# "bg": a reload of a background job; a service stopped meanwhile stays so
+ reload_service() {
++	[ "$1" != "bg" ] || [ -e "$RUN_DIR/sing-box-c.json" ] || return 0
+ 	log "Reloading service..."
+ 
+ 	check_new_config || return 1
+@@ -676,7 +717,6 @@ reload_service() {
+ 	start
+ 	guard_clear
+ 	restart_dnsmasq_if_changed "$dnsmasq_digest"
+-	rm -f "$RUN_DIR/sing-box-c.json.checked" "$RUN_DIR/sing-box-s.json.checked"
+ }
+ 
+ restart() {
+@@ -690,7 +730,6 @@ restart() {
+ 	start "$@"
+ 	guard_clear
+ 	restart_dnsmasq_if_changed "$dnsmasq_digest"
+-	rm -f "$RUN_DIR/sing-box-c.json.checked" "$RUN_DIR/sing-box-s.json.checked"
+ }
+ 
+ service_triggers() {

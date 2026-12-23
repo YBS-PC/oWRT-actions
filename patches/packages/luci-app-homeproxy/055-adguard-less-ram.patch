@@ -1,0 +1,679 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:44:14 +0000
+Subject: [PATCH] perf: AdGuard rule sets take less RAM, lists are read faster
+Requires: 039-adguard-built-on-flash 052-adguard-state-per-list 053-domain-check-in-time 054-restart-once
+
+The lists in the AdGuard format of a DNS rule are built into one rule
+set in /var/run/homeproxy/adguard, which is RAM:
+- the merged text stayed next to it, 10 MB and more with big lists. It is
+  deleted after the conversion: the signature of the lists (038) tells
+  whether they changed;
+- another choice of lists for a rule is another rule set, and the ones of
+  before stayed until a reboot. The init script deletes those the running
+  configuration does not have (update_rulesets.uc prune) after a start;
+- the rule set is replaced only when it is another one: with a new date in
+  a comment of a list sing-box does not load it again;
+- the generator and update_rulesets.uc could build the same rule set at
+  the same time, into the same files. Now the second one waits;
+- a list added while another one was downloaded waited for the next hourly
+  run: its own run found the lock and ended. Now it leaves a mark, and the
+  run with the lock goes over the lists once more, with the settings and
+  the rule sets as they are then;
+- its files are named by the names of its lists. From about 15 lists on
+  with long names the file system did not take the name and the DNS rule
+  was left out: such a name is now the MD5 sum.
+The lines of a list are counted by grep, and "Check a domain" leaves out
+most lines by their first three characters. ucode compiles a regular
+expression written in place every time it gets there: those for each line of
+a list are constants now. The section name "Download now"
+sends to the router is quoted in the command: $ in a regex of ucode matches
+before a line break as well.
+
+Checked: after three changes of eight lists (660 thousand lines) 66 MB
+in RAM before, 3-4 MB now; 20 lists with long names in one DNS rule; a
+clean-up during a build deletes nothing; a rule added from the DNS
+journal is in the rule set after the build; a list added during a download
+of 9 s is loaded right after it. The state of the lists in
+LuCI 2 s before, 0.04 s now, "Check a domain" 5 s and 3 s; the same lines
+as before for 34 names on six lists and in 100 thousand generated texts;
+100 thousand hosts lines are read in 1.7 s instead of 7.4 s, with the same
+result.
+---
+ root/etc/homeproxy/scripts/adguard.uc         | 244 ++++++++++++------
+ root/etc/homeproxy/scripts/update_rulesets.uc |  86 +++---
+ root/etc/init.d/homeproxy                     |   8 +
+ root/usr/share/rpcd/ucode/luci.homeproxy      |   2 +-
+ 4 files changed, 221 insertions(+), 119 deletions(-)
+
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index 88ca632b..ed39fcbd 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -13,6 +13,7 @@
+ 
+ 'use strict';
+ 
++import { md5 } from 'digest';
+ import { access, lsdir, open, popen, readfile, rename, stat, unlink, writefile } from 'fs';
+ 
+ export const ADGUARD_CACHE = '/etc/homeproxy/ruleset/adguard';
+@@ -47,6 +48,13 @@ export function adguard_is(cfg) {
+ 	return cfg?.type === 'inline' || (cfg?.format === 'adguard' && cfg?.type in [ 'local', 'remote' ]);
+ };
+ 
++/* The files of a rule set are named by its tag, which has the names of all
++ * its lists: too many of them make a name the file system does not take
++ * (255 bytes, with the extension), then it is the MD5 sum of the tag */
++function file_name(tag) {
++	return (length(tag) <= 200) ? tag : `cfg-${md5(tag)}-rule`;
++}
++
+ export function adguard_cache_path(cfg) {
+ 	return `${ADGUARD_CACHE}/${cfg['.name']}.txt`;
+ };
+@@ -90,9 +98,27 @@ function convert(txt, srs) {
+  * the line has an answer sing-box cannot give (CNAME and other types). */
+ const BLOCKING_HOSTS = [ '0.0.0.0', '127.0.0.1', '::', '::1' ];
+ 
++/* Used for each line of a list: ucode compiles a regular expression written
++ * in place every time it gets there */
++const RE = {
++	last_dot: /\.$/,
++	name: /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/,
++	regex_rule: /^(@@)?\/.*\/(\$[^\/]*)?$/,
++	comment: /^(.*?)[ \t]+[#!].*$/,
++	modified: /^(@@)?\|\|([^\^\$\/|]+)\^?\|?\$(.*)$/,
++	ctag: /^~?ctag(=|$)/,
++	dnsrewrite: /^dnsrewrite(=|$)/,
++	hosts: /^([0-9A-Fa-f:.]+)[ \t]+(.+)$/,
++	hosts_names: /^([0-9a-fA-F.:]+)[ \t]+([^#]+)/,
++	blanks: /[ \t]+/,
++	three: /^[a-z0-9_.-]{3}$/i,
++	letters: /^[a-z_-]+$/i,
++	hex_letters: /^[a-f]+$/i
++};
++
+ export function adguard_host_name(d) {
+-	d = lc(replace(d, /\.$/, ''));
+-	return (length(d) <= 253 && match(d, /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/)) ? d : null;
++	d = lc(replace(d, RE.last_dot, ''));
++	return (length(d) <= 253 && match(d, RE.name)) ? d : null;
+ };
+ 
+ export function adguard_add_answer(rw, domain, apex, sub, value) {
+@@ -149,9 +175,9 @@ function normalize(text) {
+ 
+ 		let rule = t;
+ 		/* the modifiers of a /regex/ rule start after its closing slash */
+-		const re = match(rule, /^(@@)?\/.*\/(\$[^\/]*)?$/);
++		const re = match(rule, RE.regex_rule);
+ 		if (!re) {
+-			const c = match(rule, /^(.*?)[ \t]+[#!].*$/);
++			const c = match(rule, RE.comment);
+ 			if (c) {
+ 				rule = c[1];
+ 				comment++;
+@@ -161,7 +187,7 @@ function normalize(text) {
+ 		const d = re ? (re[2] ? length(rule) - length(re[2]) : -1) : rindex(rule, '$');
+ 		if (d > 0) {
+ 			const mods = split(substr(rule, d + 1), ',');
+-			const kept = filter(mods, (m) => !match(m, /^~?ctag(=|$)/));
++			const kept = filter(mods, (m) => !match(m, RE.ctag));
+ 			if (length(kept) < length(mods)) {
+ 				rule = substr(rule, 0, d) + (length(kept) ? '$' + join(',', kept) : '');
+ 				ctag++;
+@@ -169,8 +195,8 @@ function normalize(text) {
+ 		}
+ 
+ 		/* answers */
+-		const dr = match(rule, /^(@@)?\|\|([^\^\$\/|]+)\^?\|?\$(.*)$/);
+-		const rwm = dr ? filter(split(dr[3], ','), (m) => match(m, /^dnsrewrite(=|$)/)) : [];
++		const dr = match(rule, RE.modified);
++		const rwm = dr ? filter(split(dr[3], ','), (m) => match(m, RE.dnsrewrite)) : [];
+ 		if (length(rwm)) {
+ 			const name = adguard_host_name(dr[2]), value = substr(rwm[0], length('dnsrewrite='));
+ 			/* exceptions of answers are not kept */
+@@ -178,9 +204,9 @@ function normalize(text) {
+ 				rw_bad++;
+ 			continue;
+ 		}
+-		const hl = match(rule, /^([0-9A-Fa-f:.]+)[ \t]+(.+)$/);
++		const hl = match(rule, RE.hosts);
+ 		if (hl && iptoarr(hl[1]) && !(arrtoip(iptoarr(hl[1])) in BLOCKING_HOSTS)) {
+-			for (let h in split(trim(hl[2]), /[ \t]+/)) {
++			for (let h in split(trim(hl[2]), RE.blanks)) {
+ 				const name = adguard_host_name(h);
+ 				if (name)
+ 					adguard_add_answer(rw, name, true, false, hl[1]);
+@@ -269,7 +295,7 @@ function copy_file(from, to) {
+  * written last: a copy cut short (power, a full flash) has none or another
+  * one and is not used. Errors only cost the copy, never the build. */
+ function persist(tag, sig) {
+-	const from = `${ADGUARD_RUN}/${tag}`, to = `${ADGUARD_BUILT}/${tag}`;
++	const from = `${ADGUARD_RUN}/${file_name(tag)}`, to = `${ADGUARD_BUILT}/${file_name(tag)}`;
+ 	/* the same signature: the same rule set is there already */
+ 	const old = readfile(to + '.stamp');
+ 	if (old && substr(old, 0, length(sig)) === sig)
+@@ -290,7 +316,7 @@ function persist(tag, sig) {
+ /* A copy on flash with this signature: its binary rule set must have the
+  * MD5 sum of the stamp, then it is copied to ADGUARD_RUN */
+ function restore(tag, sig) {
+-	const from = `${ADGUARD_BUILT}/${tag}`, to = `${ADGUARD_RUN}/${tag}`;
++	const from = `${ADGUARD_BUILT}/${file_name(tag)}`, to = `${ADGUARD_RUN}/${file_name(tag)}`;
+ 	const stamp = readfile(from + '.stamp');
+ 	if (!stamp || substr(stamp, 0, length(sig)) !== sig)
+ 		return false;
+@@ -303,45 +329,63 @@ function restore(tag, sig) {
+ 	for (let ext in [ 'srs', 'info', 'answers' ])
+ 		if (!copy_file(`${from}.${ext}`, `${to}.${ext}`))
+ 			return false;
+-	unlink(to + '.txt');
+ 	writefile(to + '.sig', sig);
+ 	return true;
+ }
+ 
+ /* Copies of rule sets this configuration does not build are deleted */
+ export function adguard_persist_prune(tags) {
++	const names = map(keys(tags), file_name);
+ 	for (let f in (lsdir(ADGUARD_BUILT) || [])) {
+ 		const m = match(f, /^(.+)\.(srs|info|answers|stamp)(\.new)?$/);
+-		if (!m || m[3] || !(m[1] in tags))
++		if (!m || m[3] || !(m[1] in names))
+ 			unlink(`${ADGUARD_BUILT}/${f}`);
+ 	}
+ };
+ 
+-/* Builds the rule set "tag" from the texts of cfgs (one, or several that
+- * one rule names: then their exceptions cover each other, as in AdGuard
+- * Home). Returns { ok, path, message, changed }. The files are replaced only
+- * when the text changed, so sing-box does not reload for nothing. */
+-export function adguard_build(tag, cfgs) {
+-	mkdir_p(ADGUARD_RUN);
++/* One build at a time (see adguard_build); the lock goes with the process */
++function build_lock(mode) {
++	const fd = open(`${ADGUARD_RUN}/build.lock`, 'we');
++	if (fd?.lock(mode))
++		return fd;
++	fd?.close();
++	return null;
++}
+ 
+-	const sigf = `${ADGUARD_RUN}/${tag}.sig`, sig = texts_signature(cfgs);
++/* So are the ones in RAM, once sing-box has started without them: every
++ * other choice of lists for a rule makes a rule set of its own. While
++ * something is built nothing is deleted, the next start does it. */
++export function adguard_run_prune(tags) {
++	const names = map(keys(tags), file_name), lock = build_lock('xn');
++	for (let f in (lock ? (lsdir(ADGUARD_RUN) || []) : [])) {
++		const m = match(f, /^(cfg-.+-rule)\.(.+)$/);
++		if (m && (!(m[1] in names) || m[2] in [ 'txt', 'srs.new' ]))
++			unlink(`${ADGUARD_RUN}/${f}`);
++	}
++	lock?.close();
++};
++
++function build(tag, cfgs) {
++	const base = `${ADGUARD_RUN}/${file_name(tag)}`;
++	const sigf = base + '.sig', srs = base + '.srs', info = base + '.info', rwf = base + '.answers';
++	const sig = texts_signature(cfgs);
+ 	if (sig && readfile(sigf) !== sig)
+ 		restore(tag, sig);
+ 	if (sig && readfile(sigf) === sig) {
+-		const srs = `${ADGUARD_RUN}/${tag}.srs`, info = readfile(`${ADGUARD_RUN}/${tag}.info`);
++		const message = readfile(info);
+ 		let answers = null;
+ 		try {
+-			answers = json(readfile(`${ADGUARD_RUN}/${tag}.answers`) || 'null');
++			answers = json(readfile(rwf) || 'null');
+ 		} catch (e) {
+ 			answers = null;
+ 		}
+-		if (stat(srs) && info != null && type(answers) === 'object') {
++		if (stat(srs) && message != null && type(answers) === 'object') {
+ 			persist(tag, sig);
+ 			let missing = [];
+ 			for (let cfg in cfgs)
+ 				if (cfg.type !== 'inline' && index(sig, file_of(cfg) + ':none\n') >= 0)
+ 					push(missing, cfg.label || cfg['.name']);
+-			return { ok: true, path: srs, message: trim(info) + (length(missing) ? `, no list yet: ${join(', ', missing)}` : ''),
++			return { ok: true, path: srs, message: trim(message) + (length(missing) ? `, no list yet: ${join(', ', missing)}` : ''),
+ 				changed: false, answers: answers, answers_changed: false };
+ 		}
+ 	}
+@@ -361,27 +405,18 @@ export function adguard_build(tag, cfgs) {
+ 	const norm = normalize(text);
+ 	text = norm[0];
+ 	const rw_json = sprintf('%J\n', norm[3]);
+-
+-	const txt = `${ADGUARD_RUN}/${tag}.txt`, srs = `${ADGUARD_RUN}/${tag}.srs`,
+-	      info = `${ADGUARD_RUN}/${tag}.info`, rwf = `${ADGUARD_RUN}/${tag}.answers`;
+ 	const missing_note = length(missing) ? `, no list yet: ${join(', ', missing)}` : '';
+ 	const rw_changed = (readfile(rwf) !== rw_json);
+-	if (readfile(txt) === text && stat(srs) && !rw_changed) {
+-		if (sig) {
+-			writefile(sigf, sig);
+-			persist(tag, sig);
+-		}
+-		return { ok: true, path: srs, message: trim(readfile(info) || '') + missing_note, changed: false,
+-			answers: norm[3], answers_changed: false };
+-	}
+ 
+-	writefile(txt + '.new', text);
+-	const res = convert(txt + '.new', srs + '.new');
++	/* the text for the converter is not kept: with big lists it is 10 MB
++	 * and more of RAM */
++	const txt = base + '.txt';
++	writefile(txt, text);
++	const res = convert(txt, srs + '.new');
+ 	let ok = res[0], err = res[3], message;
+ 	if (!ok && match(err || '', /empty or all rules are unsupported/)) {
+-		writefile(txt + '.tmp', text + NO_RULES + '\n');
+-		ok = convert(txt + '.tmp', srs + '.new')[0];
+-		unlink(txt + '.tmp');
++		writefile(txt, text + NO_RULES + '\n');
++		ok = convert(txt, srs + '.new')[0];
+ 		message = 'no supported rules, matches nothing';
+ 	} else if (ok) {
+ 		/* the converter counts only when it leaves rules out */
+@@ -393,26 +428,43 @@ export function adguard_build(tag, cfgs) {
+ 		if (norm[2])
+ 			message += `, a comment cut in ${norm[2]}`;
+ 	}
++	unlink(txt);
+ 	if (ok && length(norm[3]))
+ 		message += `, ${length(norm[3])}` + ((length(norm[3]) == 1) ? ' answer' : ' answers');
+ 	if (ok && norm[4])
+ 		message += `, ${norm[4]}` + ((norm[4] == 1) ? ' answer left out' : ' answers left out');
+ 	if (!ok) {
+-		unlink(txt + '.new');
+ 		unlink(srs + '.new');
+ 		return { ok: false, message: err || 'convert failed' };
+ 	}
+ 
+-	rename(txt + '.new', txt);
+-	rename(srs + '.new', srs);
++	/* another date in a comment of a list: the same rule set */
++	const changed = (readfile(srs + '.new') !== readfile(srs));
++	if (changed)
++		rename(srs + '.new', srs);
++	else
++		unlink(srs + '.new');
+ 	writefile(info, message + '\n');
+ 	writefile(rwf, rw_json);
+ 	if (sig) {
+ 		writefile(sigf, sig);
+ 		persist(tag, sig);
+ 	}
+-	return { ok: true, path: srs, message: message + missing_note, changed: true,
++	return { ok: true, path: srs, message: message + missing_note, changed: changed || rw_changed,
+ 		answers: norm[3], answers_changed: rw_changed };
++}
++
++/* Builds the rule set "tag" from the texts of cfgs (one, or several that
++ * one rule names: then their exceptions cover each other, as in AdGuard
++ * Home). Returns { ok, path, message, changed }. The binary rule set is
++ * replaced only when it is another one, so sing-box does not reload it for
++ * nothing. The generator (a reload) and update_rulesets.uc may come at the
++ * same time: the second one waits, and mostly finds the rule set built. */
++export function adguard_build(tag, cfgs) {
++	mkdir_p(ADGUARD_RUN);
++	const lock = build_lock('x'), res = build(tag, cfgs);
++	lock?.close();
++	return res;
+ };
+ 
+ /* As update_interval of sing-box: "1d", "12h", "1h30m", or a number of
+@@ -489,18 +541,12 @@ export function adguard_download(cfg, proxy_port) {
+ 	return res;
+ };
+ 
+-/* The state of the AdGuard rule sets for LuCI: the file (download time or
+- * modification time), the last download, and the rule sets of the running
+- * configuration they are in, with their message ("N of M rules"). */
+-/* Lines of a list that are not comments. A file is read line by line, the
+- * number is kept in the run directory while the file is the same. */
++/* Lines of a list that are not comments. The number for a file is kept in
++ * the run directory while the file is the same. */
+ function adguard_lines(cfg) {
+-	const rule = (l) => {
+-		l = trim(l);
+-		return length(l) && !(substr(l, 0, 1) in [ '!', '#', '[' ]);
+-	};
+ 	if (cfg.type === 'inline')
+-		return length(filter((type(cfg.rules) === 'array') ? cfg.rules : (cfg.rules ? [ cfg.rules ] : []), rule));
++		return length(filter((type(cfg.rules) === 'array') ? cfg.rules : (cfg.rules ? [ cfg.rules ] : []),
++			(l) => match(l, /^[ \t\r]*[^ \t\r\n!#[]/)));
+ 	const path = (cfg.type === 'local') ? cfg.path : (cfg.type === 'remote') ? adguard_cache_path(cfg) : null;
+ 	const st = path ? stat(path) : null;
+ 	if (!st)
+@@ -509,18 +555,18 @@ function adguard_lines(cfg) {
+ 	const kept = split(trim(readfile(keep) || ''), '|');
+ 	if (kept[0] === key)
+ 		return int(kept[1]);
+-	const fd = open(path, 'r');
+-	if (!fd)
++	const fd = popen(`grep -c '^[[:space:]]*[^[:space:]!#[]' ${shq(path)} 2>/dev/null`);
++	const n = match(fd ? fd.read('all') : '', /^[0-9]+/)?.[0];
++	fd?.close();
++	if (n == null)
+ 		return null;
+-	let n = 0;
+-	for (let l = fd.read('line'); length(l); l = fd.read('line'))
+-		if (rule(l))
+-			n++;
+-	fd.close();
+ 	writefile(keep, `${key}|${n}\n`);
+-	return n;
++	return int(n);
+ }
+ 
++/* The state of the AdGuard rule sets for LuCI: the file (download time or
++ * modification time), the last download, and the rule sets of the running
++ * configuration they are in, with their message ("N of M rules"). */
+ export function adguard_status(cfgs) {
+ 	const manifest = json(readfile(ADGUARD_MANIFEST) || '{}') || {};
+ 	let res = {};
+@@ -543,7 +589,7 @@ export function adguard_status(cfgs) {
+ 		 * list the numbers are shown at. */
+ 		for (let tag, sections in (manifest.built || {}))
+ 			if (name in sections) {
+-				const info = trim(readfile(`${ADGUARD_RUN}/${tag}.info`) || '');
++				const info = trim(readfile(`${ADGUARD_RUN}/${file_name(tag)}.info`) || '');
+ 				if (length(sections) > 1 && !st.together) {
+ 					st.together = filter(sections, (s) => s !== name);
+ 					st.first = sections[0];
+@@ -584,46 +630,40 @@ function adguard_pattern(body) {
+  * leaves out). unchecked: regex lines POSIX regex cannot take. After the
+  * time deadline the search ends with what it has and late: true. */
+ export function adguard_find(text, domain, limit, deadline) {
+-	let res = { lines: [], unchecked: 0 }, n = 0;
++	let res = { lines: [], unchecked: 0 };
+ 	const name = lc(domain), labels = split(name, '.'), tld = labels[length(labels) - 1];
+-	for (let l in split(text || '', '\n')) {
+-		if (length(res.lines) >= (limit || 20))
+-			break;
+-		if (deadline && !(++n % 2000) && time() > deadline) {
+-			res.late = true;
+-			break;
+-		}
+-		/* Nearly all lines are names: one applies only when it (each part
+-		 * between the *) is a part of the name, a hosts line when it has the
+-		 * name. A regex for each of them takes longer than LuCI waits with
+-		 * big lists. */
++
++	const check_line = (l) => {
++		/* a name applies only when it (each part between the *) is a part of
++		 * the domain, a hosts line when it has the domain: no regex for
++		 * the others */
+ 		if (index(l, '/') < 0) {
+ 			let p = lc(ltrim(l, '@| \t\r'));
+ 			const d = index(p, '$');
+ 			p = rtrim((d >= 0) ? substr(p, 0, d) : p, '^| \t\r');
+ 			if (index(p, ' ') >= 0 || index(p, '\t') >= 0) {
+ 				if (index(lc(l), name) < 0)
+-					continue;
++					return;
+ 			} else if (index(p, '*') < 0) {
+ 				if (index(name, p) < 0)
+-					continue;
++					return;
+ 			} else if (length(filter(split(p, '*'), (s) => index(name, trim(s, '^')) < 0)))
+-				continue;
++				return;
+ 		}
+ 		let t = trim(l);
+ 		if (!length(t) || substr(t, 0, 1) in [ '!', '#' ] || index(t, '##') >= 0 || index(t, '#@#') >= 0)
+-			continue;
++			return;
+ 		/* quick: a line for this domain names its last label, has a
+ 		 * wildcard or is a regex */
+ 		if (index(lc(t), tld) < 0 && index(t, '*') < 0 && index(t, '/') < 0)
+-			continue;
++			return;
+ 
+ 		/* hosts: address and names */
+-		const h = match(t, /^([0-9a-fA-F.:]+)[ \t]+([^#]+)/);
++		const h = match(t, RE.hosts_names);
+ 		if (h && length(iptoarr(h[1]))) {
+-			if (name in split(lc(trim(h[2])), /[ \t]+/))
++			if (name in split(lc(trim(h[2])), RE.blanks))
+ 				push(res.lines, [ l, (h[1] in BLOCKING_HOSTS) ? '' : 'answer' ]);
+-			continue;
++			return;
+ 		}
+ 
+ 		const exception = (substr(t, 0, 2) === '@@');
+@@ -657,7 +697,7 @@ export function adguard_find(text, domain, limit, deadline) {
+ 		else if (length(body))
+ 			re = adguard_pattern(replace(body, /\|$/, '^'));
+ 		if (!re)
+-			continue;
++			return;
+ 
+ 		try {
+ 			if (match(name, regexp(re, 'i')))
+@@ -665,6 +705,42 @@ export function adguard_find(text, domain, limit, deadline) {
+ 		} catch (e) {
+ 			res.unchecked++;
+ 		}
++	};
++
++	/* Big lists take longer than LuCI waits when every line is looked at.
++	 * Nearly all are "||name^" or a name: of another domain when their first
++	 * three characters are not in this one (asked once for each three). Not
++	 * for a wildcard, a regex, a comment or a hosts line. */
++	const is_other = (c, bars) => !!match(c, bars ? RE.three : RE.letters) &&
++		(bars || !match(c, RE.hex_letters)) && index(name, lc(c)) < 0;
++	let other = {}, other_name = {}, n = 0;
++	/* part: a "||" line without the bars and the other lines that follow it */
++	for (let i, part in split('\n' + (text || ''), '\n||')) {
++		if (deadline && !(i % 2000) && time() > deadline) {
++			res.late = true;
++			break;
++		}
++		if (i) {
++			const first = substr(part, 0, 3);
++			if (other[first] ??= is_other(first, true)) {
++				const end = index(part, '\n');
++				if (end < 0)
++					continue;
++				part = substr(part, end + 1);
++			} else
++				part = '||' + part;
++		}
++		for (let l in split(part, '\n')) {
++			if (length(res.lines) >= (limit || 20))
++				return res;
++			if (deadline && !(++n % 2000) && time() > deadline) {
++				res.late = true;
++				return res;
++			}
++			const first = substr(l, 0, 3);
++			if (!(other_name[first] ??= is_other(first, false)))
++				check_line(l);
++		}
+ 	}
+ 	return res;
+ };
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index 5eb9a9f1..3b6d3ac8 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -9,7 +9,9 @@
+  *   them by itself);
+  * - "local": only rebuilds (after a rule was added from the DNS journal);
+  * - "force <section>": downloads that list now (the button in LuCI), then
+- *   rebuilds.
++ *   rebuilds;
++ * - "prune" (the init script, after a start): deletes the built rule sets
++ *   the running configuration does not have.
+  * A rule set left out at the start (its list was not downloaded yet) that
+  * can be built now makes homeproxy reload, so the configuration gets it.
+  * Local DNS records naming another name: without an argument, its addresses
+@@ -25,12 +27,9 @@ import { cursor } from 'uci';
+ import { getTime, RUN_DIR } from 'homeproxy';
+ import {
+ 	adguard_is, adguard_build, adguard_due, adguard_download, adguard_lookup, adguard_alias_cache, adguard_alias_save,
+-	ADGUARD_MANIFEST, ALIAS_RUN
++	adguard_run_prune, ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
+ 
+-let uci = cursor();
+-uci.load('homeproxy');
+-
+ const mode = ARGV[0] || 'update', only = ARGV[1];
+ const lock = RUN_DIR + '/adguard.lock', pending = RUN_DIR + '/adguard.pending';
+ 
+@@ -42,39 +41,56 @@ function log(msg) {
+ 	}
+ }
+ 
++if (mode === 'prune') {
++	const m = json(readfile(ADGUARD_MANIFEST) || 'null');
++	if (m)
++		adguard_run_prune({ ...(m.built || {}), ...(m.failed || {}) });
++	exit(0);
++}
++
+ /* One run at a time; a lock older than 10 minutes is from a run that died.
+- * "local" (a rule added from the DNS journal) does not wait for the other
+- * run: it leaves adguard.pending, and the run with the lock builds once more
+- * with the settings as they are then. "force" waits. */
++ * The others do not wait for it (a rule added from the DNS journal, a list
++ * added while another one is downloaded): they leave adguard.pending, and
++ * the run with the lock goes over the lists once more, with the settings as
++ * they are then. "force" waits. */
+ const lst = stat(lock);
+ if (lst && time() - lst.mtime > 600)
+ 	rmdir(lock);
+ let locked = mkdir(lock);
+-if (!locked && mode === 'local') {
++if (!locked && mode !== 'force') {
+ 	writefile(pending, '');
+ 	/* the other run may have ended meanwhile */
+ 	locked = mkdir(lock);
+ }
+-for (let i = 0; !locked && mode === 'force' && i < 60; i++) {
++for (let i = 0; !locked && i < 60 && mode === 'force'; i++) {
+ 	system('sleep 1');
+ 	locked = mkdir(lock);
+ }
+ if (!locked)
+ 	exit(0);
+-/* the settings as they are now, with what the others left pending */
+-unlink(pending);
+-uci = cursor();
+-uci.load('homeproxy');
+ 
+-const manifest = json(readfile(ADGUARD_MANIFEST) || '{}') || {};
++/* The settings and the rule sets of the running configuration as they are
++ * now: a reload may come while the lists are downloaded */
++let uci, manifest;
++function refresh() {
++	uci = cursor();
++	uci.load('homeproxy');
++	try {
++		manifest = json(readfile(ADGUARD_MANIFEST) || '{}') || {};
++	} catch (e) {
++		manifest = {};
++	}
++}
+ const label = (s) => `"${uci.get('homeproxy', s, 'label') || s}"`;
+ 
+ /* Only the lists the running configuration uses are downloaded */
+-if (mode === 'force') {
++function download_one() {
+ 	const cfg = uci.get_all('homeproxy', only || '');
+ 	if (cfg?.['.type'] === 'ruleset' && cfg.enabled === '1' && cfg.type === 'remote' && adguard_is(cfg))
+ 		log(`${label(only)}: ${adguard_download(cfg, uci.get('homeproxy', 'infra', 'mixed_port') || '5330')}`);
+-} else if (mode !== 'local') {
++}
++
++function download_due() {
+ 	const now = time(), port = uci.get('homeproxy', 'infra', 'mixed_port') || '5330';
+ 	let done = {};
+ 	for (let tag, sections in { ...(manifest.built || {}), ...(manifest.failed || {}) })
+@@ -133,10 +149,8 @@ function build_all() {
+ 	return reload;
+ }
+ 
+-let reload = build_all();
+-
+-if (mode === 'update' && manifest.aliases) {
+-	let used = null;
++function aliases_moved() {
++	let reload = false, used = null;
+ 	try {
+ 		used = json(readfile(ALIAS_RUN) || 'null');
+ 	} catch (e) {
+@@ -158,20 +172,24 @@ if (mode === 'update' && manifest.aliases) {
+ 	}
+ 	if (cache)
+ 		adguard_alias_save(cache);
++	return reload;
+ }
+ 
+-/* rules added from the DNS journal while this run had the lock. A reload
+- * builds the rule sets too: it runs while the lock is held. */
+-while (true) {
+-	if (reload) {
+-		system('/etc/init.d/homeproxy reload >/dev/null 2>&1');
+-		reload = false;
+-	}
+-	rmdir(lock);
+-	if (!stat(pending) || !mkdir(lock))
+-		break;
++/* Again while the others left adguard.pending. A reload builds the rule
++ * sets too: it runs while the lock is held. */
++for (let first = true; first || (stat(pending) && mkdir(lock)); first = false) {
+ 	unlink(pending);
+-	uci = cursor();
+-	uci.load('homeproxy');
+-	reload = build_all();
++	refresh();
++	if (first && mode === 'force')
++		download_one();
++	else if (!first || mode === 'update')
++		download_due();
++
++	refresh();
++	let reload = build_all();
++	if (first && mode === 'update' && manifest.aliases && aliases_moved())
++		reload = true;
++	if (reload)
++		system('/etc/init.d/homeproxy reload bg >/dev/null 2>&1');
++	rmdir(lock);
+ }
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 037cc417..a8441646 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -433,6 +433,14 @@ stop_service() {
+ 	log "Service stopped."
+ }
+ 
++# sing-box runs with the new configuration: the AdGuard rule sets only the one
++# before had are deleted, 10 MB and more of RAM for big lists.
++service_started() {
++	if ls "$RUN_DIR/adguard/"*.srs >"/dev/null" 2>&1; then
++		ucode -S "$HP_DIR/scripts/update_rulesets.uc" prune 2>>"$LOG_PATH"
++	fi
++}
++
+ service_stopped() {
+ 	# Load config
+ 	config_load "$CONF"
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index cb0313da..b1166cf0 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -1314,7 +1314,7 @@ const methods = {
+ 			const s = req.args?.section;
+ 			if (!match(s || '', /^[A-Za-z0-9_]+$/))
+ 				return { result: false, error: 'illegal section' };
+-			system(`ucode -S ${HP_DIR}/scripts/update_rulesets.uc force ${s} >/dev/null 2>&1 &`);
++			system(`ucode -S ${HP_DIR}/scripts/update_rulesets.uc force ${shellquote(s)} >/dev/null 2>&1 &`);
+ 			return { result: true };
+ 		}
+ 	},

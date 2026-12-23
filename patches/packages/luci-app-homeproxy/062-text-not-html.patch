@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 16:19:20 +0000
+Subject: [PATCH] fix(luci): names, list lines and errors as text, not HTML
+Requires: 028-dns-journal 030-adguard-state-journal-view 032-dns-check-journal-stats 043-route-check 044-config-snapshots 049-dns-speed-test 052-adguard-state-per-list 057-journal-and-checks-faster
+
+E() and dom.content() of LuCI put a string into the page as HTML. The DNS
+journal, its statistics and "Check a domain" gave them names and lines from
+outside: the name in a DNS query of any device in LAN, a line of a downloaded
+AdGuard list. sing-box logs a name as it came, so markup in it ran as code in
+the session of whoever opened "Service status".
+
+All of these are text now, as well as labels, clients, answers, errors, the
+speed test of the DNS servers, the snapshots and the state of the lists.
+
+The title of a dialog has the same flaw in LuCI: it is decoded once and put
+as HTML. The name of a node comes from a subscription, so it is escaped for
+the title. So is the name of a subscription (the part of its link after "#")
+for the title of its tab.
+
+The pages look the same; "<" and "&" in a label are shown as typed.
+
+Checked in Chromium with markup in every field of the journal, the
+statistics, both checks, the speed test, the snapshots and in the names of
+all sections and of a subscription, 22 dialogs opened: 41 fields shown as
+text, no element in the page (before: 26 fields).
+---
+ htdocs/luci-static/resources/homeproxy.js     |  4 +-
+ .../resources/view/homeproxy/client.js        | 10 ++--
+ .../resources/view/homeproxy/node.js          |  3 +-
+ .../resources/view/homeproxy/status.js        | 46 +++++++++----------
+ 4 files changed, 33 insertions(+), 30 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/homeproxy.js b/htdocs/luci-static/resources/homeproxy.js
+index 557727b4..0448f297 100644
+--- a/htdocs/luci-static/resources/homeproxy.js
++++ b/htdocs/luci-static/resources/homeproxy.js
+@@ -214,8 +214,10 @@ return baseclass.extend({
+ 	},
+ 
+ 	loadModalTitle(title, addtitle, uciconfig, ucisection) {
++		/* LuCI decodes the title once and puts it as HTML: escaped twice,
++		 * a name (also one from a subscription) stays text */
+ 		let label = uci.get(uciconfig, ucisection, 'label');
+-		return label ? title + ' » ' + label : addtitle;
++		return label ? title + ' » ' + '%h'.format('%h'.format(label)) : addtitle;
+ 	},
+ 
+ 	renderSectionAdd(section, extra_class) {
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index bbca73d0..e1ea03dd 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -89,7 +89,7 @@ function renderAdguardState(section_id, states) {
+ 		return '';
+ 
+ 	const date = (t) => new Date(t * 1000).toLocaleString();
+-	const red = (t) => E('span', { 'style': 'color: red;' }, t);
++	const red = (t) => E('span', { 'style': 'color: red;' }, [ t ]);
+ 	let lines = [];
+ 	const label = (s) => uci.get('homeproxy', s, 'label') || s;
+ 	if (st.lines != null)
+@@ -99,9 +99,9 @@ function renderAdguardState(section_id, states) {
+ 	if (st.together && st.together.length) {
+ 		if (st.first === section_id)
+ 			lines.push(E('span', { 'title': _('Built into one rule set with: %s').format(st.together.map(label).join(', ')) },
+-				_('one rule set with %d more lists: %s').format(st.together.length, adguardMessage(st.merged || ''))));
++				[ _('one rule set with %d more lists: %s').format(st.together.length, adguardMessage(st.merged || '')) ]));
+ 		else
+-			lines.push(E('em', {}, _('in the rule set of "%s", the numbers are there').format(label(st.first))));
++			lines.push(E('em', {}, [ _('in the rule set of "%s", the numbers are there').format(label(st.first)) ]));
+ 	}
+ 	/* rule sets where this list is built alone */
+ 	st.built.forEach((b) => lines.push(adguardMessage(b)));
+@@ -130,8 +130,8 @@ function renderAdguardState(section_id, states) {
+ 						if (now && (now.download?.time || 0) > before) {
+ 							Object.assign(states, res);
+ 							dom.content(node, renderAdguardState(section_id, states));
+-							ui.addNotification(null, E('p', '%s: %s'.format(uci.get('homeproxy', section_id, 'label') || section_id,
+-								adguardMessage(now.download.result))), 'info');
++							ui.addNotification(null, E('p', [ '%s: %s'.format(uci.get('homeproxy', section_id, 'label') || section_id,
++								adguardMessage(now.download.result)) ]), 'info');
+ 						} else if (--tries > 0)
+ 							return new Promise((r) => setTimeout(r, 2000)).then(check);
+ 					});
+diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
+index 86e68eb0..8006609b 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/node.js
++++ b/htdocs/luci-static/resources/view/homeproxy/node.js
+@@ -1470,7 +1470,8 @@ return view.extend({
+ 
+ 		/* Subscription nodes start */
+ 		for (const info of subinfo) {
+-			s.tab('sub_' + info.hash, _('Sub (%s)').format(info.title));
++			/* the title of a tab is HTML */
++			s.tab('sub_' + info.hash, _('Sub (%s)').format('%h'.format(info.title)));
+ 			o = s.taboption('sub_' + info.hash, form.SectionValue, '_sub_' + info.hash, form.GridSection, 'node');
+ 			ss = renderNodeSettings(o.subsection, data, features, main_node, routing_mode);
+ 			ss.filter = function(section_id) {
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index acab04cd..193dff62 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -325,17 +325,17 @@ function getDnsCheck() {
+ 			return;
+ 		}
+ 		if (!res.result) {
+-			dom.content(result_el, E('p', { 'style': 'color: red;' }, errorText(res.error)));
++			dom.content(result_el, E('p', { 'style': 'color: red;' }, [ errorText(res.error) ]));
+ 			return;
+ 		}
+ 
+ 		let items = [];
+ 		if (res.dnsmasq)
+-			items.push(E('li', { 'style': 'color: #c60;' }, _('dnsmasq answers names of its domain (%s) and names without a dot itself: such a query of LAN does not reach sing-box unless "DNS server of LAN" is on.').format(res.dnsmasq)));
++			items.push(E('li', { 'style': 'color: #c60;' }, [ _('dnsmasq answers names of its domain (%s) and names without a dot itself: such a query of LAN does not reach sing-box unless "DNS server of LAN" is on.').format(res.dnsmasq) ]));
+ 		for (let s of res.steps) {
+ 			let head;
+ 			if (s.status === true)
+-				head = [ E('strong', {}, stepName(s)), ': ', actionText(s) ];
++				head = [ E('strong', {}, [ stepName(s) ]), ': ', actionText(s) ];
+ 			else if (s.status === false)
+ 				head = [ stepName(s), ': ', _('does not match') ];
+ 			else
+@@ -345,11 +345,11 @@ function getDnsCheck() {
+ 
+ 			let more = [];
+ 			if (s.rule_sets && s.rule_sets.length)
+-				more.push(E('div', {}, _('Rule sets: %s').format(s.rule_sets.map(setText).join(', '))));
++				more.push(E('div', {}, [ _('Rule sets: %s').format(s.rule_sets.map(setText).join(', ')) ]));
+ 			for (let l of (s.lists || [])) {
+-				more.push(E('div', {}, _('Lines of "%s":').format(l.label)));
++				more.push(E('div', {}, [ _('Lines of "%s":').format(l.label) ]));
+ 				more.push(E('ul', { 'style': 'margin: 0 0 0 1.5em;' }, [
+-					...l.lines.map((x) => E('li', {}, [ E('code', {}, x[0]), marks[x[1]] ? ' (' + marks[x[1]] + ')' : '' ])),
++					...l.lines.map((x) => E('li', {}, [ E('code', {}, [ x[0] ]), marks[x[1]] ? ' (' + marks[x[1]] + ')' : '' ])),
+ 					...(l.unchecked ? [ E('li', {}, E('em', {}, _('%d regex lines not checked').format(l.unchecked))) ] : [])
+ 				]));
+ 			}
+@@ -361,7 +361,7 @@ function getDnsCheck() {
+ 			items.push(E('li', {}, [ E('strong', {}, _('No DNS rule decides')), ': ', _('the default DNS server %s.').format(res.final) ]));
+ 
+ 		dom.content(result_el, [
+-			E('p', {}, _('%s, type %s:').format(res.domain, res.type)),
++			E('p', {}, [ _('%s, type %s:').format(res.domain, res.type) ]),
+ 			E('ol', { 'style': 'margin-left: 1.5em;' }, items)
+ 		]);
+ 	};
+@@ -391,7 +391,7 @@ function getDnsCheck() {
+ 	};
+ 	const showRoute = (res) => {
+ 		if (!res.result) {
+-			dom.content(route_el, E('p', { 'style': 'color: red;' }, errorText(res.error)));
++			dom.content(route_el, E('p', { 'style': 'color: red;' }, [ errorText(res.error) ]));
+ 			return;
+ 		}
+ 		let items = [];
+@@ -399,14 +399,14 @@ function getDnsCheck() {
+ 			const name = s.section ? _('Routing rule "%s"').format(s.label || s.section) : _('Resolving');
+ 			let head;
+ 			if (s.status === true)
+-				head = [ E('strong', {}, name), ': ', routeAction(s) ];
++				head = [ E('strong', {}, [ name ]), ': ', routeAction(s) ];
+ 			else
+ 				head = [ name, ': ', routeAction(s), ' ', E('em', {},
+ 					_('if it matches, it depends on: %s').format([...new Set((s.depends || []).map((d) => routeDeps[d] ||
+ 						(/^(missing|remote):/.test(d) ? _('a rule set') : /^time:/.test(d) ? routeDeps.time : null)).filter((d) => d))].join(', ') || _('a rule set'))) ];
+ 			let more = [];
+ 			if (s.rule_sets && s.rule_sets.length)
+-				more.push(E('div', {}, _('Rule sets: %s').format(s.rule_sets.map(setText).join(', '))));
++				more.push(E('div', {}, [ _('Rule sets: %s').format(s.rule_sets.map(setText).join(', ')) ]));
+ 			items.push(E('li', {}, [ ...head, ...more ]));
+ 		}
+ 		if (res.final)
+@@ -548,7 +548,7 @@ function getDnsJournal() {
+ 					res.building ? ' ' + _('The rule set is built anew in the background: with big lists it takes effect in up to a minute.') : ''
+ 				]), 'info');
+ 			else
+-				ui.addNotification(null, E('p', _('Unknown error: %s').format(res.error || '')), 'warning');
++				ui.addNotification(null, E('p', [ _('Unknown error: %s').format(res.error || '') ]), 'warning');
+ 		});
+ 	};
+ 
+@@ -560,7 +560,7 @@ function getDnsJournal() {
+ 			'style': 'word-break: break-all; cursor: pointer;',
+ 			'title': _('Check this domain'),
+ 			'click': () => dnsCheck(domain, type)
+-		} : {}), domain);
++		} : {}), [ domain ]);
+ 
+ 	/* Statistics: the most frequent of the loaded queries */
+ 	const drawStats = () => {
+@@ -595,7 +595,7 @@ function getDnsJournal() {
+ 			])),
+ 			tableOf(_('Blocked domains'), top((e) => e.domain, (e) => e.result === 'blocked'), (d) => domainCell(d)),
+ 			tableOf(_('Domains'), top((e) => e.domain), (d) => domainCell(d)),
+-			tableOf(_('Clients'), top((e) => e.client), (c) => E('td', { 'class': 'td' }, clientName(c)))
++			tableOf(_('Clients'), top((e) => e.client), (c) => E('td', { 'class': 'td' }, [ clientName(c) ]))
+ 		]);
+ 	};
+ 
+@@ -619,15 +619,15 @@ function getDnsJournal() {
+ 			const blocked = (e.result === 'blocked');
+ 			rows.push(E('tr', { 'class': 'tr' }, [
+ 				E('td', { 'class': 'td' }, when(e.time)),
+-				E('td', { 'class': 'td' }, client),
++				E('td', { 'class': 'td' }, [ client ]),
+ 				domainCell(e.domain, e.type),
+ 				E('td', { 'class': 'td' }, e.type),
+-				E('td', { 'class': 'td', 'style': (blocked || e.result === 'error') ? 'color: red;' : null },
++				E('td', { 'class': 'td', 'style': (blocked || e.result === 'error') ? 'color: red;' : null }, [
+ 					blocked ? _('blocked (%s)').format(e.rcode) :
+ 					(e.result === 'answered') ? (e.answer ? _('local answer: %s').format(e.answer.join(', ')) :
+ 						_('local answer (%s)').format(e.rcode)) :
+-					(e.result === 'cached') ? _('%s (cache)').format(e.rcode) : e.rcode),
+-				E('td', { 'class': 'td', 'title': e.rule ? ruleSets(e.rule) : null }, rule || ''),
++					(e.result === 'cached') ? _('%s (cache)').format(e.rcode) : e.rcode ]),
++				E('td', { 'class': 'td', 'title': e.rule ? ruleSets(e.rule) : null }, [ rule || '' ]),
+ 				E('td', { 'class': 'td' }, (e.result === 'answered') ? '' : E('button', {
+ 					'class': 'btn cbi-button ' + (blocked ? 'cbi-button-positive' : 'cbi-button-negative'),
+ 					'title': blocked ? _('Add the exception %s').format('@@||' + e.domain + '^$important') :
+@@ -749,7 +749,7 @@ function getSnapshots() {
+ 			return;
+ 		enabled_el.checked = !!st.enabled;
+ 		keep_el.value = st.keep || 10;
+-		const td = (c) => E('td', { 'class': 'td' }, c);
++		const td = (c) => E('td', { 'class': 'td' }, [].concat(c));
+ 		const rows = st.items.map((i) => E('tr', { 'class': 'tr' }, [
+ 			td(new Date(i.time * 1000).toLocaleString()),
+ 			td(labels[i.label] || i.label),
+@@ -767,7 +767,7 @@ function getSnapshots() {
+ 								ui.addNotification(null, E('p', _('The settings are put back, HomeProxy reloads. Reload this page to see them in the forms.')), 'info');
+ 								fill(r);
+ 							} else
+-								ui.addNotification(null, E('p', _('Unknown error: %s').format(r.error || '')));
++								ui.addNotification(null, E('p', [ _('Unknown error: %s').format(r.error || '') ]));
+ 						});
+ 					})
+ 				}, [ _('Restore') ]),
+@@ -850,7 +850,7 @@ function getDnsTest() {
+ 
+ 	const show = (res) => {
+ 		if (!res.result) {
+-			dom.content(result_el, E('p', { 'style': 'color: red;' }, {
++			dom.content(result_el, E('p', { 'style': 'color: red;' }, [ {
+ 				'not running': _('HomeProxy is not running.'),
+ 				'busy': _('Another test is running, try again in a minute.'),
+ 				'bad names': _('Expecting: %s').format(_('1 to 10 domain names')),
+@@ -859,10 +859,10 @@ function getDnsTest() {
+ 				'config': _('sing-box does not take the test configuration: %s').format(res.message || ''),
+ 				'no queries': _('The test sing-box got no queries (it did not start?)') + (res.message ? ': ' + res.message : '.'),
+ 				'rpc': _('No answer from the router in time.')
+-			}[res.error] || _('Unknown error: %s').format(res.error || '')));
++			}[res.error] || _('Unknown error: %s').format(res.error || '') ]));
+ 			return;
+ 		}
+-		const td = (c) => E('td', { 'class': 'td' }, c);
++		const td = (c) => E('td', { 'class': 'td' }, [].concat(c));
+ 		const servers = res.servers.slice().sort((a, b) => (a.avg ?? 1e9) - (b.avg ?? 1e9));
+ 		dom.content(result_el, E('table', { 'class': 'table' }, [
+ 			E('tr', { 'class': 'tr table-titles' }, [
+@@ -874,7 +874,7 @@ function getDnsTest() {
+ 				E('th', { 'class': 'th' }, _('No answer'))
+ 			]),
+ 			...servers.map((s) => E('tr', { 'class': 'tr' }, [
+-				td([ builtin[s.tag] || s.label, ...(s.also || []).map((l) => E('div', { 'style': 'font-size: smaller;' }, builtin[l] || l)) ]),
++				td([ builtin[s.tag] || s.label, ...(s.also || []).map((l) => E('div', { 'style': 'font-size: smaller;' }, [ builtin[l] || l ])) ]),
+ 				td('%s://%s'.format(s.type, s.server)),
+ 				td(ms(s.avg)),
+ 				td(ms(s.min)),

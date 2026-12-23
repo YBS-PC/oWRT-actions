@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:44:14 +0000
+Subject: [PATCH] perf: less work for the DNS journal, for answers and for the checks
+Requires: 028-dns-journal 031-local-dns-records 043-route-check 046-node-delay-test 051-journal-own-rules 053-domain-check-in-time
+
+- The DNS journal reads the whole debug log of sing-box. A line that is
+  not about a DNS query is left out before it is parsed.
+- The sections the rules come from (for the journal and for "Check a
+  domain or an address") are found from the rule before on, not from the
+  first one: with thousands of answers in the lists the start took most
+  of its time there.
+- "Check a domain or an address": A and AAAA are asked at once, so a DNS
+  server without an answer takes 5 s, not 10, and the limit of the
+  routing part counts from the start of the call. Lines with a regex that
+  could not be checked are named only when the rule set matches or could
+  not be checked: sing-box has checked all of it.
+- Node test: no second request through a node without an answer to the
+  first one.
+- The texts of two errors the journal buttons do not have since 051 are
+  gone, three comments are back at their code.
+
+Checked: 132 thousand lines of a log, 11 s before and 5 s now, the same
+3000 records; 3000 answers 46 s and 8 s; a node without an answer 16 s
+and 8 s; a DNS server without an answer 11 s and 6 s; dns_check and
+route_check give the same answers as before, the pages in Chromium.
+---
+ .../resources/view/homeproxy/status.js        | 11 +---
+ po/ru/homeproxy.po                            | 16 -----
+ root/etc/homeproxy/scripts/dns_journal.uc     | 21 +++++--
+ root/etc/homeproxy/scripts/generate_client.uc | 59 +++++++++++--------
+ root/etc/homeproxy/scripts/node_test.sh       |  5 +-
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 50 ++++++++--------
+ 6 files changed, 82 insertions(+), 80 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index e3e12165..acab04cd 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -224,8 +224,6 @@ function getRuntimeLog(o, name, _option_index, section_id, _in_table) {
+ 	]);
+ }
+ 
+-/* DNS journal (dns_journal.uc): the last DNS queries, newest first, with
+- * buttons that add a rule for the domain (rpcd dns_journal_rule) */
+ /* "Check a domain" fills its field and runs; the journal and its statistics
+  * call it on a click on a domain */
+ let dnsCheck = null;
+@@ -478,6 +476,8 @@ function getDnsCheck() {
+ 	return map_el;
+ }
+ 
++/* DNS journal (dns_journal.uc): the last DNS queries, newest first, with
++ * buttons that add a rule for the domain (rpcd dns_journal_rule) */
+ function getDnsJournal() {
+ 	if (uci.get('homeproxy', 'config', 'routing_mode') !== 'custom' ||
+ 	    uci.get('homeproxy', 'dns', 'journal') !== '1')
+@@ -537,11 +537,6 @@ function getDnsJournal() {
+ 		return (d.toDateString() === today) ? d.toLocaleTimeString() : d.toLocaleString();
+ 	};
+ 
+-	const errors = {
+-		'no AdGuard rule set': _('This DNS rule has no AdGuard rule sets, an exception does not apply to it. Change the rule in the settings.'),
+-		'no rule set': _('No rule set for blocking: add a rule set of the type "Rules in the settings" to a DNS rule that blocks, or choose one in the DNS settings.')
+-	};
+-
+ 	const addRule = (e, action) => {
+ 		return L.resolveDefault(callJournalRule(e.domain, action, e.rule || ''), {}).then((res) => {
+ 			if (res.result)
+@@ -553,7 +548,7 @@ function getDnsJournal() {
+ 					res.building ? ' ' + _('The rule set is built anew in the background: with big lists it takes effect in up to a minute.') : ''
+ 				]), 'info');
+ 			else
+-				ui.addNotification(null, E('p', errors[res.error] || _('Unknown error: %s').format(res.error || '')), 'warning');
++				ui.addNotification(null, E('p', _('Unknown error: %s').format(res.error || '')), 'warning');
+ 		});
+ 	};
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 4e308954..016d5c19 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3537,14 +3537,6 @@ msgstr ""
+ msgid "No queries."
+ msgstr "Запросов нет."
+ 
+-#: htdocs/luci-static/resources/view/homeproxy/status.js
+-msgid ""
+-"No rule set for blocking: add a rule set of the type \"Rules in the "
+-"settings\" to a DNS rule that blocks, or choose one in the DNS settings."
+-msgstr ""
+-"Нет набора правил для блокировки: добавьте набор типа «Правила в настройках» "
+-"в DNS-правило, которое блокирует, или выберите набор в настройках DNS."
+-
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "Result"
+ msgstr "Результат"
+@@ -3562,14 +3554,6 @@ msgstr ""
+ "Сюда кнопка «Блокировать» журнала DNS добавляет домен. По умолчанию — "
+ "первый набор типа «Правила в настройках» у DNS-правила, которое блокирует."
+ 
+-#: htdocs/luci-static/resources/view/homeproxy/status.js
+-msgid ""
+-"This DNS rule has no AdGuard rule sets, an exception does not apply to it. "
+-"Change the rule in the settings."
+-msgstr ""
+-"У этого DNS-правила нет наборов правил AdGuard, исключение на него не "
+-"действует. Измените правило в настройках."
+-
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "Time"
+ msgstr "Время"
+diff --git a/root/etc/homeproxy/scripts/dns_journal.uc b/root/etc/homeproxy/scripts/dns_journal.uc
+index f53fcf73..aa285ab4 100755
+--- a/root/etc/homeproxy/scripts/dns_journal.uc
++++ b/root/etc/homeproxy/scripts/dns_journal.uc
+@@ -46,9 +46,20 @@ const cmd = access('/usr/bin/curl') ?
+ 	`/usr/bin/curl -sN --noproxy '*' ${auth ? '-H ' + shq(auth) : ''} ${shq(url)}` :
+ 	`/usr/bin/wget -q -O - ${auth ? '--header=' + shq(auth) : ''} ${shq(url)}`;
+ 
+-let dns_inbound = {};
+-for (let tag in (map.inbounds || [ 'dns-in' ]))
++/* The log has all sing-box does: a line without one of "wanted" is not about
++ * a DNS query, it is left out before it is parsed */
++let dns_inbound = {}, wanted = [ 'dns: ' ];
++for (let tag in (map.inbounds || [ 'dns-in' ])) {
+ 	dns_inbound[tag] = true;
++	push(wanted, `[${tag}]: inbound `);
++}
++
++function is_wanted(line) {
++	for (let w in wanted)
++		if (index(line, w) >= 0)
++			return true;
++	return false;
++}
+ 
+ /* id -> { client, seen, pending: [ { domain, type, rule, action } ] } */
+ let conns = {}, lines = 0;
+@@ -183,6 +194,10 @@ while (true) {
+ 	if (fd) {
+ 		let line;
+ 		while ((line = fd.read('line')) != null && length(line)) {
++			if (++lines % 500 === 0)
++				prune();
++			if (!is_wanted(line))
++				continue;
+ 			let e = null;
+ 			try {
+ 				e = json(line);
+@@ -191,8 +206,6 @@ while (true) {
+ 			}
+ 			if (type(e?.payload) === 'string')
+ 				parse(replace(e.payload, /\x1b\[[0-9;]*m/g, ''));
+-			if (++lines % 500 === 0)
+-				prune();
+ 		}
+ 		fd.close();
+ 	}
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 0842d518..af3590a0 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -797,12 +797,7 @@ function dns_rule_with_backup(cfg, rule) {
+ 	return rules;
+ }
+ 
+-/* DNS cache size: entries of the memory cache (one per name, type and
+- * DNS server: a name asked from three servers at once takes three), sing-box
+- * takes 1024 at least. Not set: 16384 with about 1 GB of RAM or more, 4096
+- * below. An entry takes about 1 KB and only when it is filled. With
+- * cache_file and store_dns sing-box keeps the cache in that file instead, and
+- * this has no effect. */
++/* dns.journal_size: how many queries the DNS journal keeps */
+ function journal_keep() {
+ 	const v = uci.get(uciconfig, ucidnssetting, 'journal_size');
+ 	if (!v)
+@@ -815,6 +810,12 @@ function journal_keep() {
+ 	return n;
+ }
+ 
++/* DNS cache size: entries of the memory cache (one per name, type and
++ * DNS server: a name asked from three servers at once takes three), sing-box
++ * takes 1024 at least. Not set: 16384 with about 1 GB of RAM or more, 4096
++ * below. An entry takes about 1 KB and only when it is filled. With
++ * cache_file and store_dns sing-box keeps the cache in that file instead, and
++ * this has no effect. */
+ function dns_cache_size() {
+ 	if (!isEmpty(dns_cache_capacity)) {
+ 		const v = int(dns_cache_capacity);
+@@ -2039,18 +2040,33 @@ if (dns_pool || length(dns_rule_backup_messages)) {
+ 		adguard_persist_prune(built);
+ }
+ 
++/* The section of a rule from the list of the rules and their origins
++ * ([ rule, origin ]). Both are mostly in the same order: the search goes on
++ * after the last one found. From the start each time it took minutes with
++ * lists that have thousands of answers. */
++function origin_finder(origins) {
++	const n = length(origins);
++	let next = 0;
++	return (r) => {
++		for (let i = 0; i < n; i++) {
++			const o = origins[(next + i) % n];
++			if (o[0] === r) {
++				next = (next + i + 1) % n;
++				return o[1];
++			}
++		}
++		return null;
++	};
++}
++
+ /* The DNS rules of sing-box by index (the "match[N]" of its log) and the
+  * sections they come from: for dns_journal.uc (the init script runs the
+  * journal when its file is there) and for "Check a domain" (rpcd dns_check) */
+ let dns_rule_map = [];
+-if (routing_mode === 'custom')
++if (routing_mode === 'custom') {
++	const origin = origin_finder(dns_rule_origin);
+ 	for (let r in (config.dns.rules || [])) {
+-		let sec = null;
+-		for (let o in dns_rule_origin)
+-			if (o[0] === r) {
+-				sec = o[1];
+-				break;
+-			}
++		const sec = origin(r);
+ 		/* '': names of LAN (dnsmasq); an object: answers */
+ 		push(dns_rule_map, (sec === '') ? { section: null, label: 'dnsmasq', action: 'route' } :
+ 			(type(sec) === 'object') ? { section: null, label: sec.label, action: 'predefined', kind: sec.kind } : sec ? {
+@@ -2059,26 +2075,17 @@ if (routing_mode === 'custom')
+ 			action: uci.get(uciconfig, sec, 'action') || 'route'
+ 		} : null);
+ 	}
+-if (routing_mode === 'custom')
+ 	writefile(RUN_DIR + '/dns-rules.json', sprintf('%.J\n', { rules: dns_rule_map }));
+-else
++} else
+ 	unlink(RUN_DIR + '/dns-rules.json');
+ 
+ /* The routing rules of sing-box by index and the sections they come from,
+  * for "Check a domain" (rpcd route_check): null for the rules homeproxy adds
+  * itself (DNS hijack, sniffing, resolving, the check inbound) */
+ if (routing_mode === 'custom') {
+-	let route_rule_map = [];
+-	for (let r in (config.route.rules || [])) {
+-		let sec = null;
+-		for (let o in route_rule_origin)
+-			if (o[0] === r) {
+-				sec = o[1];
+-				break;
+-			}
+-		push(route_rule_map, sec);
+-	}
+-	writefile(RUN_DIR + '/route-rules.json', sprintf('%.J\n', { rules: route_rule_map }));
++	writefile(RUN_DIR + '/route-rules.json', sprintf('%.J\n', {
++		rules: map(config.route.rules || [], origin_finder(route_rule_origin))
++	}));
+ } else
+ 	unlink(RUN_DIR + '/route-rules.json');
+ 
+diff --git a/root/etc/homeproxy/scripts/node_test.sh b/root/etc/homeproxy/scripts/node_test.sh
+index a2592bb1..964e2e41 100644
+--- a/root/etc/homeproxy/scripts/node_test.sh
++++ b/root/etc/homeproxy/scripts/node_test.sh
+@@ -16,7 +16,8 @@
+ #                               ICMP ping instead (the best of two)
+ #   <tag> http                  <url> twice through the node: the first
+ #                               request with a new connection (the handshake
+-#                               of the node too), the second one over it
++#                               of the node too), the second one over it;
++#                               no second one after a first without an answer
+ # The result file gets "<tag> <test> <curl exit code> <curl values>".
+ 
+ CONF="$1"
+@@ -59,7 +60,7 @@ while read -r tag kind host hport; do
+ 		;;
+ 	http)
+ 		(
+-			r="$(curl -s -o "/dev/null" --noproxy '' --max-time 8 -x "socks5h://$tag:$tag@127.0.0.1:$PORT" \
++			r="$(curl -s -o "/dev/null" --noproxy '' --fail-early --max-time 8 -x "socks5h://$tag:$tag@127.0.0.1:$PORT" \
+ 				-w '%{http_code} %{time_total} ' "$URL" "$URL")"
+ 			echo "$tag http $? $r" >> "$OUT"
+ 		) &
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index b1166cf0..56db3ef4 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -215,25 +215,22 @@ function port_in(spec, port) {
+ 	return false;
+ }
+ 
+-/* addresses the router's DNS answers for a name (a real query) */
++/* addresses the router's DNS answers for a name (a real query): both types
++ * at once, 5 s at most without an answer */
+ function resolve_name(name) {
+-	let addrs = [];
+-	for (let t in [ 'a', 'aaaa' ]) {
+-		const fd = popen(`nslookup -type=${t} ${shellquote(name)} 127.0.0.1 2>/dev/null`);
+-		if (!fd)
+-			continue;
+-		let seen_name = false;
+-		for (let l in split(fd.read('all') || '', '\n')) {
+-			if (match(l, /^Name:/))
+-				seen_name = true;
+-			const m = seen_name ? match(l, /^Address( [0-9]+)?:[ \t]*([0-9a-fA-F.:]+)$/) : null;
+-			/* one address of each family: each one is a run of sing-box
+-			 * per rule set */
+-			if (m && iptoarr(m[2]) && !(m[2] in addrs) &&
+-			    !length(filter(addrs, (a) => length(iptoarr(a)) === length(iptoarr(m[2])))))
+-				push(addrs, m[2]);
+-		}
+-		fd.close();
++	const fd = popen(`nslookup -type=a -type=aaaa ${shellquote(name)} 127.0.0.1 2>/dev/null`);
++	const out = fd ? fd.read('all') : '';
++	fd?.close();
++	let addrs = [], seen_name = false;
++	for (let l in split(out || '', '\n')) {
++		if (match(l, /^Name:/))
++			seen_name = true;
++		const m = seen_name ? match(l, /^Address( [0-9]+)?:[ \t]*([0-9a-fA-F.:]+)$/) : null;
++		/* one address of each family: each one is a run of sing-box
++		 * per rule set */
++		if (m && iptoarr(m[2]) && !(m[2] in addrs) &&
++		    !length(filter(addrs, (a) => length(iptoarr(a)) === length(iptoarr(m[2])))))
++			push(addrs, m[2]);
+ 	}
+ 	return addrs;
+ }
+@@ -752,8 +749,6 @@ const methods = {
+ 		}
+ 	},
+ 
+-	/* State of the AdGuard rule sets, and the button "Update now": the
+-	 * download runs in the background, LuCI asks for the state again */
+ 	/* "Check a domain": see check_rule() */
+ 	dns_check: {
+ 		args: { domain: 'domain', type: 'type' },
+@@ -832,12 +827,15 @@ const methods = {
+ 						const found = searched[s];
+ 						if (found.late)
+ 							step.lists_time = true;
+-						if (length(found.lines) || found.unchecked)
+-							push(step.lists, { label: label_of(s), lines: found.lines, unchecked: found.unchecked });
++						/* sing-box has checked all of the rule set: lines not
++						 * checked here matter only when it matches */
++						const unchecked = (st.match === false) ? 0 : found.unchecked;
++						if (length(found.lines) || unchecked)
++							push(step.lists, { label: label_of(s), lines: found.lines, unchecked: unchecked });
+ 					}
+ 				}
+ 				/* a rule that does not match is shown when lines of its lists
+-				 * name the domain (an exception, for one) or may name it */
++				 * name the domain (an exception, for one) */
+ 				if (res[0] === false && !length(step.lists) && !step.lists_time)
+ 					continue;
+ 				push(steps, step);
+@@ -877,6 +875,8 @@ const methods = {
+ 			const port = int(req.args?.port || 443);
+ 			if (port < 1 || port > 65535)
+ 				return { result: false, error: 'bad port' };
++			/* LuCI waits 20 s, the query of the name is a part of it */
++			const deadline = time() + 14;
+ 
+ 			let conf = null, map_rules = null;
+ 			try {
+@@ -923,7 +923,7 @@ const methods = {
+ 			for (let t in keys(manifest.built || {}))
+ 				names_only[t] = true;
+ 			let ctx = { domain: is_ip ? null : target, addrs: addrs, network: network, port: port,
+-				protocol: protocol, sets: {}, rule_sets: {}, names_only: names_only, deadline: time() + 10 };
++				protocol: protocol, sets: {}, rule_sets: {}, names_only: names_only, deadline: deadline };
+ 			for (let rs in (conf.route?.rule_set || []))
+ 				ctx.rule_sets[rs.tag] = rs;
+ 
+@@ -1296,6 +1296,8 @@ const methods = {
+ 		}
+ 	},
+ 
++	/* State of the AdGuard rule sets, and the button "Update now": the
++	 * download runs in the background, LuCI asks for the state again */
+ 	adguard_status: {
+ 		call: function() {
+ 			const uci = cursor();

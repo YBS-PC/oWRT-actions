@@ -1,6 +1,6 @@
-From 3ad417f738cd82951d6636547cbc942ea64ab5f4 Mon Sep 17 00:00:00 2001
+From 8b0b0d3b304b66b17d7d9d3260e963bb97f67646 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Wed, 28 Oct 2026 20:38:27 +0000
+Date: Tue, 22 Dec 2026 15:22:37 +0000
 Subject: [PATCH] commands: run commands by the shell, pass arguments safely
 
 The command line was split into words and every word with characters
@@ -11,10 +11,12 @@ other than [A-Za-z0-9_./|-] was quoted again. Because of this:
 - an argument typed by the user went to the shell unquoted when it held
   only such characters, so "|reboot" ran reboot. For a command with
   "Public access" and "Custom arguments" anyone could run anything
-  without logging in;
+  without logging in (the author quotes every argument by now);
 - "\ " and "\"" kept their backslash, unlike the shell;
 - the public download link passed its arguments as an array and lost
-  them; a command reading stdin waited on the HTTP request body.
+  them; a command reading stdin waited on the HTTP request body;
+- arguments in the path of a link were decoded twice: "%20" in an
+  argument turned into a space and split it.
 
 Now the configured command is a piece of shell script run by /bin/sh -c,
 as in a terminal. The arguments never reach the shell parser: they are
@@ -26,9 +28,16 @@ arguments are split by the shell rules for quotes and backslashes and
 are never expanded: $(...), `...`, $HOME and * stay as typed. stdin is
 /dev/null.
 
-The helpers move to ucode/commands.uc (luci.commands), shared with the
+The helpers are in ucode/commands.uc (luci.commands), shared with the
 rpcd plugin of the next patch. ESC of color codes no longer marks the
 output as binary data. The public result page wraps long lines.
+
+The menu calls the new controller commands_shell.uc, commands.uc of the
+author stays in the package unused. So the patch applies to the versions
+of openwrt-25.12 and master, before and after the arguments were quoted;
+with a newer version the package is left as the author has it:
+
+Supersedes: ucode/controller/commands.uc 9126d59 e72bde6 bbf9f31
 
 Checked: the argument parser against dash on 21 strings (quotes,
 backslashes, Cyrillic, empty arguments); 78 checks of the parser,
@@ -36,12 +45,43 @@ positional detection, script building and binary test in node with the
 ucode builtins; the built scripts run by dash keep "$(reboot)", "|",
 ";reboot" and "`id`" as plain text.
 ---
- ucode/commands.uc                 | 209 ++++++++++++++++++++++++++++++
- ucode/controller/commands.uc      | 146 +++------------------
- ucode/template/commands_public.ut |   5 +
- 3 files changed, 235 insertions(+), 125 deletions(-)
- create mode 100644 ucode/commands.uc
+ .../usr/share/luci/menu.d/luci-app-commands.json |   6 +-
+ ucode/commands.uc                                | 209 +++++++++++++++++++
+ ucode/controller/commands_shell.uc               | 155 ++++++++++++++
+ ucode/template/commands_public.ut                |   5 +
+ 4 files changed, 372 insertions(+), 3 deletions(-)
 
+diff --git a/root/usr/share/luci/menu.d/luci-app-commands.json b/root/usr/share/luci/menu.d/luci-app-commands.json
+index 8230b14..3885276 100644
+--- a/root/usr/share/luci/menu.d/luci-app-commands.json
++++ b/root/usr/share/luci/menu.d/luci-app-commands.json
+@@ -32,7 +32,7 @@
+ 		"order": 3,
+ 		"action": {
+ 			"type": "function",
+-			"module": "luci.controller.commands",
++			"module": "luci.controller.commands_shell",
+ 			"function": "action_run"
+ 		}
+ 	},
+@@ -41,7 +41,7 @@
+ 		"order": 4,
+ 		"action": {
+ 			"type": "function",
+-			"module": "luci.controller.commands",
++			"module": "luci.controller.commands_shell",
+ 			"function": "action_download"
+ 		}
+ 	},
+@@ -49,7 +49,7 @@
+ 	"command/*": {
+ 		"action": {
+ 			"type": "function",
+-			"module": "luci.controller.commands",
++			"module": "luci.controller.commands_shell",
+ 			"function": "action_public"
+ 		}
+ 	}
 diff --git a/ucode/commands.uc b/ucode/commands.uc
 new file mode 100644
 index 0000000..26a91d1
@@ -257,206 +297,167 @@ index 0000000..26a91d1
 +
 +	return false;
 +};
-diff --git a/ucode/controller/commands.uc b/ucode/controller/commands.uc
-index 9126d59..048d03b 100644
---- a/ucode/controller/commands.uc
-+++ b/ucode/controller/commands.uc
-@@ -3,144 +3,40 @@
- 
- 'use strict';
- 
--import { basename, mkstemp, popen } from 'fs';
+diff --git a/ucode/controller/commands_shell.uc b/ucode/controller/commands_shell.uc
+new file mode 100644
+index 0000000..d1f3cee
+--- /dev/null
++++ b/ucode/controller/commands_shell.uc
+@@ -0,0 +1,155 @@
++// Copyright 2012-2022 Jo-Philipp Wich <jow@openwrt.org>
++// Licensed to the public under the Apache License 2.0.
++
++'use strict';
++
++// The actions of the menu in place of those in commands.uc: the command
++// is a piece of shell script here, see luci.commands (ucode/commands.uc).
++
 +import { mkstemp, popen } from 'fs';
- import { urldecode } from 'luci.http';
--
--// Decode a given string into arguments following shell quoting rules
--// [[abc\ def "foo\"bar" abc'def']] -> [[abc def]] [[foo"bar]] [[abcdef]]
--function parse_args(str) {
--	let args = [];
--
--	function isspace(c) {
--		if (c == 9 || c == 10 || c == 11 || c == 12 || c == 13 || c == 32)
--			return c;
--	}
--
--	function isquote(c) {
--		if (c == 34 || c == 39 || c == 96)
--			return c;
--	}
--
--	function isescape(c) {
--		if (c == 92)
--			return c;
--	}
--
--	function ismeta(c) {
--		if (c == 36 || c == 92 || c == 96)
--			return c;
--	}
--
--	// Scan substring defined by the indexes [s, e] of the string "str",
--	// perform unquoting and de-escaping on the fly and store the result
--	function unquote(start, end) {
--		let esc, quote, res = [];
--
--		for (let off = start; off < end; off++) {
--			const byte = ord(str, off);
--			const q = isquote(byte);
--			const e = isescape(byte);
--			const m = ismeta(byte);
--
--			if (esc) {
--				if (!m)
--					push(res, 92);
--
--				push(res, byte);
--				esc = false;
--			}
--			else if (e && quote != 39) {
--				esc = true;
--			}
--			else if (q && quote && q == quote) {
--				quote = null;
--			}
--			else if (q && !quote) {
--				quote = q;
--			}
--			else {
--				push(res, byte);
--			}
--		}
--
--		push(args, chr(...res));
--	}
--
--	// Find substring boundaries in "str". Ignore escaped or quoted
--	// whitespace, pass found start- and end-index for each substring
--	// to unquote()
--	let esc, start, quote;
--
--	for (let off = 0; off <= length(str); off++) {
--		const byte = ord(str, off);
--		const q = isquote(byte);
--		const s = isspace(byte) ?? (byte === null);
--		const e = isescape(byte);
--
--		if (esc) {
--			esc = false;
--		}
--		else if (e && quote != 39) {
--			esc = true;
--			start ??= off;
--		}
--		else if (q && quote && q == quote) {
--			quote = null;
--		}
--		else if (q && !quote) {
--			start ??= off;
--			quote = q;
--		}
--		else if (s && !quote) {
--			if (start !== null) {
--				unquote(start, off);
--				start = null;
--			}
--		}
--		else {
--			start ??= off;
--		}
--	}
--
--	// If the "quote" is still set we encountered an unfinished string
--	if (quote)
--		unquote(start, length(str));
--
--	return args;
--}
--
--function test_binary(str) {
--	for (let off = 0, byte = ord(str); off < length(str); byte = ord(str, ++off))
--		if (byte <= 8 || (byte >= 14 && byte <= 31))
--			return true;
--
--	return false;
--}
 +import {
 +	parse_args, shellquote, build_script, display_cmdline, download_name, test_binary
 +} from 'luci.commands';
- 
- function parse_cmdline(cmdid, args) {
- 	if (uci.get('luci', cmdid) == 'command') {
- 		let cmd = uci.get_all('luci', cmdid);
--		let argv = parse_args(cmd?.command);
++
++function parse_cmdline(cmdid, args) {
++	if (uci.get('luci', cmdid) == 'command') {
++		let cmd = uci.get_all('luci', cmdid);
 +		let argv = [];
- 
- 		if (cmd?.param == '1') {
- 			if (length(args))
--				push(argv, ...(parse_args(urldecode(args)) ?? []));
-+				argv = parse_args(urldecode(args)) ?? [];
- 			else if (length(args = http.formvalue('args')))
--				push(argv, ...(parse_args(args) ?? []));
++
++		if (cmd?.param == '1') {
++			// a part of the path: the dispatcher has decoded it
++			if (length(args))
 +				argv = parse_args(args) ?? [];
- 		}
- 
--		return map(argv, v => match(v, /[^\w.\/|-]/) ? `'${replace(v, "'", "'\\''")}'` : v);
++			else if (length(args = http.formvalue('args')))
++				argv = parse_args(args) ?? [];
++		}
++
 +		return {
 +			script:  build_script(cmd?.command, argv),
 +			display: display_cmdline(cmd?.command, argv),
 +			name:    download_name(cmd?.command)
 +		};
- 	}
- }
- 
- function execute_command(callback, ...args) {
--	let argv = parse_cmdline(...args);
++	}
++}
++
++function execute_command(callback, ...args) {
 +	let cmdline = parse_cmdline(...args);
- 
--	if (argv) {
++
 +	if (cmdline) {
- 		let outfd = mkstemp();
- 		let errfd = mkstemp();
- 
--		const exitcode = system(`${join(' ', argv)} >&${outfd.fileno()} 2>&${errfd.fileno()}`);
++		let outfd = mkstemp();
++		let errfd = mkstemp();
++
 +		const exitcode = system(`/bin/sh -c ${shellquote(cmdline.script)} </dev/null >&${outfd.fileno()} 2>&${errfd.fileno()}`);
- 
- 		outfd.seek(0);
- 		errfd.seek(0);
-@@ -155,7 +51,7 @@ function execute_command(callback, ...args) {
- 
- 		callback({
- 			ok:      true,
--			command: join(' ', argv),
++
++		outfd.seek(0);
++		errfd.seek(0);
++
++		const stdout = outfd.read(1024 * 512) ?? '';
++		const stderr = errfd.read(1024 * 512) ?? '';
++
++		outfd.close();
++		errfd.close();
++
++		const binary = test_binary(stdout);
++
++		callback({
++			ok:      true,
 +			command: cmdline.display,
- 			stdout:  binary ? null : stdout,
- 			stderr,
- 			exitcode,
-@@ -197,13 +93,13 @@ return {
- 	},
- 
- 	action_download: function(...args) {
--		const argv = parse_cmdline(...args);
++			stdout:  binary ? null : stdout,
++			stderr,
++			exitcode,
++			binary
++		});
++	}
++	else {
++		callback({
++			ok:     false,
++			code:   404,
++			reason: "No such command"
++		});
++	}
++}
++
++function return_json(result) {
++	if (result.ok) {
++		http.prepare_content('application/json');
++		http.write_json(result);
++	}
++	else {
++		http.status(result.code, result.reason);
++	}
++}
++
++
++function return_html(result) {
++	if (result.ok) {
++		include('commands_public', result);
++	}
++	else {
++		http.status(result.code, result.reason);
++	}
++}
++
++return {
++	action_run: function(...args) {
++		execute_command(return_json, ...args);
++	},
++
++	action_download: function(...args) {
 +		const cmdline = parse_cmdline(...args);
- 
--		if (argv) {
--			const fd = popen(`${join(' ', argv)} 2>/dev/null`);
++
 +		if (cmdline) {
 +			const fd = popen(`/bin/sh -c ${shellquote(cmdline.script)} </dev/null 2>/dev/null`);
- 
- 			if (fd) {
--				let filename = replace(basename(argv[0]), /\W+/g, '.');
++
++			if (fd) {
 +				let filename = cmdline.name;
- 				let chunk = fd.read(4096) ?? '';
- 				let name;
- 
-@@ -247,7 +143,7 @@ return {
- 			if (disp)
- 				execute_command(return_html, cmdid, ...args);
- 			else
--				this.action_download(cmdid, args);
++				let chunk = fd.read(4096) ?? '';
++				let name;
++
++				if (test_binary(chunk)) {
++					http.header("Content-Disposition", `attachment; filename=${filename}.bin`);
++					http.prepare_content("application/octet-stream");
++				}
++				else {
++					http.header("Content-Disposition", `attachment; filename=${filename}.txt`);
++					http.prepare_content("text/plain");
++				}
++
++				while (length(chunk)) {
++					http.write(chunk);
++					chunk = fd.read(4096);
++				}
++
++				fd.close();
++			}
++			else {
++				http.status(500, "Failed to execute command");
++			}
++		}
++		else {
++			http.status(404, "No such command");
++		}
++	},
++
++	action_public: function(cmdid, ...args) {
++		let disp = false;
++
++		if (substr(cmdid, -1) == "s") {
++			disp = true;
++			cmdid = substr(cmdid, 0, -1);
++		}
++
++		if (cmdid &&
++		    uci.get('luci', cmdid) == 'command' &&
++		    uci.get('luci', cmdid, 'public') == '1')
++		{
++			if (disp)
++				execute_command(return_html, cmdid, ...args);
++			else
 +				this.action_download(cmdid, ...args);
- 		}
- 		else {
- 			http.status(403, "Access to command denied");
++		}
++		else {
++			http.status(403, "Access to command denied");
++		}
++	}
++};
 diff --git a/ucode/template/commands_public.ut b/ucode/template/commands_public.ut
 index aef072f..0e25482 100644
 --- a/ucode/template/commands_public.ut

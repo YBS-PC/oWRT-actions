@@ -11,16 +11,15 @@ strings it or luci-base translate already are not repeated.
 
 Requires: 002-touch-screens-and-file-operations
 ---
- po/ru/filemanager-ext.po | 491 +++++++++++++++++++++++++++++++++++++++
- 1 file changed, 491 insertions(+)
- create mode 100644 po/ru/filemanager-ext.po
+ po/ru/filemanager-ext.po | 494 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 494 insertions(+)
 
 diff --git a/po/ru/filemanager-ext.po b/po/ru/filemanager-ext.po
 new file mode 100644
-index 0000000..d70815a
+index 0000000..12ec399
 --- /dev/null
 +++ b/po/ru/filemanager-ext.po
-@@ -0,0 +1,491 @@
+@@ -0,0 +1,494 @@
 +msgid ""
 +msgstr ""
 +"Content-Type: text/plain; charset=UTF-8\n"
@@ -164,6 +163,9 @@ index 0000000..d70815a
 +
 +msgid "A folder cannot be copied or moved into itself: %s"
 +msgstr "Папку нельзя скопировать или переместить в саму себя: %s"
++
++msgid "A folder cannot be replaced by something from inside it: %s"
++msgstr "Папку нельзя заменить тем, что лежит внутри неё: %s"
 +
 +msgid "Moving…"
 +msgstr "Перемещение…"

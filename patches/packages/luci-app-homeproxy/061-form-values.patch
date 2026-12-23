@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 11:06:35 +0000
+Subject: [PATCH] fix: values of the forms sing-box refuses, options without effect
+Requires: 026-dns-rule-backup-servers 043-route-check 056-core-probe 060-dns-rules-new-mode
+
+Every option of the forms was set one by one and the configuration given to
+"sing-box check". Some values were always refused, and HomeProxy did not
+start with them:
+- the cipher suites TLS_RSA_WITH_* (sing-box does not know them), the
+  Shadowsocks method chacha20, "Proxy protocol" of a direct node (gone since
+  sing-box 1.6), "TCP fast open" of an AnyTLS node: no longer offered. Saved
+  ones are left out, only a node with the method chacha20 has to be changed;
+- "Reserved field bytes" of WireGuard: sing-box-extended does not have them.
+  They are left out there, the log says so;
+- a routing or DNS rule with the action "route-options" and no option set is
+  left out, the log says so.
+Two options did nothing:
+- "Client" of a routing rule: the rule took all QUIC or SSH traffic;
+- "Domain strategy" of a routing node without a DNS server of its own.
+
+Checked: 1298 settings of nodes and servers and 1111 of the client, each
+with one option more, on sing-box 1.14.10 and 1.14.10-extended-2.7.6: only
+chacha20 and ECH of ShadowTLS v1 or v3 are refused, sing-box names the
+reason. The forms in Chromium.
+---
+ htdocs/luci-static/resources/homeproxy.js     |  4 --
+ .../resources/view/homeproxy/node.js          | 11 +----
+ root/etc/homeproxy/scripts/generate_client.uc | 40 ++++++++++++++-----
+ root/etc/homeproxy/scripts/generate_server.uc |  4 +-
+ root/etc/homeproxy/scripts/homeproxy.uc       |  9 +++++
+ 5 files changed, 43 insertions(+), 25 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/homeproxy.js b/htdocs/luci-static/resources/homeproxy.js
+index 1b105516..557727b4 100644
+--- a/htdocs/luci-static/resources/homeproxy.js
++++ b/htdocs/luci-static/resources/homeproxy.js
+@@ -50,10 +50,6 @@ return baseclass.extend({
+ 	],
+ 
+ 	tls_cipher_suites: [
+-		'TLS_RSA_WITH_AES_128_CBC_SHA',
+-		'TLS_RSA_WITH_AES_256_CBC_SHA',
+-		'TLS_RSA_WITH_AES_128_GCM_SHA256',
+-		'TLS_RSA_WITH_AES_256_GCM_SHA384',
+ 		'TLS_AES_128_GCM_SHA256',
+ 		'TLS_AES_256_GCM_SHA384',
+ 		'TLS_CHACHA20_POLY1305_SHA256',
+diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
+index 61d010ef..86e68eb0 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/node.js
++++ b/htdocs/luci-static/resources/view/homeproxy/node.js
+@@ -653,15 +653,6 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+ 	}
+ 	o.modalonly = true;
+ 
+-	/* Direct config */
+-	o = s.option(form.ListValue, 'proxy_protocol', _('Proxy protocol'),
+-		_('Write proxy protocol in the connection header.'));
+-	o.value('', _('Disable'));
+-	o.value('1', _('v1'));
+-	o.value('2', _('v2'));
+-	o.depends('type', 'direct');
+-	o.modalonly = true;
+-
+ 	/* AnyTLS config start */
+ 	o = s.option(form.Value, 'anytls_idle_session_check_interval', _('Idle session check interval'),
+ 		_('Interval checking for idle sessions, in seconds.'));
+@@ -779,7 +770,6 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+ 	o.value('aes-128-cfb');
+ 	o.value('aes-192-cfb');
+ 	o.value('aes-256-cfb');
+-	o.value('chacha20');
+ 	o.value('chacha20-ietf');
+ 	o.value('rc4-md5');
+ 	o.default = 'aes-128-gcm';
+@@ -1319,6 +1309,7 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+ 
+ 	/* Extra settings start */
+ 	o = s.option(form.Flag, 'tcp_fast_open', _('TCP fast open'));
++	o.depends({'type': 'anytls', '!reverse': true});
+ 	o.modalonly = true;
+ 
+ 	o = s.option(form.Flag, 'tcp_multi_path', _('MultiPath TCP'));
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index ec3cd8ee..ee8f1e1e 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -13,7 +13,7 @@ import { connect } from 'ubus';
+ import { cursor } from 'uci';
+ 
+ import {
+-	getTime, isEmpty, parseURL, strToBool, strToInt, strToTime,
++	getTime, isEmpty, parseURL, strToBool, strToInt, strToTime, tlsCipherSuites,
+ 	removeBlankAttrs, validation, HP_DIR, RUN_DIR
+ } from 'homeproxy';
+ import {
+@@ -280,6 +280,14 @@ function generate_endpoint(node) {
+ 	if (type(node) !== 'object' || isEmpty(node))
+ 		return null;
+ 
++	/* sing-box-extended has no reserved bytes and refuses the field */
++	const reserved = !isEmpty(node.wireguard_reserved), zero_key = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
++	const with_reserved = reserved && core_supports('wg-reserved', '{"endpoints":[{"type":"wireguard","tag":"probe",' +
++		`"address":["192.0.2.1/32"],"private_key":"${zero_key}","peers":[{"address":"192.0.2.2","port":51820,` +
++		`"public_key":"${zero_key}","allowed_ips":["0.0.0.0/0"],"reserved":[0,0,0]}]}]}`);
++	if (reserved && !with_reserved)
++		foreign_warn(`Node "${node.label || node['.name']}"`, 'this sing-box has no reserved bytes of WireGuard, they are left out');
++
+ 	const endpoint = {
+ 		type: node.type,
+ 		tag: 'cfg-' + node['.name'] + '-out',
+@@ -297,7 +305,7 @@ function generate_endpoint(node) {
+ 				persistent_keepalive_interval: strToInt(node.wireguard_persistent_keepalive_interval),
+ 				public_key: node.wireguard_peer_public_key,
+ 				pre_shared_key: node.wireguard_pre_shared_key,
+-				reserved: parse_port(node.wireguard_reserved),
++				reserved: with_reserved ? parse_port(node.wireguard_reserved) : null,
+ 			}
+ 		] : null,
+ 		system: (node.type === 'wireguard') ? false : null,
+@@ -330,7 +338,6 @@ function generate_outbound(node) {
+ 		/* Direct */
+ 		override_address: node.override_address,
+ 		override_port: strToInt(node.override_port),
+-		proxy_protocol: strToInt(node.proxy_protocol),
+ 		/* AnyTLS */
+ 		idle_session_check_interval: strToTime(node.anytls_idle_session_check_interval),
+ 		idle_session_timeout: strToTime(node.anytls_idle_session_timeout),
+@@ -395,7 +402,7 @@ function generate_outbound(node) {
+ 			alpn: node.tls_alpn,
+ 			min_version: node.tls_min_version,
+ 			max_version: node.tls_max_version,
+-			cipher_suites: node.tls_cipher_suites,
++			cipher_suites: tlsCipherSuites(node.tls_cipher_suites),
+ 			certificate_path: node.tls_cert_path,
+ 			ech: (node.tls_ech === '1') ? {
+ 				enabled: true,
+@@ -431,7 +438,7 @@ function generate_outbound(node) {
+ 			enabled: true,
+ 			version: strToInt(node.udp_over_tcp_version)
+ 		} : null,
+-		tcp_fast_open: strToBool(node.tcp_fast_open),
++		tcp_fast_open: (node.type !== 'anytls') ? strToBool(node.tcp_fast_open) : null,
+ 		tcp_multi_path: strToBool(node.tcp_multi_path),
+ 		udp_fragment: strToBool(node.udp_fragment)
+ 	};
+@@ -573,6 +580,16 @@ function rule_user(kind, cfg) {
+ 	return `${kind} "${cfg.label || cfg['.name']}"`;
+ }
+ 
++/* sing-box refuses a rule with the action route-options and no option set */
++const route_options = [ 'override_address', 'override_port', 'udp_disable_domain_unmapping', 'udp_connect',
++	'udp_timeout', 'tls_fragment', 'tls_fragment_fallback_delay', 'tls_record_fragment' ];
++function options_left_none(rule, options, kind, cfg) {
++	if (cfg.action !== 'route-options' || length(filter(options, (o) => !isEmpty(rule[o]))))
++		return false;
++	foreign_warn(rule_user(kind, cfg), 'its action has no option set, the rule is left out');
++	return true;
++}
++
+ function ruleset_left_none(rules, kind, cfg) {
+ 	if (rules === null || length(rules))
+ 		return false;
+@@ -1097,6 +1114,8 @@ if (!isEmpty(main_node)) {
+ 			ns: cfg.predefined_ns,
+ 			extra: cfg.predefined_extra
+ 		};
++		if (options_left_none(rule, [ 'disable_cache', 'rewrite_ttl', 'client_subnet' ], 'DNS rule', cfg))
++			return;
+ 		push(config.dns.rules, rule);
+ 		push(dns_rule_origin, [ rule, cfg['.name'] ]);
+ 		for (let r in dns_rule_with_backup(cfg, rule)) {
+@@ -1608,18 +1627,18 @@ if (!isEmpty(main_node)) {
+ 				push(config.endpoints, generate_endpoint(outbound));
+ 				config.endpoints[length(config.endpoints)-1].bind_interface = cfg.bind_interface;
+ 				config.endpoints[length(config.endpoints)-1].detour = get_outbound(cfg.outbound);
+-				if (cfg.domain_resolver)
++				if (cfg.domain_resolver || cfg.domain_strategy)
+ 					config.endpoints[length(config.endpoints)-1].domain_resolver = {
+-						server: get_resolver(cfg.domain_resolver),
++						server: get_resolver(cfg.domain_resolver || default_outbound_dns),
+ 						strategy: cfg.domain_strategy
+ 					};
+ 			} else {
+ 				push(config.outbounds, generate_outbound(outbound));
+ 				config.outbounds[length(config.outbounds)-1].bind_interface = cfg.bind_interface;
+ 				config.outbounds[length(config.outbounds)-1].detour = get_outbound(cfg.outbound);
+-				if (cfg.domain_resolver)
++				if (cfg.domain_resolver || cfg.domain_strategy)
+ 					config.outbounds[length(config.outbounds)-1].domain_resolver = {
+-						server: get_resolver(cfg.domain_resolver),
++						server: get_resolver(cfg.domain_resolver || default_outbound_dns),
+ 						strategy: cfg.domain_strategy
+ 					};
+ 			}
+@@ -1774,6 +1793,7 @@ if (!isEmpty(main_node)) {
+ 		const route_rule = {
+ 			ip_version: strToInt(cfg.ip_version),
+ 			protocol: cfg.protocol,
++			client: cfg.client,
+ 			network: cfg.network,
+ 			domain: cfg.domain,
+ 			domain_suffix: cfg.domain_suffix,
+@@ -1812,6 +1832,8 @@ if (!isEmpty(main_node)) {
+ 			rewrite_ttl: resolve ? strToInt(cfg.resolve_rewrite_ttl) : null,
+ 			client_subnet: resolve ? cfg.resolve_client_subnet : null
+ 		};
++		if (options_left_none(route_rule, route_options, 'Routing rule', cfg))
++			return null;
+ 		push(config.route.rules, route_rule);
+ 		push(route_rule_origin, [ route_rule, cfg['.name'] ]);
+ 	});
+diff --git a/root/etc/homeproxy/scripts/generate_server.uc b/root/etc/homeproxy/scripts/generate_server.uc
+index 485a461c..385d1d70 100755
+--- a/root/etc/homeproxy/scripts/generate_server.uc
++++ b/root/etc/homeproxy/scripts/generate_server.uc
+@@ -12,7 +12,7 @@ import { cursor } from 'uci';
+ 
+ import {
+ 	getTime, isEmpty, strToBool, strToInt, strToTime,
+-	removeBlankAttrs, HP_DIR, RUN_DIR
++	removeBlankAttrs, tlsCipherSuites, HP_DIR, RUN_DIR
+ } from 'homeproxy';
+ 
+ /* UCI config start */
+@@ -127,7 +127,7 @@ uci.foreach(uciconfig, uciserver, (cfg) => {
+ 			alpn: cfg.tls_alpn,
+ 			min_version: cfg.tls_min_version,
+ 			max_version: cfg.tls_max_version,
+-			cipher_suites: cfg.tls_cipher_suites,
++			cipher_suites: tlsCipherSuites(cfg.tls_cipher_suites),
+ 			certificate_path: cfg.tls_cert_path,
+ 			key_path: cfg.tls_key_path,
+ 			acme: (cfg.tls_acme === '1') ? {
+diff --git a/root/etc/homeproxy/scripts/homeproxy.uc b/root/etc/homeproxy/scripts/homeproxy.uc
+index f964ba9c..6c2c8c4e 100644
+--- a/root/etc/homeproxy/scripts/homeproxy.uc
++++ b/root/etc/homeproxy/scripts/homeproxy.uc
+@@ -83,6 +83,15 @@ export function isEmpty(res) {
+ 	return !res || res === 'nil' || (type(res) in ['array', 'object'] && length(res) === 0);
+ };
+ 
++/* sing-box does not know the suites without ECDHE (TLS_RSA_*) and refuses a
++ * configuration that names one */
++export function tlsCipherSuites(suites) {
++	/* a string: "option tls_cipher_suites" in the file, one or more names */
++	if (type(suites) === 'string')
++		suites = split(trim(suites), /[ \t,]+/);
++	return (type(suites) === 'array') ? filter(suites, (i) => length(i) && !match(i, /^TLS_RSA_/)) : null;
++};
++
+ export function strToBool(str) {
+ 	return (str === '1') || null;
+ };

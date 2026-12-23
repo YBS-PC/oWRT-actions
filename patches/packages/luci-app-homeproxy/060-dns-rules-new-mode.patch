@@ -1,0 +1,935 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 11:04:33 +0000
+Subject: [PATCH] fix(client): DNS rules sing-box 1.14 refused
+Requires: 026-dns-rule-backup-servers 031-local-dns-records 032-dns-check-journal-stats 054-restart-once 057-journal-and-checks-faster
+
+sing-box 1.14 matches DNS rules in a new way as soon as one of them needs
+it: a query type, or the rules of the DNS server of LAN, local records and
+backup DNS servers. Then it refused the whole configuration if any DNS rule
+had a domain strategy or a condition on the addresses of the answer
+(ip_cidr, ip_is_private), and HomeProxy did not start; from 1.15 on such
+rules are refused in any case. These rules are now written the new way:
+- "IPv4 only", "IPv6 only": queries for the other addresses get an empty
+  answer before the rule, as sing-box gave it before; "prefer" is left out,
+  it does not change the answer to a query for one type;
+- a condition on addresses: the server of the rule is asked first
+  (evaluate), and the rule holds if the addresses match, else, or if the
+  answer is an error, the next rules decide. A rule without a server
+  (reject, predefined, options) asks the default DNS server, not its backup
+  servers. For sing-box the domains and the addresses of one rule are
+  alternatives, so a rule that has domains too holds for them with any
+  address, as before.
+Query types inside a rule set switch the new way on as well: when sing-box
+refuses the rules as they are, they are written the new way and tried again.
+A set that sing-box downloads itself cannot be tried before: with query types
+in it sing-box still does not start until something else turns the new way
+on, a query type in any DNS rule for one.
+
+So backup DNS servers (016, 026) work together with such rules too, the
+help texts no longer say otherwise. In a rule with a condition only on
+addresses the next server is asked when the one before gave no answer; an
+answer with other addresses is an answer, the next rules decide then. "All
+at once" is "the server of the rule first" there. Only an inverted rule with
+a condition on addresses gets no backup servers, the log says so.
+
+Also:
+- the headers of a DNS server (DoH, DoH3) were written as a list, sing-box
+  wants an object and refused the configuration. A line is "Name: value",
+  the form checks it;
+- a query type in small letters ("https") was refused;
+- the DNS journal wrote answers from the optimistic cache and the empty ones
+  of "IPv4 only" and "IPv6 only" as "error TIMEOUT" a minute later, and any
+  query whose last line was missing: the log interface of sing-box leaves
+  lines out when many queries come at once. Such a query now has the answer
+  that is known or "?". When A and AAAA are asked at once over one
+  connection, the records in the log tell which question an answer is for.
+  With a condition on addresses the log does not tell which of the two a
+  rule is about, the journal can show the rule and the result of the other;
+- sing-box before 1.14 logs DNS rule n as "match[2n+1]": the journal named
+  another rule or none.
+"Check a domain" and the DNS journal know the new rules, the journal names
+the rule that has decided, not one whose DNS server gave no answer. It reads
+the log twice as fast (regular expressions are compiled once).
+
+What differs from before:
+- with "IPv4 only" or "IPv6 only" the answer to an HTTPS query keeps both
+  address hints;
+- if the server of a rule with a condition on addresses does not answer,
+  the next rules decide (before, the query got no answer);
+- reject and options with a condition on addresses and without domains now
+  look at the answer (before, sing-box took them for every query for an
+  address);
+- addresses inside a rule set are not looked at in the new way, a rule set
+  with nothing but addresses is refused by sing-box;
+- lookups of sing-box itself (a routing rule that resolves the domain) go
+  through the rules like the queries of a client, A and AAAA each by itself.
+
+Checked with a running sing-box 1.14.10 and 1.14.10-extended-2.7.6 and three
+local DNS servers: random sets of rules, each without and with a rule that
+turns the new way on, give the same answers to A, AAAA, HTTPS and TXT
+queries but for the points above; all three modes of backup servers with
+both kinds of rules, with silent servers and with ones that answer with an
+error; the journal against the answers the client got, one query at a time
+and many at once. 1000 random settings and 97 test configurations pass
+"sing-box check"; without such rules the configuration is the same.
+---
+ .../resources/view/homeproxy/client.js        |  11 +-
+ po/ru/homeproxy.po                            |  13 +-
+ root/etc/homeproxy/scripts/dns_journal.uc     | 294 ++++++++++++++----
+ root/etc/homeproxy/scripts/generate_client.uc | 242 ++++++++++++--
+ root/usr/share/rpcd/ucode/luci.homeproxy      |   9 +-
+ 5 files changed, 480 insertions(+), 89 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index ff701307..bbca73d0 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1184,7 +1184,7 @@ return view.extend({
+ 		so.rmempty = false;
+ 
+ 		so = ss.option(form.ListValue, 'fallback_mode', _('Backup DNS servers'),
+-			_('Ask more DNS servers when the default DNS server does not answer in time or answers with an error. Only for the queries no DNS rule answers. Needs sing-box 1.14 or newer; with DNS rules that set a strategy or match an IP address sing-box does not take them, the log then says so.'));
++			_('Ask more DNS servers when the default DNS server does not answer in time or answers with an error. Only for the queries no DNS rule answers. Needs sing-box 1.14 or newer.'));
+ 		so.value('', _('None'));
+ 		so.value('fallback', _('One after another'));
+ 		so.value('race', _('All at once, the first answer wins'));
+@@ -1394,9 +1394,14 @@ return view.extend({
+ 		so.modalonly = true;
+ 
+ 		so = ss.option(form.DynamicList, 'headers', _('Headers'),
+-			_('Additional headers to be sent to the DNS server.'));
++			_('Additional headers to be sent to the DNS server.') + '<br/><code>Name: value</code>');
+ 		so.depends('type', 'https');
+ 		so.depends('type', 'h3');
++		so.validate = function(section_id, value) {
++			if (section_id && value && !/^\s*[^\s:]+\s*:/.test(value))
++				return _('Expecting: %s').format('Name: value');
++			return true;
++		}
+ 		so.modalonly = true;
+ 
+ 		so = ss.option(form.Value, 'tls_sni', _('TLS SNI'),
+@@ -1594,7 +1599,7 @@ return view.extend({
+ 		so.depends('action', 'route');
+ 
+ 		so = ss.taboption('field_other', form.ListValue, 'fallback_mode', _('Backup DNS servers'),
+-			_('Ask more DNS servers when the server of this rule does not answer in time or answers with an error. Only for the queries of this rule. Needs sing-box 1.14 or newer; with DNS rules that set a strategy or match an IP address sing-box does not take them, the log then says so.'));
++			_('Ask more DNS servers when the server of this rule does not answer in time or answers with an error. Only for the queries of this rule. Needs sing-box 1.14 or newer.'));
+ 		so.value('', _('None'));
+ 		so.value('fallback', _('One after another'));
+ 		so.value('race', _('All at once, the first answer wins'));
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 016d5c19..4bb9ddb0 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3334,14 +3334,11 @@ msgstr "Сколько ждать ответа каждого DNS-сервера
+ msgid ""
+ "Ask more DNS servers when the default DNS server does not answer in time or "
+ "answers with an error. Only for the queries no DNS rule answers. Needs sing-"
+-"box 1.14 or newer; with DNS rules that set a strategy or match an IP address "
+-"sing-box does not take them, the log then says so."
++"box 1.14 or newer."
+ msgstr ""
+ "Спрашивать другие DNS-серверы, если DNS-сервер по умолчанию не ответил "
+ "вовремя или ответил ошибкой. Только для запросов, на которые не ответило ни "
+-"одно DNS-правило. Нужен sing-box 1.14 или новее; если в DNS-правилах задана "
+-"стратегия или проверка IP-адреса, sing-box их не примет, и в журнале будет "
+-"запись об этом."
++"одно DNS-правило. Нужен sing-box 1.14 или новее."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "Asked in this order, after the default DNS server."
+@@ -3422,13 +3419,11 @@ msgstr ""
+ msgid ""
+ "Ask more DNS servers when the server of this rule does not answer in time or "
+ "answers with an error. Only for the queries of this rule. Needs sing-box "
+-"1.14 or newer; with DNS rules that set a strategy or match an IP address "
+-"sing-box does not take them, the log then says so."
++"1.14 or newer."
+ msgstr ""
+ "Спрашивать другие DNS-серверы, если сервер этого правила не ответил вовремя "
+ "или ответил ошибкой. Только для запросов этого правила. Нужен sing-box 1.14 "
+-"или новее; если в DNS-правилах задана стратегия или проверка IP-адреса, "
+-"sing-box их не примет, и в журнале будет сказано об этом."
++"или новее."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "Asked in this order, after the server of this rule."
+diff --git a/root/etc/homeproxy/scripts/dns_journal.uc b/root/etc/homeproxy/scripts/dns_journal.uc
+index aa285ab4..42e285ec 100755
+--- a/root/etc/homeproxy/scripts/dns_journal.uc
++++ b/root/etc/homeproxy/scripts/dns_journal.uc
+@@ -16,7 +16,17 @@
+  *   [id 1ms] dns: exchange example.com. IN A
+  *   [id 1ms] dns: match[0] rule_set=x => predefined(NXDOMAIN)
+  *   [id 2ms] dns: exchanged example.com NOERROR 60
++ *   [id 2ms] dns: exchanged A example.com. 60 IN A 192.0.2.1
+  *   [id 0ms] dns: cached example.com NOERROR 59
++ *   [id 0ms] dns: optimistic example.com NOERROR
++ *   [id 0ms] dns: strategy rejected
++ * The rules "evaluate" (backup DNS servers, conditions on the addresses of
++ * the answer) ask a server and go on: what comes to them may not be the answer
++ * to the client, a later rule or the DNS server decides:
++ *   [id 1ms] dns: match[1] rule_set=y => evaluate(server,tag=t)
++ *   [id 9ms] dns: match[2] match_response=t response_rcode=NOERROR => respond
++ * sing-box leaves lines out when many come at once: a query can be missing
++ * here, and one without its last line gets "unknown".
+  */
+ 
+ 'use strict';
+@@ -46,6 +56,23 @@ const cmd = access('/usr/bin/curl') ?
+ 	`/usr/bin/curl -sN --noproxy '*' ${auth ? '-H ' + shq(auth) : ''} ${shq(url)}` :
+ 	`/usr/bin/wget -q -O - ${auth ? '--header=' + shq(auth) : ''} ${shq(url)}`;
+ 
++/* Used for each line: ucode compiles a regular expression written in place
++ * every time it gets there */
++const RE = {
++	color: /\x1b\[[0-9;]*m/g,
++	line: /^\[([0-9]+) [^\]]*\] (.*)$/,
++	client: /^inbound\/[a-z]+\[([^\]]+)\]: inbound (packet )?connection from (.+):[0-9]+$/,
++	brackets: /^\[(.*)\]$/,
++	mapped: /^::ffff:([0-9.]+)$/,
++	word: /^dns: ([a-z]+)/,
++	ask: /^dns: exchange (failed for )?(.+)\. IN ([A-Z0-9]+)(: .*)?$/,
++	rule: /^dns: match\[([0-9]+)\] (.* )?=> ([a-z-]+)(\((.*)\))?$/,
++	types: /^[^!]*query_type=\[?([A-Z0-9 ]+)[^!]*$/,
++	answer: /^dns: [a-z]+ (.+) ([A-Z]+)( [0-9]+)?$/,
++	any_record: /dns: (exchanged|cached|optimistic) /,
++	record: /^dns: [a-z]+ ([A-Z0-9]+) (.+)\. [0-9]+ IN [A-Z0-9]+ (.*)$/
++};
++
+ /* The log has all sing-box does: a line without one of "wanted" is not about
+  * a DNS query, it is left out before it is parsed */
+ let dns_inbound = {}, wanted = [ 'dns: ' ];
+@@ -54,14 +81,30 @@ for (let tag in (map.inbounds || [ 'dns-in' ])) {
+ 	push(wanted, `[${tag}]: inbound `);
+ }
+ 
++let kept = 0;	/* answers in conn.answers of all connections: see records() */
++
+ function is_wanted(line) {
++	if (!kept && index(line, ' IN ') > 0 && match(line, RE.any_record))
++		return false;
+ 	for (let w in wanted)
+ 		if (index(line, w) >= 0)
+ 			return true;
+ 	return false;
+ }
+ 
+-/* id -> { client, seen, pending: [ { domain, type, rule, action } ] } */
++/* DNS rules that look at the addresses of the answer before they decide */
++let by_address = {};
++for (let r in map.rules)
++	if (r?.by_answer)
++		by_address[r.section] = true;
++
++/* id -> { client, seen, pending: [ question ], last: the question of the line
++ * before, answers: see records() }. A question: { time, domain, type, at: the
++ * last rule named for it, rule: the one that decides so far, before: the one
++ * that does if no "evaluate" rule gets an answer, waiting: the servers these
++ * have asked that have not answered yet, first: the first normal answer of
++ * them goes to the client, result, rcode: the last answer, final: see
++ * decided() } */
+ let conns = {}, lines = 0;
+ let count = length(split(trim(readfile(JOURNAL) || ''), '\n'));
+ 
+@@ -79,7 +122,7 @@ function trim_journal() {
+ function emit(conn, q, result, rcode, answer) {
+ 	const r = (q.rule != null) ? map.rules?.[q.rule] : null;
+ 	const entry = {
+-		time: time(),
++		time: q.time,
+ 		client: conn.client,
+ 		domain: q.domain,
+ 		type: q.type,
+@@ -88,6 +131,9 @@ function emit(conn, q, result, rcode, answer) {
+ 		rule: r?.section,
+ 		label: r?.label
+ 	};
++	/* the strategy of the rule or of the DNS settings has answered */
++	if (q.strategy && result === 'answered')
++		entry.label = r?.label ? `${r.label}, ${q.strategy}` : q.strategy;
+ 	if (answer)
+ 		entry.answer = answer;
+ 	const fd = open(JOURNAL, 'a');
+@@ -99,92 +145,234 @@ function emit(conn, q, result, rcode, answer) {
+ 		trim_journal();
+ }
+ 
+-function first_pending(conn, domain) {
+-	for (let i, q in conn.pending)
+-		if (domain == null ? q.rule == null : q.domain === domain)
+-			return i;
+-	return (domain == null && length(conn.pending)) ? 0 : null;
++/* The question a line is about: it names the domain, an error and a record of
++ * the answer the type too. Else it is the one that has waited longest. */
++function by_name(conn, domain, type) {
++	let res = null;
++	for (let q in conn.pending)
++		if (q.domain === lc(domain) && (!type || q.type === type) &&
++		    (!res || (q.waiting && (!res.waiting || q.at < res.at))))
++			res = q;
++	return res;
++}
++
++/* "match" names no question. One connection may have several at once (A and
++ * AAAA) that go through the rules side by side: it is about the one just asked
++ * or the one that has come closest to rule n, "respond" (in a race it comes
++ * later) about one with an answer. */
++function by_match(conn, n, cond, action) {
++	const respond = (action === 'respond'),
++	      types = match(cond || '', RE.types)?.[1];
++	let res = null;
++	for (let q in conn.pending) {
++		if (respond ? !q.rcode : (q.at >= n || (types && !(q.type in split(trim(types), ' ')))))
++			continue;
++		if (q === conn.last && (respond || q.at < 0))
++			return q;
++		if (!res || (!respond && q.at > res.at) || (q === conn.last && q.at === res.at))
++			res = q;
++	}
++	return res;
+ }
+ 
+-function take(conn, i) {
+-	const q = conn.pending[i];
+-	splice(conn.pending, i, 1);
++function keep(conn, answers) {
++	kept += length(answers) - length(conn.answers);
++	conn.answers = answers;
++}
++
++function take(conn, q) {
++	conn.pending = filter(conn.pending, (p) => p !== q);
++	if (conn.last === q)
++		conn.last = null;
++	if (length(conn.answers) && !length(filter(conn.pending, (p) => p.domain === q.domain)))
++		keep(conn, filter(conn.answers, (e) => e.domain !== q.domain));
+ 	return q;
+ }
+ 
++/* No answer to an "evaluate" rule, or one its rule looks at first: after the
++ * last one the next rules decide */
++let overdue = 0;
++function not_decided(q) {
++	if (--q.waiting === 0) {
++		q.rule = q.before;
++		if (q.final)
++			q.final.due = overdue = time() + 1;
++	}
++}
++
++/* The answer of a rule. When a rule before it still waits for its servers, it
++ * is the answer to the client only if theirs does not match: prune() writes it
++ * when no "respond" has come */
++function decided(conn, q, result, rcode, answer) {
++	if (q.waiting && !q.first)
++		q.final = { result: result, rcode: rcode, answer: answer };
++	else
++		emit(conn, take(conn, q), result, rcode, answer);
++}
++
++/* An answer: to an "evaluate" rule, or to the client */
++function answered(conn, q, result, rcode) {
++	conn.last = q;
++	q.result = result;
++	q.rcode = rcode;
++	if (!q.waiting || (q.first && (rcode in [ 'NOERROR', 'NXDOMAIN' ])))
++		emit(conn, take(conn, q), result, rcode);
++	else
++		not_decided(q);
++}
++
++/* An answer names no type. When the client has several questions about the name
++ * (A and AAAA at once) it is kept in conn.answers, the lines with its records
++ * say the type. No question of this type: it has its entry, this is one more
++ * record or the answer of another server. A CNAME: the records of the other
++ * name follow; SOA: the answer is empty. */
++function records(conn, word, type, name, data) {
++	const a = filter(conn.answers, (e) => e.word === word && (e.name === lc(name) || type === 'SOA'))[0];
++	if (!a)
++		return;
++	const q = by_name(conn, a.domain, type) || (type === 'SOA' ? by_name(conn, a.domain) : null);
++	if (q) {
++		keep(conn, filter(conn.answers, (e) => e !== a));
++		answered(conn, q, a.result, a.rcode);
++	} else if (type === 'CNAME')
++		a.name = lc(replace(data, /\.$/, ''));
++}
++
+ function parse(msg) {
+-	const m = match(msg, /^\[([0-9]+) [^\]]*\] (.*)$/);
++	const m = match(msg, RE.line);
+ 	if (!m)
+ 		return;
+ 	const id = m[1], text = m[2];
+ 	let conn = conns[id];
+ 
+ 	/* a connection of a DNS inbound: the client */
+-	let c = match(text, /^inbound\/[a-z]+\[([^\]]+)\]: inbound (packet )?connection from (.+):[0-9]+$/);
++	let c = match(text, RE.client);
+ 	if (c) {
+-		const client = replace(replace(c[3], /^\[(.*)\]$/, '$1'), /^::ffff:([0-9.]+)$/, '$1');
++		const client = replace(replace(c[3], RE.brackets, '$1'), RE.mapped, '$1');
+ 		if (dns_inbound[c[1]] && !excluded[client])
+-			conns[id] = { client: client, seen: time(), pending: [] };
++			conns[id] = { client: client, seen: time(), last: null, answers: [], pending: [] };
+ 		return;
+ 	}
+ 	if (!conn)
+ 		return;
+ 	conn.seen = time();
+ 
+-	c = match(text, /^dns: exchange (.+)\. IN ([A-Z0-9]+)$/);
+-	if (c) {
+-		push(conn.pending, { domain: c[1], type: c[2], rule: null, action: null });
+-		return;
+-	}
+-
+-	c = match(text, /^dns: match\[([0-9]+)\] .* => ([a-z-]+)(\((.*)\))?$/);
+-	if (c) {
+-		const i = first_pending(conn, null);
+-		if (i == null)
++	const word = match(text, RE.word)?.[1];
++	if (word === 'match') {
++		c = match(text, RE.rule);
++		if (!c)
++			return;
++		const n = int(c[1]);
++		/* the first normal answer has its entry already */
++		if (c[3] === 'respond' && !by_address[map.rules?.[n]?.section])
++			return;
++		const q = by_match(conn, n, c[2], c[3]);
++		if (!q)
+ 			return;
+-		conn.pending[i].rule = int(c[1]);
+-		conn.pending[i].action = c[2];
++		conn.last = q;
++		q.at = max(q.at, n);
++		if (c[3] === 'evaluate') {
++			if (!q.waiting++)
++				q.before = q.rule;
++			q.first = !map.rules?.[n]?.by_answer;
++			/* the backup servers of the DNS server are no rule */
++			if (q.first && map.rules?.[n])
++				q.rule = n;
++			return;
++		}
++		q.rule = q.before = n;
+ 		/* predefined(RCODE,answer,...); an answer of a local record or a
+ 		 * list is no block. The answer: "name.<tab>TTL<tab>IN<tab>A<tab>value" */
+-		if (c[2] === 'predefined') {
+-			const args = split(c[4] || 'NOERROR', ',');
++		if (c[3] === 'predefined') {
++			const args = split(c[5] || 'NOERROR', ',');
+ 			let values = [];
+ 			for (let a in slice(args, 1))
+ 				push(values, match(trim(a), /([^ \t]+)$/)?.[1]);
+-			emit(conn, take(conn, i), (map.rules?.[int(c[1])]?.kind === 'answer') ? 'answered' : 'blocked',
++			decided(conn, q, (map.rules?.[n]?.kind === 'answer') ? 'answered' : 'blocked',
+ 				args[0], length(values) ? values : null);
+ 		}
+-		else if (c[2] === 'reject')
+-			emit(conn, take(conn, i), 'blocked', 'REFUSED');
+-		return;
++		else if (c[3] === 'reject')
++			decided(conn, q, 'blocked', 'REFUSED');
++		else if (c[3] === 'respond')
++			emit(conn, take(conn, q), q.result || 'exchanged', match(c[2] || '', /response_rcode=([A-Z]+)/)?.[1] || q.rcode);
+ 	}
+-
+-	c = match(text, /^dns: (exchanged|cached) (.+) ([A-Z]+) [0-9]+$/);
+-	if (c) {
+-		const i = first_pending(conn, c[2]);
+-		if (i != null)
+-			emit(conn, take(conn, i), c[1], c[3]);
+-		return;
++	else if (word in [ 'exchanged', 'cached', 'optimistic' ]) {
++		c = match(text, RE.record);
++		if (c)
++			return records(conn, word, c[1], c[2], c[3]);
++		c = match(text, RE.answer);
++		const q = c ? by_name(conn, c[1]) : null;
++		if (!q)
++			return;
++		/* optimistic: an expired answer of the cache */
++		const result = (word === 'exchanged') ? word : 'cached';
++		if (length(conn.pending) === 1)
++			return answered(conn, q, result, c[2]);
++		const same = (d) => length(filter(conn.pending, (p) => p.domain === d));
++		let answers = filter(conn.answers, (e) => same(e.domain));
++		/* a time to live of 0: no records */
++		if (same(q.domain) > 1 && c[2] === 'NOERROR' && c[3] !== ' 0')
++			push(answers, { word: word, domain: q.domain, name: q.domain, result: result, rcode: c[2] });
++		else
++			answered(conn, q, result, c[2]);
++		keep(conn, answers);
+ 	}
+-
+-	/* no answer: the error names the question. A server asked by an
+-	 * "evaluate" rule (backup DNS servers) is followed by the next one. */
+-	c = match(text, /^dns: exchange failed for (.+)\. IN [A-Z0-9]+/);
+-	if (c) {
+-		const i = first_pending(conn, c[1]);
+-		if (i != null && conn.pending[i].action !== 'evaluate')
+-			emit(conn, take(conn, i), 'error', 'SERVFAIL');
++	else if (word === 'exchange') {
++		c = match(text, RE.ask);
++		if (!c)
++			return;
++		if (!c[1]) {
++			conn.last = { time: time(), domain: lc(c[2]), type: c[3], at: -1, rule: null, waiting: 0 };
++			push(conn.pending, conn.last);
++			return;
++		}
++		/* no answer: after an "evaluate" rule the next server or rule follows */
++		const q = by_name(conn, c[2], c[3]) || by_name(conn, c[2]);
++		if (!q)
++			return;
++		conn.last = q;
++		if (q.waiting)
++			not_decided(q);
++		else
++			emit(conn, take(conn, q), 'error', 'SERVFAIL');
++	}
++	else if (word === 'strategy') {
++		/* "IPv4 only" or "IPv6 only": sing-box itself gives an empty answer
++		 * to a query for the other addresses */
++		const other = (q) => ({ ipv4_only: 'AAAA', ipv6_only: 'A' })[map.rules?.[q.rule]?.strategy || map.strategy] === q.type;
++		const q = (conn.last && other(conn.last)) ? conn.last : filter(conn.pending, other)[0];
++		if (!q)
++			return;
++		q.strategy = map.rules?.[q.rule]?.strategy || map.strategy;
++		answered(conn, q, 'answered', 'NOERROR');
++	}
++	else if (word === 'response') {
++		/* the addresses of the answer do not match the rule, the next decide */
++		c = match(text, /^dns: response rejected for (.+)\. IN ([A-Z0-9]+)/);
++		const q = c ? (by_name(conn, c[1], c[2]) || by_name(conn, c[1])) : null;
++		if (q) {
++			conn.last = q;
++			q.rule = null;
++		}
+ 	}
+ }
+ 
+ function prune() {
+ 	const now = time();
+-	for (let id, conn in conns)
+-		if (now - conn.seen > 60) {
+-			for (let q in conn.pending)
+-				emit(conn, q, 'error', 'TIMEOUT');
++	overdue = 0;
++	for (let id, conn in conns) {
++		const gone = (now - conn.seen > 60);
++		for (let q in conn.pending)
++			if (gone || now - q.time > 60 || (q.final?.due && now > q.final.due)) {
++				const a = q.final || filter(conn.answers, (e) => e.domain === q.domain)[0] || q;
++				emit(conn, take(conn, q), a.result || 'unknown', a.rcode || '?', a.answer);
++			} else if (q.final?.due)
++				overdue = q.final.due;
++		if (gone) {
++			keep(conn, []);
+ 			delete conns[id];
+ 		}
++	}
+ }
+ 
+ /* sing-box restarts with homeproxy, and so does this script; the stream
+@@ -194,7 +382,7 @@ while (true) {
+ 	if (fd) {
+ 		let line;
+ 		while ((line = fd.read('line')) != null && length(line)) {
+-			if (++lines % 500 === 0)
++			if (++lines % 500 === 0 || (overdue && time() > overdue))
+ 				prune();
+ 			if (!is_wanted(line))
+ 				continue;
+@@ -205,7 +393,7 @@ while (true) {
+ 				e = null;
+ 			}
+ 			if (type(e?.payload) === 'string')
+-				parse(replace(e.payload, /\x1b\[[0-9;]*m/g, ''));
++				parse(replace(e.payload, RE.color, ''));
+ 		}
+ 		fd.close();
+ 	}
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 4f2b6fbb..ec3cd8ee 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -256,12 +256,26 @@ function parse_dnsquery(strquery) {
+ 
+ 	let querys = [];
+ 	for (let i in strquery)
+-		isnan(int(i)) ? push(querys, i) : push(querys, int(i));
++		isnan(int(i)) ? push(querys, uc(i)) : push(querys, int(i));
+ 
+ 	return querys;
+ 
+ }
+ 
++/* Headers of a DNS server: "Name: value" lines in the settings, an object
++ * in sing-box */
++function parse_headers(list, user) {
++	let headers = {};
++	for (let line in ((type(list) === 'array') ? list : (list ? [ list ] : []))) {
++		const m = match(line, /^[ \t]*([^ \t:]+)[ \t]*:(.*)$/);
++		if (m)
++			headers[m[1]] = [ ...(headers[m[1]] || []), trim(m[2]) ];
++		else
++			foreign_warn(user, 'a header is not "Name: value", left out');
++	}
++	return length(headers) ? headers : null;
++}
++
+ function generate_endpoint(node) {
+ 	if (type(node) !== 'object' || isEmpty(node))
+ 		return null;
+@@ -743,9 +757,14 @@ if (routing_mode === 'custom' && uci.get(uciconfig, ucidnssetting, 'lan_dns') ==
+ }
+ const dns_rule_action_keys = [ 'action', 'server', 'strategy', 'disable_cache', 'rewrite_ttl',
+ 	'client_subnet', 'method', 'no_drop', 'rcode', 'answer', 'ns', 'extra' ];
++const dns_rule_name_keys = [ 'domain', 'domain_suffix', 'domain_keyword', 'domain_regex' ];
++
++/* The tag of an "evaluate" rule -> the tags of the answers before it: its
++ * server is asked only when none of them came (see dns_rules_for_core) */
++let dns_evaluate_after = {};
+ 
+ function dns_rule_with_backup(cfg, rule) {
+-	const mode = cfg.fallback_mode;
++	let mode = cfg.fallback_mode;
+ 	if (rule.action !== 'route' || !(mode in [ 'fallback', 'race', 'fallback_race' ]))
+ 		return [ rule ];
+ 
+@@ -754,6 +773,10 @@ function dns_rule_with_backup(cfg, rule) {
+ 		foreign_warn(user, 'backup DNS servers need sing-box 1.14 or newer, only its server is used');
+ 		return [ rule ];
+ 	}
++	if (rule.invert && (length(rule.ip_cidr) || rule.ip_is_private)) {
++		foreign_warn(user, 'backup DNS servers do not work with an inverted rule for the addresses of the answer, only its server is used');
++		return [ rule ];
++	}
+ 
+ 	let tags = [ rule.server ];
+ 	for (let entry in (cfg.fallback_server || [])) {
+@@ -773,25 +796,37 @@ function dns_rule_with_backup(cfg, rule) {
+ 	for (let k in [ 'strategy', 'disable_cache', 'rewrite_ttl', 'client_subnet' ])
+ 		opts[k] = rule[k];
+ 
++	/* Only the addresses of the answer decide (the rule names no domains): an
++	 * answer with other addresses is an answer too, the next rules decide
++	 * then and the backup servers are not asked. All at once is the server of
++	 * the rule first, then the others: its answer is needed for that. */
++	const by_answer = (length(rule.ip_cidr) || rule.ip_is_private) &&
++		!length(filter(dns_rule_name_keys, (k) => length(rule[k])));
++	if (by_answer && mode === 'race')
++		mode = 'fallback_race';
++
+ 	const timeout = `${strToInt(cfg.fallback_timeout) || 2}s`,
+-	      prefix = `dns-rule-${cfg['.name']}-`;
++	      answers = map(tags, (t, i) => `dns-rule-${cfg['.name']}-${i + 1}`);
+ 	let rules = [];
+ 	for (let i, tag in tags) {
+-		if (mode === 'fallback' && i === length(tags) - 1)
++		if (mode === 'fallback' && i === length(tags) - 1 && !by_answer)
+ 			break;
+ 
+-		push(rules, { ...cond, action: 'evaluate', server: tag, tag: prefix + (i + 1), timeout: timeout, ...opts });
++		push(rules, { ...cond, action: 'evaluate', server: tag, tag: answers[i], timeout: timeout, ...opts });
++		if (by_answer && i > 0)
++			dns_evaluate_after[answers[i]] = (mode === 'fallback') ? slice(answers, 0, i) : [ answers[0] ];
+ 		/* fallback_race: the answer of the first server before the others */
+ 		if (mode === 'fallback' || (mode === 'fallback_race' && i === 0))
+ 			for (let rcode in [ 'NOERROR', 'NXDOMAIN' ])
+-				push(rules, { match_response: prefix + (i + 1), response_rcode: rcode, action: 'respond' });
++				push(rules, { match_response: answers[i], response_rcode: rcode, action: 'respond' });
+ 	}
+ 	if (mode in [ 'race', 'fallback_race' ])
+ 		for (let rcode in [ 'NOERROR', 'NXDOMAIN' ])
+ 			for (let i = (mode === 'race') ? 0 : 1; i < length(tags); i++)
+-				push(rules, { match_response: prefix + (i + 1), response_rcode: rcode, action: 'respond', race: true });
++				push(rules, { match_response: answers[i], response_rcode: rcode, action: 'respond', race: true });
+ 
+-	push(rules, { ...cond, action: 'route', server: (mode === 'fallback') ? tags[length(tags) - 1] : tags[0], ...opts });
++	if (!by_answer)
++		push(rules, { ...cond, action: 'route', server: (mode === 'fallback') ? tags[length(tags) - 1] : tags[0], ...opts });
+ 
+ 	push(dns_rule_backup_messages, `${user}: ${join(', ', tags)}, ${mode}, ${timeout} each`);
+ 	return rules;
+@@ -980,7 +1015,7 @@ if (!isEmpty(main_node)) {
+ 			server: cfg.server,
+ 			server_port: strToInt(cfg.server_port),
+ 			path: cfg.path,
+-			headers: cfg.headers,
++			headers: parse_headers(cfg.headers, `DNS server "${cfg.label || cfg['.name']}"`),
+ 			tls: cfg.tls_sni ? {
+ 				enabled: true,
+ 				server_name: cfg.tls_sni
+@@ -1228,7 +1263,8 @@ if (config.dns.final) {
+ 			dns_pool = {
+ 				servers: config.dns.servers,
+ 				rules: config.dns.rules,
+-				final: config.dns.final
++				final: config.dns.final,
++				timeout: timeout
+ 			};
+ 			config.dns.servers = [ ...config.dns.servers, ...servers ];
+ 			config.dns.rules = [ ...(config.dns.rules || []), ...rules ];
+@@ -1935,14 +1971,150 @@ if (check_port !== '0') {
+ 	}
+ }
+ 
++/* sing-box 1.14 matches DNS rules in a new way as soon as one of them needs
++ * it: a query type, an IP version, evaluate, respond or match_response (the
++ * DNS server of LAN, local records, backup DNS servers). Then it refuses the
++ * whole configuration if a DNS rule has a strategy or a condition on the
++ * addresses of the answer; from 1.15 on it refuses these rules anyway. They
++ * are written the new way then, and mean the same:
++ * - strategy "IPv4 only" or "IPv6 only": queries for the other addresses get
++ *   an empty answer before the rule, as sing-box itself gives it. "Prefer" is
++ *   left out: it does not change the answer to a query for one type;
++ * - ip_cidr, ip_is_private: for A, AAAA and HTTPS queries that match the rest
++ *   of the rule its server is asked first (evaluate), and the rule holds if
++ *   the addresses of the answer match, else, or if the server gives none or
++ *   an error, the next rules decide. A rule without a server (reject, a
++ *   predefined answer, options) asks the default DNS server, with the
++ *   timeout of its backup servers. Domains in the same rule are enough for it
++ *   to hold: for sing-box the domains and the addresses of one rule are
++ *   alternatives.
++ * A rule set may have query types inside, that is not seen here: force. */
++const dns_rule_eval_keys = [ 'server', 'tag', 'timeout', 'disable_cache', 'rewrite_ttl', 'client_subnet' ];
++
++function dns_rules_for_core(rules, force) {
++	const needs_new = (r) => length(r.query_type) || r.ip_version || r.match_response ||
++		(r.action in [ 'evaluate', 'respond' ]);
++	if (!modern_dns_cache || !length(rules) ||
++	    (!force && int(sing_box_version[1]) === 1 && int(sing_box_version[2]) < 15 && !length(filter(rules, needs_new))))
++		return rules;
++
++	/* the query types of a rule that are among these */
++	const types_of = (cond, types) => {
++		const own = map((!cond.invert && cond.query_type) || [], (t) => ({ '1': 'A', '28': 'AAAA', '65': 'HTTPS' })[t] || t);
++		return length(own) ? filter(types, (t) => t in own) : types;
++	};
++
++	let res = [], by_tag = {}, emptied = {}, count = 0;
++	for (let r in rules) {
++		const by_answer = length(r.ip_cidr) || r.ip_is_private, limits = by_tag[r.match_response];
++		if (!r.strategy && !by_answer && !r.rule_set_ip_cidr_accept_empty && !limits) {
++			push(res, r);
++			continue;
++		}
++
++		/* the section of the rule, for the DNS journal and "Check a domain" */
++		let sec = null;
++		for (let o in dns_rule_origin)
++			if (o[0] === r) {
++				sec = o[1];
++				break;
++			}
++		const put = (rule, origin) => {
++			push(res, rule);
++			push(dns_rule_origin, [ rule, origin ]);
++		};
++
++		/* a backup DNS server of such a rule has answered */
++		if (limits) {
++			put({ ...limits, ...r }, sec);
++			continue;
++		}
++
++		let cond = {}, act = {};
++		for (let k, v in r)
++			if (k in dns_rule_action_keys || k in dns_rule_eval_keys)
++				act[k] = v;
++			else if (k !== 'rule_set_ip_cidr_accept_empty' && !isEmpty(v))
++				cond[k] = v;
++		/* sing-box does not invert a rule without conditions */
++		if (!length(filter(keys(cond), (k) => k !== 'invert')))
++			delete cond.invert;
++		/* What is known before the answer. An inverted rule does not hold for
++		 * its own domains; without them nothing is known (a rule set and an
++		 * address may both be needed, that depends on the set). */
++		const by_name = length(filter(dns_rule_name_keys, (k) => cond[k]));
++		let before = {};
++		for (let k, v in cond)
++			if (!by_answer || ((!cond.invert || by_name) && !(k in [ 'ip_cidr', 'ip_is_private' ])))
++				before[k] = v;
++		const queries = (types) => before.invert ?
++			{ type: 'logical', mode: 'and', rules: [ before, { query_type: types } ] } : { ...before, query_type: types };
++
++		const other = (act.action in [ 'route', 'evaluate' ]) ? ({ ipv4_only: 'AAAA', ipv6_only: 'A' })[act.strategy] : null,
++		      strategy = act.strategy, key = sprintf('%J', [ before, other ]);
++		act.strategy = null;
++		if (other && !emptied[key] && length(types_of(before, [ other ]))) {
++			emptied[key] = true;
++			put({ ...queries([ other ]), action: 'predefined', rcode: 'NOERROR' },
++				{ label: `${uci.get(uciconfig, sec, 'label') || sec}, ${strategy}`, kind: 'answer' });
++		}
++
++		if (!by_answer) {
++			put({ ...cond, ...act }, sec);
++			continue;
++		}
++
++		const types = types_of(before, [ 'A', 'AAAA', 'HTTPS' ]), by_domain = by_name && !cond.invert;
++		if (!length(types))
++			continue;
++		/* the domains decide, no answer is needed */
++		if (by_domain && !(act.action in [ 'route', 'evaluate' ])) {
++			put({ ...queries(types), ...act }, sec);
++			continue;
++		}
++		let ask = { tag: `dns-answer-${++count}`, server: get_resolver(dns_default_server) || 'default-dns', timeout: act.server ? null : dns_pool?.timeout };
++		if (act.server)
++			for (let k in dns_rule_eval_keys)
++				ask[k] = act[k] ?? ask[k];
++		/* an inverted rule holds without an answer too, so its first part asks
++		 * for one; there sing-box takes respond only with the last answer, one
++		 * without a tag */
++		if (cond.invert)
++			ask.tag = null;
++		/* a backup server: when no server before it has answered */
++		let when = queries(types);
++		const after = dns_evaluate_after[ask.tag];
++		if (after) {
++			when = { type: 'logical', mode: 'and', rules: [ when ] };
++			for (let tag in after)
++				for (let rcode in [ 'NOERROR', 'NXDOMAIN' ])
++					push(when.rules, { match_response: tag, response_rcode: rcode, invert: true });
++		}
++		put({ ...when, action: 'evaluate', ...ask }, by_domain ? sec : { section: sec, by_answer: true });
++		if (act.action === 'evaluate') {
++			by_tag[ask.tag] = cond;
++			continue;
++		}
++		/* an error (SERVFAIL, REFUSED) of the server is not an answer */
++		for (let rcode in (act.action === 'route') ? [ 'NOERROR', 'NXDOMAIN' ] : [ null ]) {
++			const answer = { match_response: ask.tag || true, response_rcode: rcode };
++			put({
++				...(cond.invert ? { type: 'logical', mode: 'and', rules: [ answer, { ...cond, match_response: true } ] } :
++					{ ...cond, ...answer }),
++				...(rcode ? { action: 'respond' } : act)
++			}, sec);
++		}
++	}
++	return res;
++}
++
+ system('mkdir -p ' + RUN_DIR);
+ 
+-/* With the evaluate and respond rules sing-box uses its new DNS rule mode,
+- * which refuses some older DNS rules: one with a strategy (as in the bypass
+- * mainland China mode) or an IP match without match_response. So sing-box
+- * is asked: if it refuses the configuration with the backup DNS servers (of
+- * the DNS server and of DNS rules) but not one with fewer of them, those are
+- * left out and the log says why. */
++/* sing-box may still refuse the evaluate and respond rules together with
++ * other settings: a DNS rule with a rule set of addresses only, for one. So
++ * it is asked: if it refuses the configuration with the backup DNS servers
++ * (of the DNS server and of DNS rules) but not one with fewer of them, those
++ * are left out and the log says why. */
+ let checked_text = null;
+ function sing_box_check() {
+ 	const bin = '/usr/bin/sing-box', file = RUN_DIR + '/sing-box-c.check.json';
+@@ -1961,7 +2133,18 @@ function sing_box_check() {
+ 	return replace(trim(lines[-1] || 'unknown error'), /^FATAL\[[0-9]+\] */, '');
+ }
+ 
+-if (dns_pool || length(dns_rule_backup_messages)) {
++if (!dns_pool && !length(dns_rule_backup_messages)) {
++	const rules = config.dns.rules, some = (f) => length(filter(rules || [], f)) > 0;
++	config.dns.rules = dns_rules_for_core(rules);
++	/* the rules are left as they were, but a rule set may have query types
++	 * inside: only sing-box itself sees them */
++	if (modern_dns_cache && config.dns.rules === rules && some((r) => length(r.rule_set)) &&
++	    some((r) => r.strategy || length(r.ip_cidr) || r.ip_is_private) && sing_box_check() !== null) {
++		config.dns.rules = dns_rules_for_core(rules, true);
++		if (sing_box_check() !== null)
++			config.dns.rules = rules;
++	}
++} else {
+ 	/* Without the backup servers of the DNS server, config.dns is dns_pool;
+ 	 * dns_rules_backup takes the place of the DNS rules (custom routing,
+ 	 * where the DNS rules are all of config.dns.rules before the pool). */
+@@ -1969,7 +2152,7 @@ if (dns_pool || length(dns_rule_backup_messages)) {
+ 	      pool_rules = dns_pool ? slice(config.dns.rules, length(dns_pool.rules || [])) : [],
+ 	      with_pool = { servers: config.dns.servers, final: config.dns.final };
+ 	const variant = (backup, pool) => {
+-		const rules = [ ...((backup ? dns_rules_backup : plain.rules) || []), ...(pool ? pool_rules : []) ];
++		const rules = dns_rules_for_core([ ...((backup ? dns_rules_backup : plain.rules) || []), ...(pool ? pool_rules : []) ]);
+ 		return {
+ 			servers: pool ? with_pool.servers : plain.servers,
+ 			rules: length(rules) ? rules : null,
+@@ -2074,13 +2257,21 @@ let dns_rule_map = [];
+ if (routing_mode === 'custom') {
+ 	const origin = origin_finder(dns_rule_origin);
+ 	for (let r in (config.dns.rules || [])) {
+-		const sec = origin(r);
+-		/* '': names of LAN (dnsmasq); an object: answers */
++		/* '': names of LAN (dnsmasq); an object: answers, or a section with
++		 * more about its rule (by_answer: the answer decides whether it
++		 * matches) */
++		let sec = origin(r), by_answer = null;
++		if (type(sec) === 'object' && sec.section) {
++			by_answer = sec.by_answer;
++			sec = sec.section;
++		}
+ 		push(dns_rule_map, (sec === '') ? { section: null, label: 'dnsmasq', action: 'route' } :
+ 			(type(sec) === 'object') ? { section: null, label: sec.label, action: 'predefined', kind: sec.kind } : sec ? {
+ 			section: sec,
+ 			label: uci.get(uciconfig, sec, 'label') || sec,
+-			action: uci.get(uciconfig, sec, 'action') || 'route'
++			action: uci.get(uciconfig, sec, 'action') || 'route',
++			strategy: r.strategy,
++			by_answer: by_answer
+ 		} : null);
+ 	}
+ 	writefile(RUN_DIR + '/dns-rules.json', sprintf('%.J\n', { rules: dns_rule_map }));
+@@ -2098,11 +2289,18 @@ if (routing_mode === 'custom') {
+ 	unlink(RUN_DIR + '/route-rules.json');
+ 
+ if (journal_api) {
++	/* sing-box before 1.14 logs rule n as "match[2n+1]" */
++	let logged_rules = legacy_dns_cache ? [] : dns_rule_map;
++	if (legacy_dns_cache)
++		for (let r in dns_rule_map)
++			push(logged_rules, null, r);
++
+ 	writefile(RUN_DIR + '/dns-journal.json', sprintf('%.J\n', {
+ 		controller: journal_api.controller,
+ 		secret: journal_api.secret,
+ 		inbounds: lan_dns ? [ 'dns-in', 'dns-lan' ] : [ 'dns-in' ],
+-		rules: dns_rule_map,
++		rules: logged_rules,
++		strategy: dns_default_strategy,
+ 		/* dns.journal_size: the queries kept; dns.journal_exclude: clients
+ 		 * whose queries are not written */
+ 		keep: journal_keep(),
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 56db3ef4..8c5c6281 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -797,13 +797,18 @@ const methods = {
+ 				if (m?.section && m.section === last)
+ 					continue;
+ 				last = m?.section;
+-				const res = check_rule(ctx, r);
++				let res = check_rule(ctx, r);
++				/* a condition on the addresses of the answer: its server is
++				 * asked first */
++				if (m?.by_answer && res[0] !== false)
++					res = [ null, uniq([ ...res[1], 'answer' ]) ];
+ 				const action = m?.action || r.action || 'route';
+ 				let step = {
+ 					section: m?.section, label: m?.label, kind: m?.kind, action: action,
+ 					status: res[0], depends: res[1],
+ 					server: (action === 'route' || action === 'route-options') ? server_label(r.server) : null,
+-					rcode: r.rcode, method: r.method,
++					rcode: r.rcode || (m?.by_answer ? uci.get('homeproxy', m.section, 'predefined_rcode') : null),
++					method: r.method || (m?.by_answer ? uci.get('homeproxy', m.section, 'reject_method') : null),
+ 					answer: map(as_list(r.answer), (a) => match(a, /([^ \t]+)$/)?.[1]),
+ 					rule_sets: [], lists: []
+ 				};

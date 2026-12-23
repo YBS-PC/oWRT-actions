@@ -32,6 +32,10 @@ limit. The command is edited in a monospaced field of several lines.
 The UCI options name, description, command, param and public are the
 same as in LuCI master.
 
+Names, commands and the output are put into both pages as text, not as
+HTML: "sort < file" is shown as typed, and markup in the output (a name
+from the network in a log or in a scan) does nothing.
+
 Checked in Chromium with luci-base 25.12, themes bootstrap and
 proton2025, 1280 and 390 pixels wide: 22 checks of the run page (run
 with arguments, \r and colors, 3000 lines, stop, reload of the page
@@ -45,22 +49,21 @@ and the settings page view/commands.js of the author. They were checked
 against the versions of openwrt-25.12 and of master (description and
 sortable rows), a newer version leaves the pages of the author in place:
 
-Supersedes: ucode/template/commands.ut 5191e4b d3f4344
+Requires: 002-background-jobs
+Supersedes: ucode/template/commands.ut 5191e4b d3f4344 f7965a1
 Supersedes: htdocs/luci-static/resources/view/commands.js 0161653 44ca5b8
 ---
- .../resources/view/commands/config.js         | 102 ++
- .../resources/view/commands/dashboard.js      | 868 ++++++++++++++++++
- .../share/luci/menu.d/luci-app-commands.json  |   8 +-
- 3 files changed, 974 insertions(+), 4 deletions(-)
- create mode 100644 htdocs/luci-static/resources/view/commands/config.js
- create mode 100644 htdocs/luci-static/resources/view/commands/dashboard.js
+ .../resources/view/commands/config.js            | 103 +++
+ .../resources/view/commands/dashboard.js         | 868 +++++++++++++++++++
+ .../usr/share/luci/menu.d/luci-app-commands.json |   8 +-
+ 3 files changed, 975 insertions(+), 4 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/commands/config.js b/htdocs/luci-static/resources/view/commands/config.js
 new file mode 100644
-index 0000000..4ff4f6b
+index 0000000..b69c776
 --- /dev/null
 +++ b/htdocs/luci-static/resources/view/commands/config.js
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,103 @@
 +'use strict';
 +'require view';
 +'require form';
@@ -88,7 +91,8 @@ index 0000000..4ff4f6b
 +		s.addremove = true;
 +		s.sortable = true;
 +		s.nodescriptions = true;
-+		s.modaltitle = section_id => uci.get('luci', section_id, 'name') || _('Command');
++		/* LuCI decodes the title once and puts it as HTML: escaped twice, the name stays text */
++		s.modaltitle = section_id => '%h'.format('%h'.format(uci.get('luci', section_id, 'name') || _('Command')));
 +
 +		o = s.option(form.Value, 'name', _('Name'),
 +			_('A short name for the configured command'));
@@ -97,8 +101,8 @@ index 0000000..4ff4f6b
 +			const descr = uci.get('luci', section_id, 'description');
 +
 +			return E('div', {}, [
-+				E('strong', {}, this.cfgvalue(section_id) || section_id),
-+				descr ? E('small', { 'class': 'cmd-cfg-descr' }, descr) : ''
++				E('strong', {}, [ this.cfgvalue(section_id) || section_id ]),
++				descr ? E('small', { 'class': 'cmd-cfg-descr' }, [ descr ]) : ''
 +			]);
 +		};
 +
@@ -124,7 +128,7 @@ index 0000000..4ff4f6b
 +		o.rows = 4;
 +		o.wrap = true;
 +		o.textvalue = function(section_id) {
-+			return E('code', { 'class': 'cmd-cfg-line' }, this.cfgvalue(section_id) || '');
++			return E('code', { 'class': 'cmd-cfg-line' }, [ this.cfgvalue(section_id) || '' ]);
 +		};
 +
 +		o = s.option(form.Flag, 'param', _('Custom arguments'),
@@ -165,7 +169,7 @@ index 0000000..4ff4f6b
 +});
 diff --git a/htdocs/luci-static/resources/view/commands/dashboard.js b/htdocs/luci-static/resources/view/commands/dashboard.js
 new file mode 100644
-index 0000000..5a25d0d
+index 0000000..8a127c5
 --- /dev/null
 +++ b/htdocs/luci-static/resources/view/commands/dashboard.js
 @@ -0,0 +1,868 @@
@@ -419,7 +423,7 @@ index 0000000..5a25d0d
 +			if (!cls && !st)
 +				frag.appendChild(document.createTextNode(text));
 +			else
-+				frag.appendChild(E('span', { 'class': cls || null, 'style': st || null }, text));
++				frag.appendChild(E('span', { 'class': cls || null, 'style': st || null }, [ text ]));
 +		}
 +	},
 +
@@ -599,7 +603,7 @@ index 0000000..5a25d0d
 +				g.name ? E('h3', {
 +					'class': 'cmd-group-title',
 +					'click': ev => this.toggleGroup(node, g.name)
-+				}, g.name) : '',
++				}, [ g.name ]) : '',
 +				grid
 +			]);
 +
@@ -657,13 +661,13 @@ index 0000000..5a25d0d
 +			}, _('Public link')));
 +
 +		dom.content(card, [
-+			E('div', { 'class': 'cmd-head' }, [ E('span', { 'class': 'cmd-name' }, cmd.name || id), status ]),
-+			cmd.description ? E('div', { 'class': 'cmd-descr' }, cmd.description) : '',
++			E('div', { 'class': 'cmd-head' }, [ E('span', { 'class': 'cmd-name' }, [ cmd.name || id ]), status ]),
++			cmd.description ? E('div', { 'class': 'cmd-descr' }, [ cmd.description ]) : '',
 +			E('code', {
 +				'class': 'cmd-line',
 +				'title': _('Tap to show the whole command'),
 +				'click': ev => ev.currentTarget.classList.toggle('expanded')
-+			}, cmd.command || ''),
++			}, [ cmd.command || '' ]),
 +			args ? E('div', { 'class': 'cmd-args' }, [ args ]) : '',
 +			E('div', { 'class': 'cmd-actions' }, actions)
 +		]);
@@ -800,15 +804,15 @@ index 0000000..5a25d0d
 +			this.pollStatus();
 +			this.openOutput(id);
 +		}).catch(err => {
-+			ui.addNotification(null, E('p', _('Failed to start the command: %s').format(err.message || err)), 'danger');
++			ui.addNotification(null, E('p', [ _('Failed to start the command: %s').format(err.message || err) ]), 'danger');
 +		});
 +
 +		if (c && c.cmd.confirm == '1') {
 +			return new Promise(resolve => {
 +				ui.showModal(_('Run the command?'), [
-+					E('p', {}, E('strong', {}, c.cmd.name || id)),
++					E('p', {}, E('strong', {}, [ c.cmd.name || id ])),
 +					E('pre', { 'style': 'white-space:pre-wrap;overflow-wrap:anywhere' },
-+						[ c.cmd.command, c.args && c.args.value ? ' ' + c.args.value : '' ].join('')),
++						[ c.cmd.command, c.args && c.args.value ? ' ' + c.args.value : '' ]),
 +					E('div', { 'class': 'right' }, [
 +						E('button', { 'class': 'btn', 'click': ev => { ui.hideModal(); resolve(); } }, _('Cancel')),
 +						' ',
@@ -857,10 +861,10 @@ index 0000000..5a25d0d
 +			session.autoscroll = false;
 +		});
 +
-+		ui.showModal(c ? (c.cmd.name || id) : id, [
++		ui.showModal([ c ? (c.cmd.name || id) : id ], [
 +			E('div', { 'class': 'cmd-out-meta' }, [
 +				E('code', { 'title': _('Tap to show the whole command'), 'click': ev => ev.currentTarget.classList.toggle('expanded') },
-+					[ c ? c.cmd.command : '', j.args ? ' ' + j.args : '' ].join('')),
++					[ c ? c.cmd.command : '', j.args ? ' ' + j.args : '' ]),
 +				state
 +			]),
 +			E('div', { 'class': 'cmd-out-tools' }, [
@@ -965,7 +969,7 @@ index 0000000..5a25d0d
 +		if (navigator.clipboard && window.isSecureContext)
 +			return navigator.clipboard.writeText(text).then(() => done(true), () => done(false));
 +
-+		const ta = E('textarea', { 'style': 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0' }, text);
++		const ta = E('textarea', { 'style': 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0' }, [ text ]);
 +		document.body.appendChild(ta);
 +		ta.select();
 +
@@ -1005,7 +1009,7 @@ index 0000000..5a25d0d
 +			a.remove();
 +			window.setTimeout(() => URL.revokeObjectURL(url), 10000);
 +		}).catch(err => {
-+			ui.addNotification(null, E('p', _('Failed to read the output: %s').format(err.message || err)), 'danger');
++			ui.addNotification(null, E('p', [ _('Failed to read the output: %s').format(err.message || err) ]), 'danger');
 +		});
 +	},
 +
@@ -1021,7 +1025,7 @@ index 0000000..5a25d0d
 +		const suffix = args ? '?args=' + encodeURIComponent(args) : '';
 +		const row = (label, link) => E('p', {}, [
 +			label, E('br'),
-+			E('a', { 'href': link, 'target': '_blank', 'rel': 'noopener', 'style': 'overflow-wrap:anywhere' }, link)
++			E('a', { 'href': link, 'target': '_blank', 'rel': 'noopener', 'style': 'overflow-wrap:anywhere' }, [ link ])
 +		]);
 +
 +		ui.showModal(_('Public link'), [
@@ -1038,7 +1042,7 @@ index 0000000..5a25d0d
 +	handleReset: null
 +});
 diff --git a/root/usr/share/luci/menu.d/luci-app-commands.json b/root/usr/share/luci/menu.d/luci-app-commands.json
-index 8230b14..03cddf4 100644
+index 3885276..d92b6e6 100644
 --- a/root/usr/share/luci/menu.d/luci-app-commands.json
 +++ b/root/usr/share/luci/menu.d/luci-app-commands.json
 @@ -11,11 +11,11 @@

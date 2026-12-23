@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:41:58 +0000
+Subject: [PATCH] fix(client): the backup node works when its node is gone
+Requires: 047-backup-node 054-restart-once
+
+When the node of the settings no longer exists (deleted, or left out by an
+update of the subscription), its traffic was blocked even with a backup
+node (047): the group of the two was made only of a node that is there.
+Now the group is made of the backup node alone, for the main node and for
+a routing node, and the log says so. Without a backup node the traffic is
+blocked as before.
+
+Checked: nine cases (the main node and a routing node; the backup is a
+node, Direct, or gone as well; with and without the main node) on sing-box
+1.14.10 and 1.14.10-extended-2.7.6; 69 test configurations on 1.14.10,
+1.14.10-extended-2.7.6 and 1.13.21 are the same as before.
+---
+ root/etc/homeproxy/scripts/generate_client.uc | 34 ++++++++++++-------
+ 1 file changed, 21 insertions(+), 13 deletions(-)
+
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index af3590a0..4f2b6fbb 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -1458,11 +1458,15 @@ if (!isEmpty(main_node)) {
+ 	} else {
+ 		const main_node_cfg = uci.get_all(uciconfig, main_node) || {};
+ 		/* A backup node: main-out is a Fallback group of the main node
+-		 * (main-primary-out) and the backup one */
+-		const backup = (main_node_cfg['.type'] === 'node') ? backup_of(ucimain, main_node) : null;
++		 * (main-primary-out) and the backup one, or of the backup one alone
++		 * if the main node is gone */
++		const backup = backup_of(ucimain, main_node), found = (main_node_cfg['.type'] === 'node');
+ 		const main_tag = backup ? 'main-primary-out' : 'main-out';
+-		if (main_node_cfg['.type'] !== 'node') {
+-			missing_outbound('main-out', main_node, 'Main node');
++		if (!found) {
++			if (backup)
++				node_missing('Main node', `node "${main_node}" does not exist, its backup node is used`);
++			else
++				missing_outbound('main-out', main_node, 'Main node');
+ 		} else if (main_node_cfg.type === 'wireguard') {
+ 			push(config.endpoints, generate_endpoint(main_node_cfg));
+ 			config.endpoints[length(config.endpoints)-1].tag = main_tag;
+@@ -1473,7 +1477,7 @@ if (!isEmpty(main_node)) {
+ 		if (backup) {
+ 			if (backup !== 'direct-out' && !~index(urltest_nodes, backup))
+ 				push(urltest_nodes, backup);
+-			fallback_outbound('main-out', [ main_tag, (backup === 'direct-out') ? backup : `cfg-${backup}-out` ],
++			fallback_outbound('main-out', [ ...(found ? [ main_tag ] : []), (backup === 'direct-out') ? backup : `cfg-${backup}-out` ],
+ 				'Main node with backup', strToTime(uci.get(uciconfig, ucimain, 'main_fallback_blacklist_timeout')));
+ 		}
+ 	}
+@@ -1554,9 +1558,16 @@ if (!isEmpty(main_node)) {
+ 			fallback_outbound('cfg-' + cfg['.name'] + '-out', members, user,
+ 				strToTime(cfg.fallback_blacklist_timeout));
+ 		} else {
+-			const outbound = uci.get_all(uciconfig, cfg.node) || {};
+-			if (outbound['.type'] !== 'node') {
+-				missing_outbound('cfg-' + cfg.node + '-out', cfg.node, `Routing node "${cfg.label || cfg['.name']}"`);
++			const outbound = uci.get_all(uciconfig, cfg.node) || {}, found = (outbound['.type'] === 'node');
++			/* A backup node: the routing node is a Fallback group of its
++			 * node and the backup one, or of the backup one alone if its
++			 * node is gone */
++			const backup = backup_of(cfg['.name'], cfg.node), user = `Routing node "${cfg.label || cfg['.name']}"`;
++			if (!found) {
++				if (backup)
++					node_missing(user, `node "${cfg.node}" does not exist, its backup node is used`);
++				else
++					missing_outbound('cfg-' + cfg.node + '-out', cfg.node, user);
+ 			} else if (outbound.type === 'wireguard') {
+ 				push(config.endpoints, generate_endpoint(outbound));
+ 				config.endpoints[length(config.endpoints)-1].bind_interface = cfg.bind_interface;
+@@ -1578,15 +1589,12 @@ if (!isEmpty(main_node)) {
+ 			}
+ 			push(routing_nodes, cfg.node);
+ 
+-			/* A backup node: the routing node is a Fallback group of its
+-			 * node and the backup one */
+-			const backup = (outbound['.type'] === 'node') ? backup_of(cfg['.name'], cfg.node) : null;
+ 			if (backup) {
+ 				if (backup !== 'direct-out' && !~index(urltest_nodes, backup))
+ 					push(urltest_nodes, backup);
+ 				fallback_outbound('cfg-' + cfg['.name'] + '-out',
+-					[ 'cfg-' + cfg.node + '-out', (backup === 'direct-out') ? backup : `cfg-${backup}-out` ],
+-					`Routing node "${cfg.label || cfg['.name']}" with backup`, strToTime(cfg.fallback_blacklist_timeout));
++					[ ...(found ? [ 'cfg-' + cfg.node + '-out' ] : []), (backup === 'direct-out') ? backup : `cfg-${backup}-out` ],
++					`${user} with backup`, strToTime(cfg.fallback_blacklist_timeout));
+ 			}
+ 		}
+ 	});

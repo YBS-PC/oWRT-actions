@@ -39,7 +39,10 @@ List:
   Back returns to the previous folder;
 - several items can be selected to copy, cut, download or delete; Copy
   and Cut keep the items until Paste here in another folder; existing
-  names are replaced or skipped after a question;
+  names are replaced or skipped after a question. The new item is made
+  next to the old one and takes its place when it is complete: after an
+  error (no space left) or Cancel nothing has changed. A folder is not
+  replaced by something from inside it;
 - a bar above the list is always there and keeps its height, so
   selecting does not move the list: without a selection it shows the
   number and size of the items and the free space of the file system
@@ -54,9 +57,9 @@ List:
   plain checkboxes in the selection column, the switch did not fit it;
 - uploads by the button or dropped files, with progress and cancel; a
   replaced file keeps its permissions and owner, new files get 0644;
-- a file is downloaded with progress; a folder or several items as a
-  .tar.gz made in /tmp (free space is checked); files larger than
-  64 MiB are downloaded by the browser itself;
+- a file is downloaded with progress; a folder (also by a link to it)
+  or several items as a .tar.gz made in /tmp (free space is checked);
+  files larger than 64 MiB are downloaded by the browser itself;
 - properties: permissions as checkboxes or digits, owner and group,
   optionally for everything inside a folder.
 
@@ -65,7 +68,11 @@ jobs detached from rpcd (setsid) in /tmp/luci-filemanager: the page
 polls for the exit code and can stop the job (SIGTERM to its process
 group, also when Cancel comes before the job has started, and SIGKILL
 when it is still running about 4 s later; its directory is removed after
-that); finished jobs are removed after an hour. The start script prints
+that). Cancel does not interrupt the replacement of the old item or the
+removal of an unfinished copy: the job ends after it. What the job has
+reported is shown: where the copy is when a move was stopped while it
+deleted its source, and what is left of a job that had to be killed.
+Finished jobs are removed after an hour. The start script prints
 the job directory and closes its output before it starts the job: rpcd
 (libubox ustream) missed the end of the output of file.exec when the
 job still held it as the script ended, and answered only after its own
@@ -104,16 +111,23 @@ are selected, copied or cleared); no errors in the console. Cancel of
 a job (before and after it has started, a job that ignores SIGTERM) and
 the editor after a rename or move of a folder above the open file: in
 node with fs stubbed. The start of a job: through ubus against rpcd and
-ubusd built from their sources, with busybox ash and setsid.
+ubusd built from their sources, with busybox ash and setsid; the page
+against the same rpcd: 41 checks (Replace over the folder that holds the
+source, also reached through a link, the archive of a link to a folder,
+no columns chosen, Cancel while the old folder, an unfinished copy or the
+source of a move is being deleted, and the operations above); copying and
+moving alone with busybox: 23 checks (no space left, Cancel at every
+stage, links, names with spaces, quotes and line breaks, overlayfs) and
+759 runs with Cancel at a random moment.
 ---
- .../resources/view/system/filemanager.js           | 5053 +++++++++++---------
- 1 file changed, 2688 insertions(+), 2365 deletions(-)
+ .../resources/view/system/filemanager.js         | 5122 ++++++++++--------
+ 1 file changed, 2746 insertions(+), 2376 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/system/filemanager.js b/htdocs/luci-static/resources/view/system/filemanager.js
-index b9e4d6f..b3c137e 100644
+index b9e4d6f..f1fd42b 100644
 --- a/htdocs/luci-static/resources/view/system/filemanager.js
 +++ b/htdocs/luci-static/resources/view/system/filemanager.js
-@@ -4,2691 +4,3014 @@
+@@ -4,2691 +4,3061 @@
  'require ui';
  'require dom';
  'require rpc';
@@ -524,7 +538,7 @@ index b9e4d6f..b3c137e 100644
 +		config = Object.assign({}, defaults);
 +
 +		for (const k in defaults)
-+			if (stored[k] != null && stored[k] !== '')
++			if (stored[k] != null && (stored[k] !== '' || k == 'columns'))
 +				config[k] = stored[k];
 +
 +		config.currentDirectory = normPath(config.currentDirectory);
@@ -774,17 +788,52 @@ index b9e4d6f..b3c137e 100644
 +setsid /bin/sh -c 'd=$1; shift; export FM_JOB="$d"; echo $$ >"$d/pid"; "$@" >"$d/out" 2>"$d/err"; echo $? >"$d/rc.tmp"; mv "$d/rc.tmp" "$d/rc"' sh "$d" "$@" &
 +`;
 +
-+/* triples: replace(0|1) source target */
++/* job directory, signal. Exit code: 0 sent, 1 the job has ended, 2 it has
++   not written its PID yet, 3 not now: it finishes something first ("hold")
++   and ends then by itself ("cancel"). After SIGKILL nobody clears up what
++   the job was making ("new"): the message says where it is */
++const JOB_STOP = `
++touch "$1/cancel"
++p=$(cat "$1/pid" 2>/dev/null)
++[ -n "$p" ] || exit 2
++[ -e "$1/hold" ] && kill -0 -"$p" 2>/dev/null && exit 3
++kill -"$2" -"$p" 2>/dev/null || exit 1
++[ "$2" != KILL ] || [ ! -e "$1/new" ] || echo "stopped by force, made so far: $(cat "$1/new")" >>"$1/err"
++`;
++
++/* triples: replace(0|1) source target. The new item is made under a name of
++   its own next to the target and takes its place when it is complete: after
++   an error or "cancel" nothing has changed. "cancel" does not stop it while
++   it takes that place or is removed. A folder that contains the source is
++   not replaced: the source would go with it */
 +const JOB_TRANSFER = `
-+op=$1; shift; rc=0
++op=$1; shift; rc=0 n=0 new=
++count() { find "$1" 2>/dev/null | wc -l; }
++hold() { trap '' TERM; touch "$FM_JOB/hold"; }
++# what is not finished goes, unless a move has begun to delete its source
++drop() {
++	[ -n "$new" ] || return 0
++	if [ "$(count "$s")" -ge "$(count "$new")" ]; then rm -rf -- "$new"; else echo "$s: moved to $new" >&2; fi
++}
 +while [ $# -ge 3 ]; do
-+	r=$1 s=$2 t=$3; shift 3
++	[ -e "$FM_JOB/cancel" ] && exit 143
++	rm -f "$FM_JOB/hold" "$FM_JOB/new"
++	r=$1 s=$2 t=$3 new=; shift 3
 +	[ "$s" -ef "$t" ] && continue
 +	if [ -e "$t" ] || [ -L "$t" ]; then
 +		if [ "$r" != 1 ]; then echo "$t: File exists" >&2; rc=1; continue; fi
-+		rm -rf -- "$t" || { rc=1; continue; }
++		if [ ! -L "$t" ]; then
++			case "$(readlink -f -- "\${s%/*}/")/" in "$(readlink -f -- "$t")/"*) echo "$t: contains $s" >&2; rc=1; continue ;; esac
++		fi
 +	fi
-+	if [ "$op" = move ]; then mv -- "$s" "$t" || rc=1; else cp -a -- "$s" "$t" || rc=1; fi
++	while n=$((n + 1)); new=\${t%/*}/.fm-$$-$n; [ -e "$new" ] || [ -L "$new" ]; do :; done
++	echo "$new" >"$FM_JOB/new"
++	trap 'hold; drop; exit 143' TERM
++	if [ "$op" = move ]; then mv -- "$s" "$new"; else cp -a -- "$s" "$new"; fi || { rc=1; hold; drop; continue; }
++	hold
++	# a file is replaced in one step, a folder has to be deleted before
++	if [ -d "$t" ] || { [ -d "$new" ] && [ ! -L "$new" ]; }; then rm -rf -- "$t"; fi && mv -f -- "$new" "$t" ||
++		{ echo "$t: not replaced, the new one is $new" >&2; rc=1; }
 +done
 +exit $rc
 +`;
@@ -1433,18 +1482,6 @@ index b9e4d6f..b3c137e 100644
 -}
 -#file-manager-container .sort-button:focus {
 -	outline: none;
--}
--#status-bar {
--	margin-top: 10px;
--	padding: 10px;
--	background-color: #f9f9f9;
--	background-color: light-dark(var(--light-bg), var(--dark-bg));
--	border: 1px solid;
--	border-color: light-dark(var(--light-border),var(--dark-border));
--	min-height: 40px;
--	display: flex;
--	align-items: center;
--	justify-content: space-between;
 +/* height of a header the theme keeps fixed at the top of the window */
 +/* height of a fixed or sticky theme header at the top of the window;
 +   skip: our own element, which may itself be sticky there */
@@ -1461,10 +1498,17 @@ index b9e4d6f..b3c137e 100644
 +
 +	return 0;
  }
--#status-info {
--	font-weight: bold;
+-#status-bar {
+-	margin-top: 10px;
+-	padding: 10px;
+-	background-color: #f9f9f9;
+-	background-color: light-dark(var(--light-bg), var(--dark-bg));
+-	border: 1px solid;
+-	border-color: light-dark(var(--light-border),var(--dark-border));
+-	min-height: 40px;
 -	display: flex;
 -	align-items: center;
+-	justify-content: space-between;
 +
 +/* the page background under el, for the parts that float over the list */
 +function pageBackground(el) {
@@ -1475,15 +1519,17 @@ index b9e4d6f..b3c137e 100644
 +	}
 +	return '';
  }
--#status-info span {
--	padding-right: 10px;
+-#status-info {
+-	font-weight: bold;
+-	display: flex;
+-	align-items: center;
 +
 +function insertCss() {
 +	if (!document.getElementById('fm-style'))
 +		document.head.appendChild(E('style', { 'id': 'fm-style' }, [ cssContent ]));
  }
--#status-progress {
--	width: 50%;
+-#status-info span {
+-	padding-right: 10px;
 +
 +/* --- small dialogs ----------------------------------------------------- */
 +
@@ -1529,12 +1575,8 @@ index b9e4d6f..b3c137e 100644
 +		window.setTimeout(() => focus?.focus(), 50);
 +	});
  }
--.cbi-progressbar {
--	width: 100%;
--	background-color: light-dark(var(--light-bg), var(--dark-bg));
--	border-radius: 5px;
--	overflow: hidden;
--	height: 10px;
+-#status-progress {
+-	width: 50%;
 +
 +function promptName(title, label, value, check, okLabel) {
 +	const input = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': value ?? '',
@@ -1564,11 +1606,12 @@ index b9e4d6f..b3c137e 100644
 +
 +	return p.then(ok => ok ? input.value : null);
  }
--.cbi-progressbar div {
--	height: 100%;
+-.cbi-progressbar {
+-	width: 100%;
 -	background-color: light-dark(var(--light-bg), var(--dark-bg));
--	width: 0%;
--	transition: width 0.2s;
+-	border-radius: 5px;
+-	overflow: hidden;
+-	height: 10px;
 +
 +function itemList(names) {
 +	const max = 12;
@@ -1579,9 +1622,11 @@ index b9e4d6f..b3c137e 100644
 +
 +	return E('ul', { 'class': 'fm-dialog-list' }, items);
  }
--.file-manager-header {
--	display: flex;
--	align-items: center;
+-.cbi-progressbar div {
+-	height: 100%;
+-	background-color: light-dark(var(--light-bg), var(--dark-bg));
+-	width: 0%;
+-	transition: width 0.2s;
 +
 +function copyText(text) {
 +	if (navigator.clipboard && window.isSecureContext)
@@ -1594,9 +1639,9 @@ index b9e4d6f..b3c137e 100644
 +	ta.remove();
 +	return ok ? Promise.resolve() : Promise.reject(new Error(_('The browser did not allow copying')));
  }
--.file-manager-header h2 {
--	margin: 0;
--	min-width: fit-content;
+-.file-manager-header {
+-	display: flex;
+-	align-items: center;
 +
 +function copyName(name, taken) {
 +	const dot = name.lastIndexOf('.');
@@ -1609,6 +1654,10 @@ index b9e4d6f..b3c137e 100644
 +
 +	return candidate;
  }
+-.file-manager-header h2 {
+-	margin: 0;
+-	min-width: fit-content;
+-}
 -.file-manager-header input {
 -	margin-left: 10px;
 -	width: 100%;
@@ -2484,7 +2533,8 @@ index b9e4d6f..b3c137e 100644
 +	renderCrumbs() {
 +		const parts = this.path.split('/').filter(Boolean);
 +		const items = [ E('button', { 'type': 'button', 'title': '/', 'click': () => this.navigate('/') }, txt('/')) ];
-+
+ 
+-		// Convert Markdown to HTML
 +		parts.forEach((p, i) => {
 +			const target = '/' + parts.slice(0, i + 1).join('/');
 +			if (i > 0)
@@ -2492,61 +2542,39 @@ index b9e4d6f..b3c137e 100644
 +			items.push(E('button', { 'type': 'button', 'click': () => this.navigate(target) }, txt(p)));
 +		});
  
--		// Convert Markdown to HTML
+-		const helpContentHTML = md.parseMarkdown(md_help.helpContentMarkdown);
 +		dom.content(this.dom.crumbs, items);
 +		this.dom.crumbs.scrollLeft = this.dom.crumbs.scrollWidth;
 +	},
  
--		const helpContentHTML = md.parseMarkdown(md_help.helpContentMarkdown);
 +	entry(name) {
 +		return this.entries.find(e => e.name == name);
 +	},
  
+-		// Get the Help content container
+-		const helpContent = document.getElementById('content-help');
 +	columns() {
 +		return String(config.columns).split(',').filter(c => columnTitles[c]);
 +	},
  
--		// Get the Help content container
--		const helpContent = document.getElementById('content-help');
-+	compare(a, b) {
-+		const f = this.sort.field;
-+		const dir = this.sort.asc ? 1 : -1;
- 
 -		if (helpContent) {
 -			// Insert the converted HTML into the Help container
 -			helpContent.innerHTML = helpContentHTML;
-+		if (config.foldersFirst == '1') {
-+			const da = kind(a) == 'directory', db = kind(b) == 'directory';
-+			if (da != db)
-+				return da ? -1 : 1;
-+		}
++	compare(a, b) {
++		const f = this.sort.field;
++		const dir = this.sort.asc ? 1 : -1;
  
 -			// Initialize resizeable functionality for the Help window
 -			self.initResizeableHelp();
 -		} else {
 -			console.error('Help content container not found.');
 -			pop(null, E('p', _('Failed to render Help content: Container not found.')), 'error');
-+		let r = 0;
-+		switch (f) {
-+		case 'size':
-+			r = (kind(a) == 'directory' ? -1 : a.size) - (kind(b) == 'directory' ? -1 : b.size);
-+			break;
-+		case 'mtime':
-+			r = a.mtime - b.mtime;
-+			break;
-+		case 'permissions':
-+			r = (a.mode & 0o7777) - (b.mode & 0o7777);
-+			break;
-+		case 'owner':
-+			r = this.collator.compare(String(a.user ?? a.uid), String(b.user ?? b.uid));
-+			break;
-+		case 'type':
-+			r = this.collator.compare(fileTypes[a.type] ?? a.type, fileTypes[b.type] ?? b.type);
-+			break;
++		if (config.foldersFirst == '1') {
++			const da = kind(a) == 'directory', db = kind(b) == 'directory';
++			if (da != db)
++				return da ? -1 : 1;
  		}
-+
-+		return (r || this.collator.compare(a.name, b.name)) * dir;
- 	},
+-	},
  
 -	/**
 -	 * Initializes the resizeable functionality for the Help window.
@@ -2574,11 +2602,26 @@ index b9e4d6f..b3c137e 100644
 -			*/
 -		} else {
 -			console.error('Help content container not found for resizing.');
--		}
-+	visibleEntries() {
-+		const q = this.dom.filter.value.trim().toLowerCase();
-+		const list = q ? this.entries.filter(e => e.name.toLowerCase().includes(q)) : this.entries.slice();
-+		return list.sort((a, b) => this.compare(a, b));
++		let r = 0;
++		switch (f) {
++		case 'size':
++			r = (kind(a) == 'directory' ? -1 : a.size) - (kind(b) == 'directory' ? -1 : b.size);
++			break;
++		case 'mtime':
++			r = a.mtime - b.mtime;
++			break;
++		case 'permissions':
++			r = (a.mode & 0o7777) - (b.mode & 0o7777);
++			break;
++		case 'owner':
++			r = this.collator.compare(String(a.user ?? a.uid), String(b.user ?? b.uid));
++			break;
++		case 'type':
++			r = this.collator.compare(fileTypes[a.type] ?? a.type, fileTypes[b.type] ?? b.type);
++			break;
+ 		}
++
++		return (r || this.collator.compare(a.name, b.name)) * dir;
  	},
  
 -	// Handler for the "Go" button click to navigate to a directory
@@ -2601,6 +2644,12 @@ index b9e4d6f..b3c137e 100644
 -			}).catch((err) => {
 -				pop(null, E('p', _('Failed to access the specified path: %s').format(err.message)), 'error');
 -			});
++	visibleEntries() {
++		const q = this.dom.filter.value.trim().toLowerCase();
++		const list = q ? this.entries.filter(e => e.name.toLowerCase().includes(q)) : this.entries.slice();
++		return list.sort((a, b) => this.compare(a, b));
++	},
++
 +	cellText(e, col) {
 +		switch (col) {
 +		case 'size':
@@ -2615,19 +2664,8 @@ index b9e4d6f..b3c137e 100644
 +			return (e.type == 'symlink' && e.target) ? `${fileTypes.symlink} → ${fileTypes[e.target.type] ?? e.target.type}` : (fileTypes[e.type] ?? e.type);
  		}
 +		return '';
- 	},
- 
--	// Handler for dragging files over the drop zone
--	handleDragEnter(event) {
--		event.preventDefault();
--		event.stopPropagation();
--		dragCounter++;
--		const fileListContainer = document.getElementById('file-list-container');
--		const dragOverlay = document.getElementById('drag-overlay');
--		if (fileListContainer && dragOverlay) {
--			fileListContainer.classList.add('drag-over');
--			dragOverlay.style.display = 'flex';
--		}
++	},
++
 +	renderList() {
 +		const d = this.dom;
 +		const cols = this.columns();
@@ -2697,6 +2735,43 @@ index b9e4d6f..b3c137e 100644
 +		this.fitChecks();
  	},
  
+-	// Handler for dragging files over the drop zone
+-	handleDragEnter(event) {
+-		event.preventDefault();
+-		event.stopPropagation();
+-		dragCounter++;
+-		const fileListContainer = document.getElementById('file-list-container');
+-		const dragOverlay = document.getElementById('drag-overlay');
+-		if (fileListContainer && dragOverlay) {
+-			fileListContainer.classList.add('drag-over');
+-			dragOverlay.style.display = 'flex';
++	/* a checkbox much wider than high is a switch of the theme: it does not
++	   fit the selection column, so the column gets a plain checkbox */
++	fitChecks() {
++		const d = this.dom;
++
++		if (this.checksFitted)
++			return;
++
++		if (!d.list.isConnected) {
++			if (!this.checksPending) {
++				this.checksPending = true;
++				window.requestAnimationFrame(() => { this.checksPending = false; if (d.list.isConnected) this.fitChecks(); });
++			}
++			return;
+ 		}
++
++		const cb = d.list.querySelector('.fm-check input');
++
++		if (!cb || !cb.offsetHeight)
++			return;
++
++		this.checksFitted = true;
++
++		if (cb.offsetWidth > cb.offsetHeight * 1.4)
++			d.root.classList.add('fm-plain-check');
+ 	},
+ 
 -	// Handler for when files are over the drop zone
 -	handleDragOver(event) {
 -		event.preventDefault();
@@ -2715,45 +2790,6 @@ index b9e4d6f..b3c137e 100644
 -			if (fileListContainer && dragOverlay) {
 -				fileListContainer.classList.remove('drag-over');
 -				dragOverlay.style.display = 'none';
-+	/* a checkbox much wider than high is a switch of the theme: it does not
-+	   fit the selection column, so the column gets a plain checkbox */
-+	fitChecks() {
-+		const d = this.dom;
-+
-+		if (this.checksFitted)
-+			return;
-+
-+		if (!d.list.isConnected) {
-+			if (!this.checksPending) {
-+				this.checksPending = true;
-+				window.requestAnimationFrame(() => { this.checksPending = false; if (d.list.isConnected) this.fitChecks(); });
- 			}
-+			return;
- 		}
-+
-+		const cb = d.list.querySelector('.fm-check input');
-+
-+		if (!cb || !cb.offsetHeight)
-+			return;
-+
-+		this.checksFitted = true;
-+
-+		if (cb.offsetWidth > cb.offsetHeight * 1.4)
-+			d.root.classList.add('fm-plain-check');
- 	},
- 
--	// Handler for dropping files into the drop zone
--	handleDrop(event) {
--		event.preventDefault();
--		event.stopPropagation();
--		dragCounter = 0; // Reset counter
--		const self = this;
--		const files = event.dataTransfer.files;
--		const fileListContainer = document.getElementById('file-list-container');
--		const dragOverlay = document.getElementById('drag-overlay');
--		if (fileListContainer && dragOverlay) {
--			fileListContainer.classList.remove('drag-over');
--			dragOverlay.style.display = 'none';
 +	renderRow(e, cols) {
 +		const k = kind(e);
 +		const full = joinPath(this.path, e.name);
@@ -2778,7 +2814,7 @@ index b9e4d6f..b3c137e 100644
 +					return;
 +				ev.preventDefault();
 +				this.openEntry(e, ev.altKey ? 'hex' : null, ev.currentTarget);
-+			}
+ 			}
 +		}, [
 +			svgIcon(icon || 'file', `fm-icon ${icon}`),
 +			E('span', { 'class': 'fm-label' }, [
@@ -2878,9 +2914,7 @@ index b9e4d6f..b3c137e 100644
 +				btn('paste', c.op == 'move' ? _('Move here') : _('Paste here'), () => this.paste(), 'cbi-button-positive'),
 +				btn('close', _('Cancel'), () => this.setClipboard(null))
 +			];
- 		}
--		if (files.length > 0) {
--			self.uploadFiles(files);
++		}
 +		else {
 +			list = list ?? this.visibleEntries();
 +			const dirs = list.filter(e => kind(e) == 'directory').length;
@@ -2904,23 +2938,18 @@ index b9e4d6f..b3c137e 100644
 +		this.updateFloat(false);
  	},
  
--	// Handler for uploading a file
--	handleUploadClick(ev) {
+-	// Handler for dropping files into the drop zone
+-	handleDrop(event) {
+-		event.preventDefault();
+-		event.stopPropagation();
+-		dragCounter = 0; // Reset counter
 -		const self = this;
--		const fileInput = document.createElement('input');
--		fileInput.type = 'file';
--		fileInput.multiple = true; // Allow selecting multiple files
--		fileInput.style.display = 'none';
--		document.body.appendChild(fileInput);
--		fileInput.onchange = (event) => {
--			const files = event.target.files;
--			if (!files || files.length === 0) {
--				pop(null, E('p', _('No file selected.')), 'error');
--				return;
--			}
--			self.uploadFiles(files); // Use the shared upload function
--		};
--		fileInput.click();
+-		const files = event.dataTransfer.files;
+-		const fileListContainer = document.getElementById('file-list-container');
+-		const dragOverlay = document.getElementById('drag-overlay');
+-		if (fileListContainer && dragOverlay) {
+-			fileListContainer.classList.remove('drag-over');
+-			dragOverlay.style.display = 'none';
 +	/* with something selected or on the clipboard, the action bar stays in
 +	   view under a fixed theme header while the list scrolls (position:
 +	   sticky does not work where the theme clips overflow of the content) */
@@ -2934,7 +2963,9 @@ index b9e4d6f..b3c137e 100644
 +			const bg = pageBackground(r.parentElement);
 +			if (bg)
 +				r.style.setProperty('--fm-bg', bg);
-+		}
+ 		}
+-		if (files.length > 0) {
+-			self.uploadFiles(files);
 +
 +		const bar = d.actBar, slot = d.actSlot;
 +		const s = slot.getBoundingClientRect();
@@ -2947,21 +2978,8 @@ index b9e4d6f..b3c137e 100644
 +		bar.style.top = float ? `${Math.round(inset)}px` : '';
 +		bar.style.left = float ? `${Math.round(s.left)}px` : '';
 +		bar.style.width = float ? `${Math.round(s.width)}px` : '';
- 	},
- 
--	uploadFiles(files) {
--		const self = this;
--		const directoryPath = currentPath;
--		const statusInfo = document.getElementById('status-info');
--		const statusProgress = document.getElementById('status-progress');
--		const totalFiles = files.length;
--		let uploadedFiles = 0;
--
--		function uploadNextFile(index) {
--			if (index >= totalFiles) {
--				self.loadFileList(currentPath).then(() => {
--					self.initResizeableColumns();
--				});
++	},
++
 +	/* --- clipboard ------------------------------------------------------ */
 +
 +	setClipboard(op, names) {
@@ -2972,15 +2990,27 @@ index b9e4d6f..b3c137e 100644
 +				window.sessionStorage.setItem('luci-filemanager-clipboard', JSON.stringify(this.clip));
 +			else
 +				window.sessionStorage.removeItem('luci-filemanager-clipboard');
-+		}
+ 		}
 +		catch (e) {}
 +
 +		if (this.clip)
 +			this.setSelection([]);
 +		else
 +			this.renderActions();
-+	},
-+
+ 	},
+ 
+-	// Handler for uploading a file
+-	handleUploadClick(ev) {
+-		const self = this;
+-		const fileInput = document.createElement('input');
+-		fileInput.type = 'file';
+-		fileInput.multiple = true; // Allow selecting multiple files
+-		fileInput.style.display = 'none';
+-		document.body.appendChild(fileInput);
+-		fileInput.onchange = (event) => {
+-			const files = event.target.files;
+-			if (!files || files.length === 0) {
+-				pop(null, E('p', _('No file selected.')), 'error');
 +	paste() {
 +		const c = this.clip;
 +		const dest = this.path;
@@ -2998,12 +3028,26 @@ index b9e4d6f..b3c137e 100644
 +				notify(_('A folder cannot be copied or moved into itself: %s').format(joinPath(c.dir, n)), 'error');
  				return;
  			}
+-			self.uploadFiles(files); // Use the shared upload function
+-		};
+-		fileInput.click();
+-	},
 +		}
  
--			const file = files[index];
--			const fullFilePath = joinPath(directoryPath, file.name);
--			if (statusInfo) {
--				statusInfo.textContent = _('Uploading: "%s"...').format(file.name);
+-	uploadFiles(files) {
+-		const self = this;
+-		const directoryPath = currentPath;
+-		const statusInfo = document.getElementById('status-info');
+-		const statusProgress = document.getElementById('status-progress');
+-		const totalFiles = files.length;
+-		let uploadedFiles = 0;
+-
+-		function uploadNextFile(index) {
+-			if (index >= totalFiles) {
+-				self.loadFileList(currentPath).then(() => {
+-					self.initResizeableColumns();
+-				});
+-				return;
 +		const taken = new Set(this.entries.map(e => e.name));
 +		const pairs = [];
 +		const conflicts = [];
@@ -3014,6 +3058,24 @@ index b9e4d6f..b3c137e 100644
 +				t = copyName(n, taken);
 +				taken.add(t);
  			}
++			else if (taken.has(n))
++				conflicts.push(n);
++			pairs.push([ joinPath(c.dir, n), joinPath(dest, t), n ]);
++		}
++
++		return this.askConflicts(conflicts).then((policy) => {
++			if (!policy)
++				return;
+ 
+-			const file = files[index];
+-			const fullFilePath = joinPath(directoryPath, file.name);
+-			if (statusInfo) {
+-				statusInfo.textContent = _('Uploading: "%s"...').format(file.name);
++			const around = (policy == 'replace') ? conflicts.find(n => isInside(c.dir, joinPath(dest, n))) : null;
++			if (around) {
++				notify(_('A folder cannot be replaced by something from inside it: %s').format(joinPath(dest, around)), 'error');
++				return;
+ 			}
 -			if (statusProgress) {
 -				statusProgress.innerHTML = '';
 -				const progressBarContainer = E('div', {
@@ -3023,14 +3085,6 @@ index b9e4d6f..b3c137e 100644
 -					'style': 'width:0%'
 -				})]);
 -				statusProgress.appendChild(progressBarContainer);
-+			else if (taken.has(n))
-+				conflicts.push(n);
-+			pairs.push([ joinPath(c.dir, n), joinPath(dest, t), n ]);
-+		}
-+
-+		return this.askConflicts(conflicts).then((policy) => {
-+			if (!policy)
-+				return;
 +
 +			const args = [];
 +			const moved = [];
@@ -3111,36 +3165,7 @@ index b9e4d6f..b3c137e 100644
 +		else if (k == 'file') {
 +			add(_('Edit'), () => this.openEntry(e, 'text'));
 +			add(_('Open in hex editor'), () => this.openEntry(e, 'hex'));
- 		}
--		uploadNextFile(0);
--	},
--
--	// Handler for creating a directory
--	handleMakeDirectoryClick(ev) {
--		// Logic to create a new directory
--		const self = this;
--		const statusInfo = document.getElementById('status-info');
--		const statusProgress = document.getElementById('status-progress');
--		if (statusInfo && statusProgress) {
--			statusInfo.innerHTML = '';
--			statusProgress.innerHTML = '';
--			const dirNameInput = E('input', {
--				'type': 'text',
--				'placeholder': _('Directory Name'),
--				'style': 'margin-right: 10px;'
--			});
--			const saveButton = E('button', {
--				'class': 'btn',
--				'disabled': true,
--				'click'() {
--					self.createDirectory(dirNameInput.value);
--				}
--			}, _('Save'));
--			dirNameInput.addEventListener('input', () => {
--				if (dirNameInput.value.trim()) {
--					saveButton.disabled = false;
--				} else {
--					saveButton.disabled = true;
++		}
 +
 +		if (k == 'file' || k == 'directory')
 +			add(k == 'directory' ? _('Download as archive') : _('Download'), () => this.downloadNames([ e.name ]));
@@ -3170,11 +3195,7 @@ index b9e4d6f..b3c137e 100644
 +				'click': () => {
 +					this.closeMenu();
 +					it.fn();
- 				}
--			});
--			statusInfo.appendChild(E('span', {}, _('Create Directory: ')));
--			statusInfo.appendChild(dirNameInput);
--			statusProgress.appendChild(saveButton);
++				}
 +			}, txt(it.label)) : E('hr'))
 +		]);
 +
@@ -3212,31 +3233,11 @@ index b9e4d6f..b3c137e 100644
 +
 +			menu.style.left = `${left}px`;
 +			menu.style.top = `${top}px`;
- 		}
++		}
 +
 +		menu.querySelector('button')?.focus();
- 	},
- 
--	// Function to create a directory
--	createDirectory(dirName) {
--		// Execute the 'mkdir' command and update the interface
--		const self = this;
--		const trimmedDirName = dirName.trim();
--		const dirPath = joinPath(currentPath, trimmedDirName);
--		fs.exec('mkdir', [dirPath]).then((res) => {
--			if (res.code !== 0) {
--				return Promise.reject(new Error(res.stderr.trim()));
--			}
--			popTimeout(null, E('p', _('Directory "%s" created successfully.').format(trimmedDirName)), 5000, 'info');
--			self.loadFileList(currentPath).then(() => {
--				self.initResizeableColumns();
--			});
--			const statusInfo = document.getElementById('status-info');
--			const statusProgress = document.getElementById('status-progress');
--			if (statusInfo) statusInfo.textContent = _('No directory selected.');
--			if (statusProgress) statusProgress.innerHTML = '';
--		}).catch((err) => {
--			pop(null, E('p', _('Failed to create directory "%s": %s').format(trimmedDirName, err.message)), 'error');
++	},
++
 +	closeMenu() {
 +		document.querySelectorAll('.fm-menu-backdrop').forEach(n => n.remove());
 +
@@ -3274,7 +3275,23 @@ index b9e4d6f..b3c137e 100644
 +				E('span', { 'class': 'fm-percent' }),
 +				onCancel ? E('button', { 'class': 'btn cbi-button', 'type': 'button', 'click': onCancel }, txt(_('Cancel'))) : ''
 +			]);
-+		}
+ 		}
+-		uploadNextFile(0);
+-	},
+-
+-	// Handler for creating a directory
+-	handleMakeDirectoryClick(ev) {
+-		// Logic to create a new directory
+-		const self = this;
+-		const statusInfo = document.getElementById('status-info');
+-		const statusProgress = document.getElementById('status-progress');
+-		if (statusInfo && statusProgress) {
+-			statusInfo.innerHTML = '';
+-			statusProgress.innerHTML = '';
+-			const dirNameInput = E('input', {
+-				'type': 'text',
+-				'placeholder': _('Directory Name'),
+-				'style': 'margin-right: 10px;'
 +
 +		meter.classList.toggle('busy', frac == null);
 +		meter.firstChild.style.width = (frac == null) ? '' : `${Math.round(frac * 100)}%`;
@@ -3287,22 +3304,9 @@ index b9e4d6f..b3c137e 100644
 +			if (res.code != 0)
 +				throw new Error((res.stderr || res.stdout || '').trim() || _('Command failed with code %d').format(res.code));
 +			return res;
- 		});
- 	},
- 
--	// Handler for creating a file
--	handleCreateFileClick(ev) {
--		// Logic to create a new file
--		const self = this;
--		const statusInfo = document.getElementById('status-info');
--		const statusProgress = document.getElementById('status-progress');
--		if (statusInfo && statusProgress) {
--			statusInfo.innerHTML = '';
--			statusProgress.innerHTML = '';
--			const fileNameInput = E('input', {
--				'type': 'text',
--				'placeholder': _('File Name'),
--				'style': 'margin-right: 10px;'
++		});
++	},
++
 +	/* resolves to true on success; with keep the job directory is returned
 +	   and removed by the caller */
 +	runJob(label, argv, keep) {
@@ -3311,8 +3315,7 @@ index b9e4d6f..b3c137e 100644
 +		let stopPolls = 0;
 +
 +		/* the job is the leader of its own process group */
-+		const signal = sig => L.resolveDefault(fs.exec('/bin/sh',
-+			[ '-c', 'p=$(cat "$1/pid" 2>/dev/null) && kill -"$2" -"$p" 2>/dev/null', 'sh', dir, sig ]), null);
++		const signal = sig => L.resolveDefault(fs.exec('/bin/sh', [ '-c', JOB_STOP, 'sh', dir, sig ]), {}).then(res => res.code);
 +
 +		this.busy = label;
 +		this.setProgress(label, null, () => {
@@ -3321,27 +3324,26 @@ index b9e4d6f..b3c137e 100644
 +				signal('TERM');
 +		});
 +
-+		/* after "cancel" the job gets SIGTERM (again on the first poll: the
++		/* after "cancel" the job gets SIGTERM (again on every poll: the
 +		   cancel may come before the job has written its PID) and SIGKILL
-+		   when it has not ended within about 4 s; the job directory is
-+		   removed only after that */
++		   when it has not ended within about 4 s, but neither while it
++		   finishes something; the job directory is removed only after that.
++		   A job that has ended meanwhile may have left its exit code */
++		const result = () => L.resolveDefault(fs.read(`${dir}/rc`), null);
 +		const poll = () => new Promise(r => window.setTimeout(r, 700))
-+			.then(() => L.resolveDefault(fs.read(`${dir}/rc`), null))
++			.then(result)
 +			.then((rc) => {
 +				if (rc != null || !cancelled)
 +					return (rc != null) ? rc : poll();
-+				stopPolls++;
-+				if (stopPolls == 1)
-+					return signal('TERM').then(poll);
-+				if (stopPolls > 5)
-+					return signal('KILL').then(() => null);
-+				return poll();
++				const last = (++stopPolls > 5);
++				return signal(last ? 'KILL' : 'TERM').then(code =>
++					(code == 3 || (code != 1 && !last)) ? poll() : result());
  			});
--			const createButton = E('button', {
+-			const saveButton = E('button', {
 -				'class': 'btn',
 -				'disabled': true,
 -				'click'() {
--					self.createFile(fileNameInput.value);
+-					self.createDirectory(dirNameInput.value);
 +
 +		return this.exec('/bin/sh', [ '-c', JOB_START, 'sh', JOB_BASE, ...argv ]).then((res) => {
 +			dir = res.stdout.trim();
@@ -3349,36 +3351,39 @@ index b9e4d6f..b3c137e 100644
 +				throw new Error(_('The operation could not be started.'));
 +			return poll();
 +		}).then((rc) => {
-+			if (cancelled) {
-+				notify(_('Cancelled.'), 'warning');
-+				return false;
-+			}
-+
 +			return L.resolveDefault(fs.read(`${dir}/err`), '').then((err) => {
 +				const code = parseInt(rc, 10);
 +				err = String(err).trim();
++
++				/* the job may have finished in spite of "cancel"; what it has
++				   reported can be the place of an item (see drop) */
++				if (cancelled && (keep || code != 0)) {
++					err = err.replace(/^(Terminated|Killed)$/mg, '').trim();
++					notify(`${_('Cancelled.')} ${err.substring(0, 2000)}`, 'warning');
++					return false;
+ 				}
+-			}, _('Save'));
+-			dirNameInput.addEventListener('input', () => {
+-				if (dirNameInput.value.trim()) {
+-					saveButton.disabled = false;
+-				} else {
+-					saveButton.disabled = true;
 +
 +				if (code == 28 && err.startsWith('NOSPACE')) {
 +					const [ , need, avail ] = err.split(' ');
 +					err = _('Not enough free space in /tmp: about %s needed, %s free.').format(formatSize(need * 1024), formatSize(avail * 1024));
  				}
--			}, _('Create'));
--			fileNameInput.addEventListener('input', () => {
--				if (fileNameInput.value.trim()) {
--					createButton.disabled = false;
--				} else {
--					createButton.disabled = true;
 +
 +				if (code != 0) {
 +					notify(`${label.replace(/…$/, '')}: ${err.substring(0, 2000) || _('Command failed with code %d').format(code)}`, 'error');
 +					return false;
- 				}
++				}
 +
 +				return keep ? dir : true;
  			});
--			statusInfo.appendChild(E('span', {}, _('Create File: ')));
--			statusInfo.appendChild(fileNameInput);
--			statusProgress.appendChild(createButton);
+-			statusInfo.appendChild(E('span', {}, _('Create Directory: ')));
+-			statusInfo.appendChild(dirNameInput);
+-			statusProgress.appendChild(saveButton);
 -		}
 +		}).catch((err) => {
 +			notify(`${label.replace(/…$/, '')}: ${errMsg(err)}`, 'error');
@@ -3391,17 +3396,17 @@ index b9e4d6f..b3c137e 100644
 +		});
  	},
  
--	// Function to create a file
--	createFile(fileName) {
--		// Execute the 'touch' command and update the interface
+-	// Function to create a directory
+-	createDirectory(dirName) {
+-		// Execute the 'mkdir' command and update the interface
 -		const self = this;
--		const trimmedFileName = fileName.trim();
--		const filePath = joinPath(currentPath, trimmedFileName);
--		fs.exec('touch', [filePath]).then((res) => {
+-		const trimmedDirName = dirName.trim();
+-		const dirPath = joinPath(currentPath, trimmedDirName);
+-		fs.exec('mkdir', [dirPath]).then((res) => {
 -			if (res.code !== 0) {
 -				return Promise.reject(new Error(res.stderr.trim()));
 -			}
--			popTimeout(null, E('p', _('File "%s" created successfully.').format(trimmedFileName)), 5000, 'info');
+-			popTimeout(null, E('p', _('Directory "%s" created successfully.').format(trimmedDirName)), 5000, 'info');
 -			self.loadFileList(currentPath).then(() => {
 -				self.initResizeableColumns();
 +	/* --- create, rename, delete, duplicate ------------------------------ */
@@ -3440,41 +3445,41 @@ index b9e4d6f..b3c137e 100644
  			});
 -			const statusInfo = document.getElementById('status-info');
 -			const statusProgress = document.getElementById('status-progress');
--			if (statusInfo) statusInfo.textContent = _('No file selected.');
+-			if (statusInfo) statusInfo.textContent = _('No directory selected.');
 -			if (statusProgress) statusProgress.innerHTML = '';
 -		}).catch((err) => {
--			pop(null, E('p', _('Failed to create file "%s": %s').format(trimmedFileName, err.message)), 'error');
+-			pop(null, E('p', _('Failed to create directory "%s": %s').format(trimmedDirName, err.message)), 'error');
  		});
  	},
  
--	// Handler for checkbox state change on a file
--	handleCheckboxChange(ev) {
--		const cb = ev.target;
--		const filePath = cb.dataset.filePath;
+-	// Handler for creating a file
+-	handleCreateFileClick(ev) {
+-		// Logic to create a new file
+-		const self = this;
+-		const statusInfo = document.getElementById('status-info');
+-		const statusProgress = document.getElementById('status-progress');
+-		if (statusInfo && statusProgress) {
+-			statusInfo.innerHTML = '';
+-			statusProgress.innerHTML = '';
+-			const fileNameInput = E('input', {
+-				'type': 'text',
+-				'placeholder': _('File Name'),
+-				'style': 'margin-right: 10px;'
 +	/* the open file, or a folder above it, was renamed or moved from "from"
 +	   to "to": the editor follows it (its path and, when that is inside
 +	   too, the real path behind a link), so that saving goes to the file */
 +	editorMoved(from, to) {
 +		const ed = this.ed;
 +		const move = p => isInside(p, from) ? to + p.substring(from.length) : p;
- 
--		cb.checked
--			? selectedItems.add(filePath)
--			: selectedItems.delete(filePath);
++
 +		if (!ed || !(isInside(ed.path, from) || isInside(ed.real, from)))
 +			return;
- 
--		this.updateDeleteSelectedButton();
--		this.updateSelectAllCheckbox();
++
 +		ed.path = move(ed.path);
 +		ed.real = move(ed.real);
 +		this.renderEditorHead();
- 	},
- 
--	// Update the "Delete Selected" button
--	updateDeleteSelectedButton() {
--		const btn = document.getElementById('delete-selected-button');
--		if (!btn) return;
++	},
++
 +	renameEntry(e) {
 +		if (!e || this.isBusy())
 +			return;
@@ -3485,8 +3490,7 @@ index b9e4d6f..b3c137e 100644
 +
 +			const from = joinPath(this.path, e.name);
 +			const to = joinPath(this.path, name);
- 
--		btn.style.display = selectedItems.size > 0 ? '' : 'none';
++
 +			return L.resolveDefault(fs.stat(to), null).then((st) => {
 +				if (st)
 +					throw new Error(_('An item with this name already exists.'));
@@ -3497,14 +3501,23 @@ index b9e4d6f..b3c137e 100644
 +				return this.refresh();
 +			}).catch((err) => {
 +				notify(_('Failed to rename "%s": %s').format(e.name, errMsg(err)), 'error');
-+			});
+ 			});
+-			const createButton = E('button', {
+-				'class': 'btn',
+-				'disabled': true,
+-				'click'() {
+-					self.createFile(fileNameInput.value);
+-				}
+-			}, _('Create'));
+-			fileNameInput.addEventListener('input', () => {
+-				if (fileNameInput.value.trim()) {
+-					createButton.disabled = false;
+-				} else {
+-					createButton.disabled = true;
+-				}
 +		});
- 	},
- 
--	// Update the "Select All" checkbox state
--	updateSelectAllCheckbox() {
--		const selectAll = document.getElementById('select-all-checkbox');
--		if (!selectAll) return;
++	},
++
 +	deleteNames(names) {
 +		if (!names.length || this.isBusy())
 +			return;
@@ -3544,36 +3557,47 @@ index b9e4d6f..b3c137e 100644
 +				for (const e of entries)
 +					this.selected.delete(e.name);
 +				return this.refresh();
-+			});
+ 			});
+-			statusInfo.appendChild(E('span', {}, _('Create File: ')));
+-			statusInfo.appendChild(fileNameInput);
+-			statusProgress.appendChild(createButton);
+-		}
 +		});
 +	},
- 
--		const checkboxes = [...document.querySelectorAll('.select-checkbox')];
--		if (checkboxes.length === 0) {
--			selectAll.checked = false;
--			selectAll.indeterminate = false;
++
 +	duplicate(e) {
 +		if (this.isBusy())
- 			return;
--		}
- 
--		const total = checkboxes.length;
--		const checked = checkboxes.filter(cb => cb.checked).length;
++			return;
++
 +		const name = copyName(e.name, new Set(this.entries.map(x => x.name)));
- 
--		selectAll.checked = checked === total;
--		selectAll.indeterminate = checked > 0 && checked < total;
++
 +		return this.runJob(_('Copying…'), [ '/bin/sh', '-c', JOB_TRANSFER, 'sh', 'copy', '0', joinPath(this.path, e.name), joinPath(this.path, name) ])
 +			.then(ok => ok && notify(_('Created "%s".').format(name)))
 +			.then(() => this.refresh());
  	},
  
--	// Handler for the "Select All" checkbox change
--	handleSelectAllChange(ev) {
--		const checked = ev.target.checked;
--		const checkboxes = [...document.querySelectorAll('.select-checkbox')];
--
--		selectedItems.clear();
+-	// Function to create a file
+-	createFile(fileName) {
+-		// Execute the 'touch' command and update the interface
+-		const self = this;
+-		const trimmedFileName = fileName.trim();
+-		const filePath = joinPath(currentPath, trimmedFileName);
+-		fs.exec('touch', [filePath]).then((res) => {
+-			if (res.code !== 0) {
+-				return Promise.reject(new Error(res.stderr.trim()));
+-			}
+-			popTimeout(null, E('p', _('File "%s" created successfully.').format(trimmedFileName)), 5000, 'info');
+-			self.loadFileList(currentPath).then(() => {
+-				self.initResizeableColumns();
+-			});
+-			const statusInfo = document.getElementById('status-info');
+-			const statusProgress = document.getElementById('status-progress');
+-			if (statusInfo) statusInfo.textContent = _('No file selected.');
+-			if (statusProgress) statusProgress.innerHTML = '';
+-		}).catch((err) => {
+-			pop(null, E('p', _('Failed to create file "%s": %s').format(trimmedFileName, err.message)), 'error');
+-		});
+-	},
 +	/* --- properties --------------------------------------------------- */
 +
 +	showProperties(e) {
@@ -3617,10 +3641,7 @@ index b9e4d6f..b3c137e 100644
 +		const grid = E('div', { 'class': 'fm-perm-grid' }, [
 +			E('span'), E('strong', {}, txt(_('Read'))), E('strong', {}, txt(_('Write'))), E('strong', {}, txt(_('Execute')))
 +		]);
- 
--		checkboxes.forEach(cb => {
--			cb.checked = checked;
--			if (checked) selectedItems.add(cb.dataset.filePath);
++
 +		[ [ _('Owner'), 6 ], [ _('Group'), 3 ], [ _('Others'), 0 ] ].forEach(([ label, shift ]) => {
 +			grid.appendChild(E('span', {}, txt(label)));
 +			for (const bit of [ 4, 2, 1 ]) {
@@ -3635,48 +3656,14 @@ index b9e4d6f..b3c137e 100644
 +				boxes.push(cb);
 +				grid.appendChild(E('label', {}, [ cb ]));
 +			}
- 		});
- 
--		this.updateDeleteSelectedButton();
--		this.updateSelectAllCheckbox();
--	},
--
--	// Handler for deleting selected items
--	handleDeleteSelected() {
--		// Delete selected files and directories
--		const self = this;
--		if (selectedItems.size === 0) {
--			return;
--		}
--		if (!confirm(_('Are you sure you want to delete the selected files and directories?'))) {
--			return;
--		}
--		const promises = [];
--		selectedItems.forEach((filePath) => {
--			promises.push(fs.remove(filePath).catch((err) => {
--				pop(null, E('p', _('Failed to delete %s: %s').format(filePath, err.message)), 'error');
--			}));
--		});
--		Promise.all(promises).then(() => {
--			popTimeout(null, E('p', _('Selected files and directories deleted successfully.')), 5000, 'info');
--			selectedItems.clear();
--			self.updateDeleteSelectedButton();
--			self.loadFileList(currentPath).then(() => {
--				self.initResizeableColumns();
--			});
--		}).catch((err) => {
--			pop(null, E('p', _('Failed to delete selected files and directories: %s').format(err.message)), 'error');
++		});
++
 +		octal.addEventListener('input', () => {
 +			const m = parseInt(octal.value, 8);
 +			if (/^[0-7]{3,4}$/.test(octal.value))
 +				boxes.forEach(cb => cb.checked = !!(m & +cb.dataset.bit));
- 		});
--	},
- 
--	// Function to load the file list
--	loadFileList(path) {
--		const self = this;
--		selectedItems.clear();
++		});
++
 +		const ownerIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': owner, 'autocapitalize': 'off', 'spellcheck': 'false' });
 +		const groupIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': group, 'autocapitalize': 'off', 'spellcheck': 'false' });
 +		const recursive = E('input', { 'type': 'checkbox' });
@@ -3704,52 +3691,212 @@ index b9e4d6f..b3c137e 100644
 +		]).then((ok) => {
 +			if (!ok)
 +				return;
++
++			const newMode = parseInt(octal.value, 8);
++			const rec = isDir && recursive.checked;
++			const cmds = [];
++
++			if (newMode != mode || rec)
++				cmds.push([ 'chmod', ...(rec ? [ '-R' ] : []), octal.value.padStart(3, '0'), '--', path ]);
++			if (ownerIn.value != owner || groupIn.value != group || rec)
++				cmds.push([ 'chown', ...(rec ? [ '-R' ] : []), `${ownerIn.value}:${groupIn.value}`, '--', path ]);
+ 
+-	// Handler for checkbox state change on a file
+-	handleCheckboxChange(ev) {
+-		const cb = ev.target;
+-		const filePath = cb.dataset.filePath;
++			if (!cmds.length || this.isBusy())
++				return;
+ 
+-		cb.checked
+-			? selectedItems.add(filePath)
+-			: selectedItems.delete(filePath);
++			if (rec)
++				return this.runJob(_('Changing permissions…'), [ '/bin/sh', '-c', '"$@"', 'sh', ...cmds[0] ])
++					.then(ok => (ok && cmds[1]) ? this.runJob(_('Changing owner…'), [ '/bin/sh', '-c', '"$@"', 'sh', ...cmds[1] ]) : ok)
++					.then(() => this.refresh());
+ 
+-		this.updateDeleteSelectedButton();
+-		this.updateSelectAllCheckbox();
++			return cmds.reduce((p, c) => p.then(() => this.exec(c[0], c.slice(1))), Promise.resolve())
++				.then(() => notify(_('Changes applied.')))
++				.catch(err => notify(_('Failed to change "%s": %s').format(e.name, errMsg(err)), 'error'))
++				.then(() => this.refresh());
++		});
+ 	},
+ 
+-	// Update the "Delete Selected" button
+-	updateDeleteSelectedButton() {
+-		const btn = document.getElementById('delete-selected-button');
+-		if (!btn) return;
++	/* --- download ----------------------------------------------------- */
+ 
+-		btn.style.display = selectedItems.size > 0 ? '' : 'none';
+-	},
++	downloadNames(names) {
++		const entries = names.map(n => this.entry(n)).filter(Boolean);
++		const usable = entries.filter(e => kind(e) == 'file' || kind(e) == 'directory');
+ 
+-	// Update the "Select All" checkbox state
+-	updateSelectAllCheckbox() {
+-		const selectAll = document.getElementById('select-all-checkbox');
+-		if (!selectAll) return;
++		if (usable.length < entries.length)
++			notify(_('Special files and broken links are not downloaded.'), 'warning');
+ 
+-		const checkboxes = [...document.querySelectorAll('.select-checkbox')];
+-		if (checkboxes.length === 0) {
+-			selectAll.checked = false;
+-			selectAll.indeterminate = false;
++		if (!usable.length || this.isBusy())
+ 			return;
+-		}
+ 
+-		const total = checkboxes.length;
+-		const checked = checkboxes.filter(cb => cb.checked).length;
++		const e = usable[0];
+ 
+-		selectAll.checked = checked === total;
+-		selectAll.indeterminate = checked > 0 && checked < total;
+-	},
++		if (usable.length == 1 && kind(e) == 'file')
++			return this.downloadFile(joinPath(this.path, e.name), e.name, (e.type == 'symlink') ? e.target.size : e.size);
+ 
+-	// Handler for the "Select All" checkbox change
+-	handleSelectAllChange(ev) {
+-		const checked = ev.target.checked;
+-		const checkboxes = [...document.querySelectorAll('.select-checkbox')];
++		const archive = `${usable.length == 1 ? e.name : (baseName(this.path) || 'root')}.tar.gz`;
++		const items = usable.map(x => `./${x.name}`);
+ 
+-		selectedItems.clear();
++		/* a single link to a folder: with "/." tar packs the folder, not the link */
++		if (usable.length == 1 && e.type == 'symlink')
++			items[0] += '/.';
+ 
+-		checkboxes.forEach(cb => {
+-			cb.checked = checked;
+-			if (checked) selectedItems.add(cb.dataset.filePath);
+-		});
++		return this.runJob(_('Packing into an archive…'), [ '/bin/sh', '-c', JOB_ARCHIVE, 'sh', this.path, ...items ], true).then((dir) => {
++			if (!dir)
++				return;
+ 
+-		this.updateDeleteSelectedButton();
+-		this.updateSelectAllCheckbox();
++			const path = `${dir}/archive.tar.gz`;
++			return fs.stat(path)
++				.then(st => this.downloadFile(path, archive, st.size, true))
++				.finally(() => window.setTimeout(() => L.resolveDefault(fs.remove(dir)), 30000));
++		});
+ 	},
+ 
+-	// Handler for deleting selected items
+-	handleDeleteSelected() {
+-		// Delete selected files and directories
+-		const self = this;
+-		if (selectedItems.size === 0) {
+-			return;
+-		}
+-		if (!confirm(_('Are you sure you want to delete the selected files and directories?'))) {
+-			return;
++	downloadFile(path, name, size, quiet) {
++		if (size > BLOB_LIMIT) {
++			const saved = browserDownload(path, name);
++			notify(saved == name ? _('The browser downloads "%s".').format(name)
++				: _('The browser downloads "%s" as "%s" (the router does not allow other characters in this case).').format(name, saved));
++			return Promise.resolve();
+ 		}
+-		const promises = [];
+-		selectedItems.forEach((filePath) => {
+-			promises.push(fs.remove(filePath).catch((err) => {
+-				pop(null, E('p', _('Failed to delete %s: %s').format(filePath, err.message)), 'error');
+-			}));
+-		});
+-		Promise.all(promises).then(() => {
+-			popTimeout(null, E('p', _('Selected files and directories deleted successfully.')), 5000, 'info');
+-			selectedItems.clear();
+-			self.updateDeleteSelectedButton();
+-			self.loadFileList(currentPath).then(() => {
+-				self.initResizeableColumns();
+-			});
++
++		let xhr = null;
++		const label = _('Downloading "%s"…').format(name);
++
++		this.busy = label;
++		this.setProgress(label, size ? 0 : null, () => xhr?.abort());
++
++		return downloadBlob(path, {
++			onStart: x => xhr = x,
++			onProgress: (loaded, total) => this.setProgress(label, (total || size) ? Math.min(1, loaded / (total || size)) : null)
++		}).then((blob) => {
++			saveBlobAs(blob, name);
+ 		}).catch((err) => {
+-			pop(null, E('p', _('Failed to delete selected files and directories: %s').format(err.message)), 'error');
++			if (!err.cancelled)
++				notify(_('Failed to download "%s": %s').format(name, errMsg(err)), 'error');
++		}).finally(() => {
++			this.busy = null;
++			this.setProgress(null);
+ 		});
+ 	},
+ 
+-	// Function to load the file list
+-	loadFileList(path) {
+-		const self = this;
+-		selectedItems.clear();
++	/* --- upload ------------------------------------------------------- */
  
 -		return getFileList(path).then(files => {
 -			// 1. Get column order dynamically from table header
 -			const columns = Array.from(
 -				document.querySelectorAll('#file-table thead th[data-field]')
 -			).map(th => th.getAttribute('data-field'));
-+			const newMode = parseInt(octal.value, 8);
-+			const rec = isDir && recursive.checked;
-+			const cmds = [];
++	pickUpload() {
++		if (this.isBusy())
++			return;
  
-+			if (newMode != mode || rec)
-+				cmds.push([ 'chmod', ...(rec ? [ '-R' ] : []), octal.value.padStart(3, '0'), '--', path ]);
-+			if (ownerIn.value != owner || groupIn.value != group || rec)
-+				cmds.push([ 'chown', ...(rec ? [ '-R' ] : []), `${ownerIn.value}:${groupIn.value}`, '--', path ]);
++		const input = E('input', { 'type': 'file', 'multiple': '', 'style': 'display:none' });
  
 -			const fileList = document.getElementById('file-list');
 -			if (!fileList) {
 -				pop(null, E('p', _('Failed to display the file list.')), 'error');
-+			if (!cmds.length || this.isBusy())
- 				return;
+-				return;
 -			}
++		input.addEventListener('change', () => {
++			const files = [ ...input.files ];
++			input.remove();
++			this.uploadFiles(files);
++		});
++		document.body.appendChild(input);
++		input.click();
++	},
  
 -			fileList.innerHTML = '';
 -			files.sort(self.compareFiles.bind(self));
-+			if (rec)
-+				return this.runJob(_('Changing permissions…'), [ '/bin/sh', '-c', '"$@"', 'sh', ...cmds[0] ])
-+					.then(ok => (ok && cmds[1]) ? this.runJob(_('Changing owner…'), [ '/bin/sh', '-c', '"$@"', 'sh', ...cmds[1] ]) : ok)
-+					.then(() => this.refresh());
++	onDrag(ev, delta) {
++		if (!ev.dataTransfer || ![ ...ev.dataTransfer.types ].includes('Files'))
++			return;
  
 -			//
 -			// Add ".." parent row
 -			//
 -			if (path !== '/') {
 -				const parentPath = path.substring(0, path.lastIndexOf('/')) || '/';
-+			return cmds.reduce((p, c) => p.then(() => this.exec(c[0], c.slice(1))), Promise.resolve())
-+				.then(() => notify(_('Changes applied.')))
-+				.catch(err => notify(_('Failed to change "%s": %s').format(e.name, errMsg(err)), 'error'))
-+				.then(() => this.refresh());
-+		});
++		ev.preventDefault();
++		this.dragDepth = Math.max(0, this.dragDepth + delta);
++		ev.dataTransfer.dropEffect = 'copy';
++		this.dom.list.classList.toggle('dragover', this.dragDepth > 0 || delta == 0);
 +	},
  
 -				const tr = E('tr', {
 -					'data-file-path': parentPath,
 -					'data-file-type': 'directory'
 -				});
-+	/* --- download ----------------------------------------------------- */
++	onDrop(ev) {
++		if (!ev.dataTransfer)
++			return;
  
 -				// Create cells for *every* column
 -				for (const col of columns) {
@@ -3767,14 +3914,29 @@ index b9e4d6f..b3c137e 100644
 -						tr.appendChild(E('td')); // empty cell
 -					}
 -				}
-+	downloadNames(names) {
-+		const entries = names.map(n => this.entry(n)).filter(Boolean);
-+		const usable = entries.filter(e => kind(e) == 'file' || kind(e) == 'directory');
++		ev.preventDefault();
++		this.dragDepth = 0;
++		this.dom.list.classList.remove('dragover');
  
 -				fileList.appendChild(tr);
--			}
-+		if (usable.length < entries.length)
-+			notify(_('Special files and broken links are not downloaded.'), 'warning');
++		const files = [];
++		let folders = 0;
++
++		if (ev.dataTransfer.items?.length) {
++			for (const it of ev.dataTransfer.items) {
++				if (it.kind != 'file')
++					continue;
++				if (it.webkitGetAsEntry?.()?.isDirectory) {
++					folders++;
++					continue;
++				}
++				const f = it.getAsFile();
++				if (f)
++					files.push(f);
+ 			}
++		}
++		else
++			files.push(...ev.dataTransfer.files);
  
 -			//
 -			// 2. For each file, create row dynamically
@@ -3790,8 +3952,8 @@ index b9e4d6f..b3c137e 100644
 -					'data-group': file?.group || file.gid,
 -					'data-size': file.size
 -				});
-+		if (!usable.length || this.isBusy())
-+			return;
++		if (folders)
++			notify(_('Folders cannot be uploaded, only files.'), 'warning');
  
 -				//
 -				// Prebuild common reusable items
@@ -3844,7 +4006,8 @@ index b9e4d6f..b3c137e 100644
 -						click: () => self.handleDownloadFile(fullPath)
 -					}, '⬇️'));
 -				}
-+		const e = usable[0];
++		this.uploadFiles(files);
++	},
  
 -				//
 -				// 3. Build `<td>` dynamically based on column definitions
@@ -3896,63 +4059,44 @@ index b9e4d6f..b3c137e 100644
 -
 -					tr.appendChild(td);
 -				}
-+		if (usable.length == 1 && kind(e) == 'file')
-+			return this.downloadFile(joinPath(this.path, e.name), e.name, (e.type == 'symlink') ? e.target.size : e.size);
++	uploadFiles(files) {
++		if (!files.length || this.isBusy())
++			return;
  
 -				fileList.appendChild(tr);
 -			}
-+		const archive = `${usable.length == 1 ? e.name : (baseName(this.path) || 'root')}.tar.gz`;
++		const dir = this.path;
++		const existing = new Map(this.entries.map(e => [ e.name, e ]));
++		const onDirs = files.filter(f => existing.get(f.name)?.type == 'directory').map(f => f.name);
++		const conflicts = files.filter(f => existing.has(f.name) && !onDirs.includes(f.name)).map(f => f.name);
  
 -			//
 -			// housekeeping
 -			//
 -			const statusInfo = document.getElementById('status-info');
 -			const statusProgress = document.getElementById('status-progress');
-+		return this.runJob(_('Packing into an archive…'), [ '/bin/sh', '-c', JOB_ARCHIVE, 'sh', this.path, ...usable.map(x => `./${x.name}`) ], true).then((dir) => {
-+			if (!dir)
-+				return;
++		if (onDirs.length)
++			notify(_('Not uploaded, a folder with this name exists: %s').format(onDirs.join(', ')), 'error');
  
 -			if (statusInfo) statusInfo.textContent = _('No file selected.');
 -			if (statusProgress) statusProgress.innerHTML = '';
-+			const path = `${dir}/archive.tar.gz`;
-+			return fs.stat(path)
-+				.then(st => this.downloadFile(path, archive, st.size, true))
-+				.finally(() => window.setTimeout(() => L.resolveDefault(fs.remove(dir)), 30000));
-+		});
-+	},
++		return this.askConflicts(conflicts).then((policy) => {
++			if (!policy)
++				return;
  
 -			self.setInitialColumnWidths();
 -			self.updateSelectAllCheckbox();
 -			self.updateDeleteSelectedButton();
-+	downloadFile(path, name, size, quiet) {
-+		if (size > BLOB_LIMIT) {
-+			const saved = browserDownload(path, name);
-+			notify(saved == name ? _('The browser downloads "%s".').format(name)
-+				: _('The browser downloads "%s" as "%s" (the router does not allow other characters in this case).').format(name, saved));
- 			return Promise.resolve();
-+		}
-+
-+		let xhr = null;
-+		const label = _('Downloading "%s"…').format(name);
-+
-+		this.busy = label;
-+		this.setProgress(label, size ? 0 : null, () => xhr?.abort());
-+
-+		return downloadBlob(path, {
-+			onStart: x => xhr = x,
-+			onProgress: (loaded, total) => this.setProgress(label, (total || size) ? Math.min(1, loaded / (total || size)) : null)
-+		}).then((blob) => {
-+			saveBlobAs(blob, name);
- 		}).catch((err) => {
+-			return Promise.resolve();
+-		}).catch((err) => {
 -			pop(null, E('p', _('Failed to load file list: %s').format(err.message)), 'error');
 -			return Promise.reject(err);
-+			if (!err.cancelled)
-+				notify(_('Failed to download "%s": %s').format(name, errMsg(err)), 'error');
-+		}).finally(() => {
-+			this.busy = null;
-+			this.setProgress(null);
- 		});
- 	},
+-		});
+-	},
++			const queue = files.filter(f => !onDirs.includes(f.name) && !(policy == 'skip' && conflicts.includes(f.name)));
++			const total = queue.reduce((s, f) => s + f.size, 0) || 1;
++			const failed = [];
++			let done = 0, xhr = null, cancelled = false, ok = 0;
  
 -	// Function to format file size
 -	getFormattedSize(size) {
@@ -3960,7 +4104,8 @@ index b9e4d6f..b3c137e 100644
 -		const units = [' ', 'K', 'M', 'G', 'T'];
 -		let index = 0;
 -		let value = size;
-+	/* --- upload ------------------------------------------------------- */
++			if (!queue.length)
++				return;
  
 -		if (size > 0) {
 -			// Keep dividing until below 1024 or no more units
@@ -3969,26 +4114,23 @@ index b9e4d6f..b3c137e 100644
 -				index++;
 -			}
 -		}
-+	pickUpload() {
-+		if (this.isBusy())
-+			return;
++			this.busy = _('Uploading…');
  
 -		// Format to 2 decimals, always 6 chars wide
 -		const num = value.toFixed(2).padStart(6, ' ');
-+		const input = E('input', { 'type': 'file', 'multiple': '', 'style': 'display:none' });
++			const next = (i) => {
++				if (i >= queue.length || cancelled)
++					return Promise.resolve();
  
 -		return {
 -			number: num,
 -			unit: ' ' + units[index] + 'B'
 -		};
-+		input.addEventListener('change', () => {
-+			const files = [ ...input.files ];
-+			input.remove();
-+			this.uploadFiles(files);
-+		});
-+		document.body.appendChild(input);
-+		input.click();
- 	},
+-	},
++				const f = queue[i];
++				const path = joinPath(dir, f.name);
++				const label = (queue.length > 1) ? _('Uploading "%s" (%d of %d)…').format(f.name, i + 1, queue.length) : _('Uploading "%s"…').format(f.name);
++				let old = null;
  
 -	// Function to sort files
 -	sortBy(field) {
@@ -4015,24 +4157,15 @@ index b9e4d6f..b3c137e 100644
 -		if (aValue < bValue) return -1 * order;
 -		if (aValue > bValue) return 1 * order;
 -		return 0;
-+	onDrag(ev, delta) {
-+		if (!ev.dataTransfer || ![ ...ev.dataTransfer.types ].includes('Files'))
-+			return;
-+
-+		ev.preventDefault();
-+		this.dragDepth = Math.max(0, this.dragDepth + delta);
-+		ev.dataTransfer.dropEffect = 'copy';
-+		this.dom.list.classList.toggle('dragover', this.dragDepth > 0 || delta == 0);
- 	},
+-	},
++				this.setProgress(label, done / total, () => { cancelled = true; xhr?.abort(); });
  
 -	// Set initial column widths in the table
 -	setInitialColumnWidths() {
 -		// Apply column width settings to the file table
 -		const table = document.getElementById('file-table');
 -		if (!table) {
-+	onDrop(ev) {
-+		if (!ev.dataTransfer)
- 			return;
+-			return;
 -		}
 -		const headers = table.querySelectorAll('th');
 -		headers.forEach((header, index) => {
@@ -4052,10 +4185,45 @@ index b9e4d6f..b3c137e 100644
 -						cell.style.minWidth = minWidth + 'px';
 -						cell.style.maxWidth = maxWidth + 'px';
 -					}
--				});
++				/* a replaced file keeps its permissions and owner as they are now */
++				return (existing.has(f.name) ? L.resolveDefault(fs.stat(path), null) : Promise.resolve(null)).then((st) => {
++					old = (st?.type == 'file') ? st : null;
++					if (cancelled)
++						throw Object.assign(new Error(_('Cancelled')), { cancelled: true });
++					return uploadBlob(path, f, old ? (old.mode & 0o7777) : 0o644, {
++						onStart: x => xhr = x,
++						onUploadProgress: loaded => this.setProgress(label, (done + loaded) / total)
++					});
++				}).then(() => {
++					if (old && (old.uid || old.gid))
++						return this.exec('chown', [ `${old.uid}:${old.gid}`, '--', path ]);
++				}).then(() => {
++					ok++;
++				}).catch((err) => {
++					if (!err.cancelled)
++						failed.push(`${f.name}: ${errMsg(err)}`);
++				}).then(() => {
++					done += f.size;
++					return next(i + 1);
+ 				});
 -			}
--		});
--	},
++			};
++
++			return next(0).then(() => {
++				if (failed.length)
++					notify(_('Upload failed:') + ' ' + failed.join('; '), 'error');
++				else if (cancelled)
++					notify(_('Cancelled.'), 'warning');
++				else
++					notify(N_(ok, 'Uploaded %d file.', 'Uploaded %d files.').format(ok));
++			}).finally(() => {
++				this.busy = null;
++				this.setProgress(null);
++				if (this.path == dir)
++					this.refresh();
++			});
+ 		});
+ 	},
  
 -	// Handler for clicking on a directory
 -	handleDirectoryClick(newPath) {
@@ -4070,9 +4238,7 @@ index b9e4d6f..b3c137e 100644
 -			self.initResizeableColumns();
 -		});
 -	},
-+		ev.preventDefault();
-+		this.dragDepth = 0;
-+		this.dom.list.classList.remove('dragover');
++	/* --- editor ------------------------------------------------------- */
  
 -	/**
 -	 * Determines whether a given Uint8Array represents UTF-8 text data.
@@ -4117,33 +4283,27 @@ index b9e4d6f..b3c137e 100644
 -					(uint8Array[i + 3] & 0xC0) !== 0x80
 -				) {
 -					return false;
-+		const files = [];
-+		let folders = 0;
-+
-+		if (ev.dataTransfer.items?.length) {
-+			for (const it of ev.dataTransfer.items) {
-+				if (it.kind != 'file')
-+					continue;
-+				if (it.webkitGetAsEntry?.()?.isDirectory) {
-+					folders++;
-+					continue;
- 				}
+-				}
 -				i += 4;
 -			} else {
 -				// Invalid UTF-8 byte
 -				return false;
-+				const f = it.getAsFile();
-+				if (f)
-+					files.push(f);
- 			}
- 		}
-+		else
-+			files.push(...ev.dataTransfer.files);
+-			}
+-		}
++	openEntry(e, mode, anchor) {
++		const k = kind(e);
++		const path = joinPath(this.path, e.name);
  
 -		return true;
--	},
-+		if (folders)
-+			notify(_('Folders cannot be uploaded, only files.'), 'warning');
++		if (k == 'directory')
++			return this.navigate(path);
++		else if (k == 'file')
++			return this.openFile(path, mode);
++		else if (k == 'broken')
++			notify(_('The link points to a missing file: %s').format(e.target?.name ?? '?'), 'error');
++		else
++			this.showMenu(e, anchor);
+ 	},
  
 -	// Function to handle clicking on a file to open it in the editor
 -	handleFileClick(filePath, mode) {
@@ -4191,7 +4351,8 @@ index b9e4d6f..b3c137e 100644
 -				// Handle errors during file reading
 -				pop(null, E('p', _('Failed to open file: %s').format(err.message)), 'error');
 -			});
-+		this.uploadFiles(files);
++	confirmDiscard() {
++		return !this.ed?.dirty || window.confirm(_('The file "%s" has unsaved changes. Discard them?').format(this.ed.path));
  	},
 -	// Adjust padding for line numbers in the editor
 -	adjustLineNumbersPadding() {
@@ -4199,11 +4360,16 @@ index b9e4d6f..b3c137e 100644
 -		const lineNumbersDiv = document.getElementById('line-numbers');
 -		const editorTextarea = document.getElementById('editor-textarea');
 -		if (!lineNumbersDiv || !editorTextarea) {
+-			return;
 +
-+	uploadFiles(files) {
-+		if (!files.length || this.isBusy())
- 			return;
--		}
++	openFile(path, mode) {
++		if (this.isBusy())
++			return Promise.resolve();
++
++		if (this.ed && this.ed.path == path && !mode) {
++			this.selectTab('editor');
++			return Promise.resolve();
+ 		}
 -		const scrollbarHeight = editorTextarea.offsetHeight - editorTextarea.clientHeight;
 -		lineNumbersDiv.style.paddingBottom = scrollbarHeight + 'px';
 -	},
@@ -4238,89 +4404,58 @@ index b9e4d6f..b3c137e 100644
 -		const self = this;
 -		const itemName = filePath.split('/').pop();
 -		const itemTypeLabel = fileTypes[fileInfo?.type];
-+		const dir = this.path;
-+		const existing = new Map(this.entries.map(e => [ e.name, e ]));
-+		const onDirs = files.filter(f => existing.get(f.name)?.type == 'directory').map(f => f.name);
-+		const conflicts = files.filter(f => existing.has(f.name) && !onDirs.includes(f.name)).map(f => f.name);
-+
-+		if (onDirs.length)
-+			notify(_('Not uploaded, a folder with this name exists: %s').format(onDirs.join(', ')), 'error');
-+
-+		return this.askConflicts(conflicts).then((policy) => {
-+			if (!policy)
-+				return;
-+
-+			const queue = files.filter(f => !onDirs.includes(f.name) && !(policy == 'skip' && conflicts.includes(f.name)));
-+			const total = queue.reduce((s, f) => s + f.size, 0) || 1;
-+			const failed = [];
-+			let done = 0, xhr = null, cancelled = false, ok = 0;
-+
-+			if (!queue.length)
-+				return;
-+
-+			this.busy = _('Uploading…');
-+
-+			const next = (i) => {
-+				if (i >= queue.length || cancelled)
-+					return Promise.resolve();
-+
-+				const f = queue[i];
-+				const path = joinPath(dir, f.name);
-+				const label = (queue.length > 1) ? _('Uploading "%s" (%d of %d)…').format(f.name, i + 1, queue.length) : _('Uploading "%s"…').format(f.name);
-+				let old = null;
-+
-+				this.setProgress(label, done / total, () => { cancelled = true; xhr?.abort(); });
++		if (!this.confirmDiscard())
++			return Promise.resolve();
  
 -		if (confirm(_('Are you sure you want to delete this %s: "%s"?').format(itemTypeLabel, itemName))) {
 -			fs.remove(filePath).then(() => {
 -				popTimeout(null, E('p', _('Successfully deleted %s: "%s".').format(itemTypeLabel, itemName)), 5000, 'info');
 -				self.loadFileList(currentPath).then(() => {
 -					self.initResizeableColumns();
-+				/* a replaced file keeps its permissions and owner as they are now */
-+				return (existing.has(f.name) ? L.resolveDefault(fs.stat(path), null) : Promise.resolve(null)).then((st) => {
-+					old = (st?.type == 'file') ? st : null;
-+					if (cancelled)
-+						throw Object.assign(new Error(_('Cancelled')), { cancelled: true });
-+					return uploadBlob(path, f, old ? (old.mode & 0o7777) : 0o644, {
-+						onStart: x => xhr = x,
-+						onUploadProgress: loaded => this.setProgress(label, (done + loaded) / total)
-+					});
-+				}).then(() => {
-+					if (old && (old.uid || old.gid))
-+						return this.exec('chown', [ `${old.uid}:${old.gid}`, '--', path ]);
-+				}).then(() => {
-+					ok++;
-+				}).catch((err) => {
-+					if (!err.cancelled)
-+						failed.push(`${f.name}: ${errMsg(err)}`);
-+				}).then(() => {
-+					done += f.size;
-+					return next(i + 1);
- 				});
+-				});
 -				const statusInfo = document.getElementById('status-info');
 -				if (statusInfo) {
 -					statusInfo.textContent = _('Deleted %s: "%s".').format(itemTypeLabel, itemName);
 -				}
 -			}).catch((err) => {
 -				pop(null, E('p', _('Failed to delete %s "%s": %s').format(itemTypeLabel, itemName, err.message)), 'error');
-+			};
++		let real = path, st = null;
 +
-+			return next(0).then(() => {
-+				if (failed.length)
-+					notify(_('Upload failed:') + ' ' + failed.join('; '), 'error');
-+				else if (cancelled)
-+					notify(_('Cancelled.'), 'warning');
-+				else
-+					notify(N_(ok, 'Uploaded %d file.', 'Uploaded %d files.').format(ok));
-+			}).finally(() => {
++		/* a link is edited through its target: cgi-upload replaces the
++		   path it gets, a link would become a copy of the file */
++		return this.exec('readlink', [ '-f', '--', path ]).then((res) => {
++			real = res.stdout.trim() || path;
++			return fs.stat(real);
++		}).then((s) => {
++			st = s;
++
++			if (st.type != 'file')
++				throw new Error(_('This is not a regular file.'));
++
++			if (st.size > EDIT_LIMIT)
++				throw new Error(_('The file is too large to edit in the browser (%s). Download it instead.').format(formatSize(st.size)));
++
++			if (st.size > EDIT_WARN && !window.confirm(_('The file is large (%s). Opening it may slow the browser down. Open anyway?').format(formatSize(st.size))))
++				return null;
++
++			let xhr = null;
++			const label = _('Opening "%s"…').format(baseName(path));
++
++			this.busy = label;
++			this.setProgress(label, st.size ? 0 : null, () => xhr?.abort());
++
++			return downloadBlob(real, {
++				onStart: x => xhr = x,
++				onProgress: (l, t) => (t || st.size) && this.setProgress(label, Math.min(1, l / (t || st.size)))
++			}).then(b => b.arrayBuffer()).finally(() => {
 +				this.busy = null;
 +				this.setProgress(null);
-+				if (this.path == dir)
-+					this.refresh();
  			});
 -		}
-+		});
- 	},
+-	},
++		}).then((buf) => {
++			if (!buf)
++				return;
  
 -	// Update line numbers in the text editor
 -	updateLineNumbers() {
@@ -4328,25 +4463,22 @@ index b9e4d6f..b3c137e 100644
 -		const lineNumbersDiv = document.getElementById('line-numbers');
 -		const editorTextarea = document.getElementById('editor-textarea');
 -		if (!lineNumbersDiv || !editorTextarea) return;
-+	/* --- editor ------------------------------------------------------- */
++			const bytes = new Uint8Array(buf);
++			const textual = isText(bytes);
++			let want = mode ?? (textual ? 'text' : 'hex');
  
 -		// Count lines
 -		const lineCount = editorTextarea.value.split('\n').length;
-+	openEntry(e, mode, anchor) {
-+		const k = kind(e);
-+		const path = joinPath(this.path, e.name);
++			if (want == 'text' && !textual) {
++				notify(_('The file is not UTF-8 text, it is opened in the hex editor.'), 'warning');
++				want = 'hex';
++			}
  
 -		// Build HTML using join — much faster than concatenation
 -		lineNumbersDiv.innerHTML = Array.from({ length: lineCount }, (_, i) => `<div>${i + 1}</div>`).join('');
-+		if (k == 'directory')
-+			return this.navigate(path);
-+		else if (k == 'file')
-+			return this.openFile(path, mode);
-+		else if (k == 'broken')
-+			notify(_('The link points to a missing file: %s').format(e.target?.name ?? '?'), 'error');
-+		else
-+			this.showMenu(e, anchor);
- 	},
+-	},
++			this.closeHex();
++			this.ed = { path: path, real: real, stat: st, mode: want, textual: textual, dirty: false, data: bytes };
  
 -	// Synchronize scrolling between line numbers and text
 -	syncScroll() {
@@ -4357,8 +4489,16 @@ index b9e4d6f..b3c137e 100644
 -			return;
 -		}
 -		lineNumbersDiv.scrollTop = editorTextarea.scrollTop;
-+	confirmDiscard() {
-+		return !this.ed?.dirty || window.confirm(_('The file "%s" has unsaved changes. Discard them?').format(this.ed.path));
++			if (textual)
++				this.setText(bytes);
++
++			this.renderEditor();
++			this.dom.tabs.editor.disabled = false;
++			this.selectTab('editor');
++		}).catch((err) => {
++			if (!err.cancelled)
++				notify(_('Failed to open "%s": %s').format(path, errMsg(err)), 'error');
++		});
  	},
  
 -	// Toggle line numbers display in the editor
@@ -4368,9 +4508,10 @@ index b9e4d6f..b3c137e 100644
 -			console.warn('Toggle Line Numbers is only available in Text Mode.');
 -			return;
 -		}
-+	openFile(path, mode) {
-+		if (this.isBusy())
-+			return Promise.resolve();
++	/* text of the editor from bytes: BOM and line ends are kept for saving */
++	setText(bytes) {
++		const ed = this.ed;
++		let s = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
  
 -		// Get the line numbers div and the textarea
 -		const lineNumbersDiv = document.getElementById('line-numbers');
@@ -4378,10 +4519,10 @@ index b9e4d6f..b3c137e 100644
 -		if (!lineNumbersDiv || !editorTextarea) {
 -			console.error('Line numbers div or editor textarea not found.');
 -			return;
-+		if (this.ed && this.ed.path == path && !mode) {
-+			this.selectTab('editor');
-+			return Promise.resolve();
- 		}
+-		}
++		ed.bom = s.startsWith('﻿');
++		if (ed.bom)
++			s = s.substring(1);
  
 -		// Toggle the display of line numbers
 -		if (lineNumbersDiv.style.display === 'none' || !lineNumbersDiv.style.display) {
@@ -4394,46 +4535,48 @@ index b9e4d6f..b3c137e 100644
 -			lineNumbersDiv.innerHTML = '';
 -		}
 -	},
-+		if (!this.confirmDiscard())
-+			return Promise.resolve();
++		const crlf = (s.match(/\r\n/g) ?? []).length;
++		const cr = (s.match(/\r/g) ?? []).length;
++		const lf = (s.match(/\n/g) ?? []).length;
++
++		ed.eol = (crlf && crlf == cr && crlf == lf) ? 'crlf' : (cr ? 'mixed' : 'lf');
++		ed.text = s;
  
 -	// Generate a name for a copy of a file
 -	getCopyName(originalName, existingNames) {
 -		// Split filename into base name + extension
 -		const dotIndex = originalName.lastIndexOf('.');
 -		const hasExt = dotIndex > 0 && dotIndex < originalName.length - 1;
-+		let real = path, st = null;
++		if (ed.eol == 'mixed')
++			notify(_('The file has mixed line ends (CR, LF, CRLF); after saving all of them are LF.'), 'warning');
++	},
  
 -		const base = hasExt ? originalName.slice(0, dotIndex) : originalName;
 -		const ext  = hasExt ? originalName.slice(dotIndex) : '';
-+		/* a link is edited through its target: cgi-upload replaces the
-+		   path it gets, a link would become a copy of the file */
-+		return this.exec('readlink', [ '-f', '--', path ]).then((res) => {
-+			real = res.stdout.trim() || path;
-+			return fs.stat(real);
-+		}).then((s) => {
-+			st = s;
++	textBytes() {
++		const ed = this.ed;
++		let s = this.dom.ed.ta.value;
  
 -		// First attempt: "name (copy).ext"
 -		let candidate = `${base} (copy)${ext}`;
-+			if (st.type != 'file')
-+				throw new Error(_('This is not a regular file.'));
++		if (ed.eol == 'crlf')
++			s = s.replace(/\n/g, '\r\n');
  
 -		// If taken, try: "name (copy 2).ext", "name (copy 3).ext", ...
 -		let counter = 2;
 -		while (existingNames.includes(candidate)) {
 -			candidate = `${base} (copy ${counter++})${ext}`;
 -		}
-+			if (st.size > EDIT_LIMIT)
-+				throw new Error(_('The file is too large to edit in the browser (%s). Download it instead.').format(formatSize(st.size)));
++		const body = new TextEncoder().encode(s);
++		if (!ed.bom)
++			return body;
  
 -		return candidate;
--	},
-+			if (st.size > EDIT_WARN && !window.confirm(_('The file is large (%s). Opening it may slow the browser down. Open anyway?').format(formatSize(st.size))))
-+				return null;
-+
-+			let xhr = null;
-+			const label = _('Opening "%s"…').format(baseName(path));
++		const out = new Uint8Array(body.length + 3);
++		out.set([ 0xEF, 0xBB, 0xBF ]);
++		out.set(body, 3);
++		return out;
+ 	},
  
 -	// Handler for duplicating a file
 -	handleDuplicateFile(filePath, fileInfo) {
@@ -4442,16 +4585,7 @@ index b9e4d6f..b3c137e 100644
 -		getFileList(currentPath).then((files) => {
 -			const existingNames = files.map((f) => {
 -				return f.name;
-+			this.busy = label;
-+			this.setProgress(label, st.size ? 0 : null, () => xhr?.abort());
-+
-+			return downloadBlob(real, {
-+				onStart: x => xhr = x,
-+				onProgress: (l, t) => (t || st.size) && this.setProgress(label, Math.min(1, l / (t || st.size)))
-+			}).then(b => b.arrayBuffer()).finally(() => {
-+				this.busy = null;
-+				this.setProgress(null);
- 			});
+-			});
 -			const newName = self.getCopyName(fileInfo.name, existingNames);
 -			const newPath = joinPath(currentPath, newName);
 -			let command;
@@ -4465,18 +4599,7 @@ index b9e4d6f..b3c137e 100644
 -			} else {
 -				command = 'cp';
 -				args = ['-p', filePath, newPath];
-+		}).then((buf) => {
-+			if (!buf)
-+				return;
-+
-+			const bytes = new Uint8Array(buf);
-+			const textual = isText(bytes);
-+			let want = mode ?? (textual ? 'text' : 'hex');
-+
-+			if (want == 'text' && !textual) {
-+				notify(_('The file is not UTF-8 text, it is opened in the hex editor.'), 'warning');
-+				want = 'hex';
- 			}
+-			}
 -			fs.exec(command, args).then((res) => {
 -				if (res.code !== 0) {
 -					return Promise.reject(new Error(res.stderr.trim()));
@@ -4488,114 +4611,19 @@ index b9e4d6f..b3c137e 100644
 -			}).catch((err) => {
 -				pop(null, E('p', _('Failed to duplicate %s "%s": %s').format(_('item'), fileInfo.name, err.message)), 'error');
 -			});
-+
-+			this.closeHex();
-+			this.ed = { path: path, real: real, stat: st, mode: want, textual: textual, dirty: false, data: bytes };
-+
-+			if (textual)
-+				this.setText(bytes);
-+
-+			this.renderEditor();
-+			this.dom.tabs.editor.disabled = false;
-+			this.selectTab('editor');
- 		}).catch((err) => {
+-		}).catch((err) => {
 -			pop(null, E('p', _('Failed to get file list: %s').format(err.message)), 'error');
-+			if (!err.cancelled)
-+				notify(_('Failed to open "%s": %s').format(path, errMsg(err)), 'error');
- 		});
+-		});
++	closeHex() {
++		this.ed?.hex?.resizeObserver?.disconnect();
++		if (this.ed)
++			this.ed.hex = null;
  	},
  
 -	// Handler for saving a file after editing
 -	handleSaveFile(filePath) {
 -		const self = this;
 -		let contentBlob;
-+	/* text of the editor from bytes: BOM and line ends are kept for saving */
-+	setText(bytes) {
-+		const ed = this.ed;
-+		let s = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
- 
--		if (self.editorMode === 'text') {
--			const textarea = document.querySelector('#editor-container textarea');
--			if (!textarea) {
--				pop(null, E('p', _('Editor textarea not found.')), 'error');
--				return;
--			}
--			const content = textarea.value;
--			self.fileContent = content;
--
--			// Convert content to Uint8Array in chunks not exceeding 8KB
--			const CHUNK_SIZE = 8 * 1024; // 8KB
--			const totalLength = content.length;
--			let chunks = [];
--			for (let i = 0; i < totalLength; i += CHUNK_SIZE) {
--				const chunkStr = content.slice(i, i + CHUNK_SIZE);
--				const chunkBytes = new TextEncoder().encode(chunkStr);
--				chunks.push(chunkBytes);
--			}
--			// Concatenate chunks into a single Uint8Array
--			const totalBytes = chunks.reduce((prev, curr) => {
--				return prev + curr.length;
--			}, 0);
--			let dataArray = new Uint8Array(totalBytes);
--			let offset = 0;
--			chunks.forEach((chunk) => {
--				dataArray.set(chunk, offset);
--				offset += chunk.length;
--			});
--			self.fileData = dataArray; // Update binary data
-+		ed.bom = s.startsWith('﻿');
-+		if (ed.bom)
-+			s = s.substring(1);
- 
--			contentBlob = new Blob([self.fileData], {
--				type: 'application/octet-stream'
--			});
--		} else if (self.editorMode === 'hex') {
--			// Get data from hex editor
--			self.fileData = self.hexEditorInstance.getData(); // Assuming getData method is implemented in HexEditor
--			contentBlob = new Blob([self.fileData], {
--				type: 'application/octet-stream'
--			});
--		}
-+		const crlf = (s.match(/\r\n/g) ?? []).length;
-+		const cr = (s.match(/\r/g) ?? []).length;
-+		const lf = (s.match(/\n/g) ?? []).length;
-+
-+		ed.eol = (crlf && crlf == cr && crlf == lf) ? 'crlf' : (cr ? 'mixed' : 'lf');
-+		ed.text = s;
-+
-+		if (ed.eol == 'mixed')
-+			notify(_('The file has mixed line ends (CR, LF, CRLF); after saving all of them are LF.'), 'warning');
-+	},
-+
-+	textBytes() {
-+		const ed = this.ed;
-+		let s = this.dom.ed.ta.value;
- 
--		const statusInfo = document.getElementById('status-info');
--		const statusProgress = document.getElementById('status-progress');
--		const fileName = filePath.split('/').pop();
--		if (statusInfo) {
--			statusInfo.textContent = _('Saving file: "%s"...').format(fileName);
-+		if (ed.eol == 'crlf')
-+			s = s.replace(/\n/g, '\r\n');
-+
-+		const body = new TextEncoder().encode(s);
-+		if (!ed.bom)
-+			return body;
-+
-+		const out = new Uint8Array(body.length + 3);
-+		out.set([ 0xEF, 0xBB, 0xBF ]);
-+		out.set(body, 3);
-+		return out;
-+	},
-+
-+	closeHex() {
-+		this.ed?.hex?.resizeObserver?.disconnect();
-+		if (this.ed)
-+			this.ed.hex = null;
-+	},
-+
 +	renderEditor() {
 +		const ed = this.ed;
 +		const narrow = window.matchMedia(NARROW).matches;
@@ -4627,10 +4655,47 @@ index b9e4d6f..b3c137e 100644
 +			]),
 +			r.body
 +		]);
-+
+ 
+-		if (self.editorMode === 'text') {
+-			const textarea = document.querySelector('#editor-container textarea');
+-			if (!textarea) {
+-				pop(null, E('p', _('Editor textarea not found.')), 'error');
+-				return;
+-			}
+-			const content = textarea.value;
+-			self.fileContent = content;
+-
+-			// Convert content to Uint8Array in chunks not exceeding 8KB
+-			const CHUNK_SIZE = 8 * 1024; // 8KB
+-			const totalLength = content.length;
+-			let chunks = [];
+-			for (let i = 0; i < totalLength; i += CHUNK_SIZE) {
+-				const chunkStr = content.slice(i, i + CHUNK_SIZE);
+-				const chunkBytes = new TextEncoder().encode(chunkStr);
+-				chunks.push(chunkBytes);
+-			}
+-			// Concatenate chunks into a single Uint8Array
+-			const totalBytes = chunks.reduce((prev, curr) => {
+-				return prev + curr.length;
+-			}, 0);
+-			let dataArray = new Uint8Array(totalBytes);
+-			let offset = 0;
+-			chunks.forEach((chunk) => {
+-				dataArray.set(chunk, offset);
+-				offset += chunk.length;
+-			});
+-			self.fileData = dataArray; // Update binary data
 +		this.renderEditorBody();
 +	},
-+
+ 
+-			contentBlob = new Blob([self.fileData], {
+-				type: 'application/octet-stream'
+-			});
+-		} else if (self.editorMode === 'hex') {
+-			// Get data from hex editor
+-			self.fileData = self.hexEditorInstance.getData(); // Assuming getData method is implemented in HexEditor
+-			contentBlob = new Blob([self.fileData], {
+-				type: 'application/octet-stream'
 +	renderEditorBody() {
 +		const ed = this.ed;
 +		const r = this.dom.ed;
@@ -4651,10 +4716,17 @@ index b9e4d6f..b3c137e 100644
 +				},
 +				'scroll': () => { r.gutter.scrollTop = r.ta.scrollTop; },
 +				'keydown': ev => this.onEditorKey(ev)
-+			});
+ 			});
 +			r.ta.value = ed.text;
 +			dom.content(r.body, [ r.gutter, r.ta ]);
  		}
+-
+-		const statusInfo = document.getElementById('status-info');
+-		const statusProgress = document.getElementById('status-progress');
+-		const fileName = filePath.split('/').pop();
+-		if (statusInfo) {
+-			statusInfo.textContent = _('Saving file: "%s"...').format(fileName);
+-		}
 -		if (statusProgress) {
 -			statusProgress.innerHTML = '';
 -			const progressBarContainer = E('div', {

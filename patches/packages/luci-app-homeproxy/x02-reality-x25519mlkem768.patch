@@ -5,6 +5,7 @@ Subject: [PATCH] feat: REALITY with the X25519MLKEM768 key share
  (sing-box-extended)
 
 Build-If: variant=homeproxy sb=extended
+Requires: x01-xhttp-transport
 
 REALITY servers of Xray-core 26.9.8 and newer (xtls/reality 8cdf7bf,
 2026-09-08) refuse a ClientHello that does not offer X25519MLKEM768 before
@@ -16,9 +17,9 @@ can, with "support_x25519mlkem768" in the REALITY options, off by default
 because older servers may refuse it. Share links of such servers say
 support-x25519mlkem768=true.
 
-- homeproxy.uc and rpcd: singBoxHasRealityMLKEM() / hp_has_reality_mlkem
-  ask the core with "sing-box check", cached per binary like the xhttp
-  probe.
+- singbox.uc (056) and rpcd: core_has_reality_mlkem() /
+  hp_has_reality_mlkem ask the core with "sing-box check", cached per
+  binary like the xhttp probe.
 - node.js: "X25519MLKEM768 key share" for REALITY nodes when the core has
   it; the share link import reads support-x25519mlkem768.
 - Subscriptions read it too.
@@ -42,16 +43,16 @@ REALITY node only when the core has it and follows the REALITY flag, no
 errors. The share link import and the subscription parser set it from
 support-x25519mlkem768=true and only for REALITY.
 ---
- .../resources/view/homeproxy/node.js          | 10 +++++++
- po/ru/homeproxy.po                            | 15 ++++++++++
- root/etc/homeproxy/scripts/generate_client.uc | 23 +++++++++++++--
- root/etc/homeproxy/scripts/homeproxy.uc       | 29 +++++++++++++++++++
+ .../resources/view/homeproxy/node.js          | 10 ++++++++
+ po/ru/homeproxy.po                            | 15 ++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc | 23 +++++++++++++++++--
+ root/etc/homeproxy/scripts/singbox.uc         | 11 +++++++++
  .../homeproxy/scripts/update_subscriptions.uc |  2 ++
- root/usr/share/rpcd/ucode/luci.homeproxy      | 26 +++++++++++++++++
- 6 files changed, 103 insertions(+), 2 deletions(-)
+ root/usr/share/rpcd/ucode/luci.homeproxy      |  3 ++-
+ 6 files changed, 61 insertions(+), 3 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index 91c96f2..10365f6 100644
+index eda85595..9ca2fb15 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
 @@ -436,6 +436,9 @@ function parseShareLink(uri, features) {
@@ -64,7 +65,7 @@ index 91c96f2..10365f6 100644
  				tls_utls: features.with_utls ? params.get('fp') : null,
  				vless_flow: ['tls', 'reality'].includes(params.get('security')) ? params.get('flow') : null
  			};
-@@ -1416,6 +1419,13 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+@@ -1406,6 +1409,13 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
  		o.password = true;
  		o.depends('tls_reality', '1');
  		o.modalonly = true;
@@ -79,10 +80,10 @@ index 91c96f2..10365f6 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 4e30895..7536d6e 100644
+index 4bb9ddb0..13648d3f 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -3725,6 +3725,21 @@ msgstr "без изменений"
+@@ -3704,6 +3704,21 @@ msgstr "без изменений"
  #: htdocs/luci-static/resources/view/homeproxy/client.js
  msgid "updated"
  msgstr "обновлён"
@@ -105,30 +106,30 @@ index 4e30895..7536d6e 100644
  msgid "Local DNS records"
  msgstr "Локальные DNS-записи"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 5d4d368..50ae2c3 100755
+index 83820516..d13f29fb 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
-@@ -14,7 +14,7 @@ import { cursor } from 'uci';
- 
- import {
- 	getTime, isEmpty, parseURL, strToBool, strToInt, strToTime,
--	removeBlankAttrs, validation, singBoxHasXHTTP, HP_DIR, RUN_DIR
-+	removeBlankAttrs, validation, singBoxHasXHTTP, singBoxHasRealityMLKEM, HP_DIR, RUN_DIR
- } from 'homeproxy';
- import {
+@@ -20,7 +20,7 @@ import {
  	adguard_is, adguard_build, adguard_add_answer, adguard_host_name, adguard_alias_cache, adguard_persist_prune,
-@@ -544,6 +544,24 @@ function xhttp_transport(node) {
+ 	ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
+-import { core_has_xhttp, core_supports } from 'singbox';
++import { core_has_reality_mlkem, core_has_xhttp, core_supports } from 'singbox';
+ 
+ const ubus = connect();
+ 
+@@ -567,6 +567,24 @@ function xhttp_transport(node) {
  }
  /* xhttp transport end */
  
 +/* The X25519MLKEM768 key share for REALITY servers of Xray-core 26.9.8+
-+ * (see singBoxHasRealityMLKEM). Without a core that has the option the node
++ * (see core_has_reality_mlkem). Without a core that has the option the node
 + * is written as before and the log says why the server may refuse it. */
 +function reality_mlkem(node) {
 +	if (node.tls_reality_x25519mlkem768 !== '1')
 +		return null;
 +
-+	if (singBoxHasRealityMLKEM()) {
++	if (core_has_reality_mlkem()) {
 +		/* uTLS has the key share in its Chrome ClientHello only */
 +		if (!match(node.tls_utls || '', /^chrome/))
 +			warn(`${getTime()} [DAEMON] REALITY node "${node.label || node['.name']}": the X25519MLKEM768 key share is only sent with the chrome uTLS fingerprint, not with "${node.tls_utls || 'none'}"\n`);
@@ -142,7 +143,7 @@ index 5d4d368..50ae2c3 100755
  function generate_outbound(node) {
  	if (type(node) !== 'object' || isEmpty(node))
  		return null;
-@@ -644,7 +662,8 @@ function generate_outbound(node) {
+@@ -666,7 +684,8 @@ function generate_outbound(node) {
  			reality: (node.tls_reality === '1') ? {
  				enabled: true,
  				public_key: node.tls_reality_public_key,
@@ -152,46 +153,27 @@ index 5d4d368..50ae2c3 100755
  			} : null
  		} : null,
  		transport: (node.transport === 'xhttp') ? xhttp_transport(node) : !isEmpty(node.transport) ? {
-diff --git a/root/etc/homeproxy/scripts/homeproxy.uc b/root/etc/homeproxy/scripts/homeproxy.uc
-index 222d579..82e2824 100644
---- a/root/etc/homeproxy/scripts/homeproxy.uc
-+++ b/root/etc/homeproxy/scripts/homeproxy.uc
-@@ -256,4 +256,33 @@ export function singBoxHasXHTTP() {
- 
- 	return supported;
+diff --git a/root/etc/homeproxy/scripts/singbox.uc b/root/etc/homeproxy/scripts/singbox.uc
+index 76d2fb6e..81009dfe 100644
+--- a/root/etc/homeproxy/scripts/singbox.uc
++++ b/root/etc/homeproxy/scripts/singbox.uc
+@@ -43,3 +43,14 @@ export function core_has_xhttp() {
+ 	return core_supports('xhttp', '{"outbounds":[{"type":"vless","tag":"probe","server":"127.0.0.1","server_port":1,' +
+ 		'"uuid":"00000000-0000-0000-0000-000000000000","transport":{"type":"xhttp","x_padding_bytes":"100-1000"}}]}');
  };
 +
 +/* REALITY servers of Xray-core 26.9.8 and newer refuse a ClientHello without
 + * the X25519MLKEM768 key share. sing-box strips it; sing-box-extended 2.7.2+
 + * keeps it with "support_x25519mlkem768" (older servers may refuse it, so it
-+ * is per node). The core is asked as for xhttp, with its own cache. */
-+export const REALITY_MLKEM_PROBE_CACHE = '/var/run/homeproxy-reality-mlkem.probe';
-+
-+export function singBoxHasRealityMLKEM() {
-+	const bin = '/usr/bin/sing-box';
-+	const st = stat(bin);
-+	if (!st)
-+		return false;
-+
-+	const key = `${st.size}-${st.mtime}`;
-+	const cached = split(trim(readfile(REALITY_MLKEM_PROBE_CACHE) || ''), ' ');
-+	if (cached[0] === key)
-+		return (cached[1] === '1');
-+
-+	const probe = '/var/run/homeproxy-reality-mlkem-probe.json';
-+	writefile(probe, '{"outbounds":[{"type":"vless","tag":"probe","server":"127.0.0.1","server_port":1,' +
++ * is per node). */
++export function core_has_reality_mlkem() {
++	return core_supports('reality-mlkem', '{"outbounds":[{"type":"vless","tag":"probe","server":"127.0.0.1","server_port":1,' +
 +		'"uuid":"00000000-0000-0000-0000-000000000000","tls":{"enabled":true,"server_name":"probe",' +
 +		'"utls":{"enabled":true,"fingerprint":"chrome"},"reality":{"enabled":true,' +
-+		'"public_key":"tqhSkeDR6jsqC-BYCnZWBrdL33g705ba8tV5-ZboWTM","support_x25519mlkem768":true}}}]}\n');
-+	const supported = (system(`${bin} check -c ${probe} >/dev/null 2>&1`) === 0);
-+	unlink(probe);
-+	writefile(REALITY_MLKEM_PROBE_CACHE, `${key} ${supported ? 1 : 0}\n`);
-+
-+	return supported;
++		'"public_key":"tqhSkeDR6jsqC-BYCnZWBrdL33g705ba8tV5-ZboWTM","support_x25519mlkem768":true}}}]}');
 +};
- /* Core features end */
 diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
-index 2346f2c..ad89c88 100755
+index 2346f2c2..ad89c881 100755
 --- a/root/etc/homeproxy/scripts/update_subscriptions.uc
 +++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
 @@ -436,6 +436,8 @@ function parse_uri(uri) {
@@ -204,46 +186,23 @@ index 2346f2c..ad89c88 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 747eb8e..a44991f 100644
+index 9e062bff..41f0f3c2 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
-@@ -47,6 +47,31 @@ function hasXHTTP() {
- 	return supported;
- }
+@@ -10,7 +10,7 @@
+ import { access, error, lsdir, lstat, popen, readfile, stat, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+ import { adguard_find, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
+-import { core_has_xhttp } from '/etc/homeproxy/scripts/singbox.uc';
++import { core_has_reality_mlkem, core_has_xhttp } from '/etc/homeproxy/scripts/singbox.uc';
  
-+/* The same check as singBoxHasRealityMLKEM() of homeproxy.uc, with the same
-+ * cache: "support_x25519mlkem768" of REALITY, sing-box-extended 2.7.2+. */
-+function hasRealityMLKEM() {
-+	const bin = '/usr/bin/sing-box', cache = '/var/run/homeproxy-reality-mlkem.probe';
-+	const st = stat(bin);
-+	if (!st)
-+		return false;
-+
-+	const key = `${st.size}-${st.mtime}`;
-+	const cached = split(trim(readfile(cache) || ''), ' ');
-+	if (cached[0] === key)
-+		return (cached[1] === '1');
-+
-+	const probe = '/var/run/homeproxy-reality-mlkem-probe.json';
-+	writefile(probe, '{"outbounds":[{"type":"vless","tag":"probe","server":"127.0.0.1","server_port":1,' +
-+		'"uuid":"00000000-0000-0000-0000-000000000000","tls":{"enabled":true,"server_name":"probe",' +
-+		'"utls":{"enabled":true,"fingerprint":"chrome"},"reality":{"enabled":true,' +
-+		'"public_key":"tqhSkeDR6jsqC-BYCnZWBrdL33g705ba8tV5-ZboWTM","support_x25519mlkem768":true}}}]}\n');
-+	const supported = (system(`${bin} check -c ${probe} >/dev/null 2>&1`) === 0);
-+	unlink(probe);
-+	writefile(cache, `${key} ${supported ? 1 : 0}\n`);
-+
-+	return supported;
-+}
-+
- /* "Check a domain" (rpcd dns_check): the DNS rules of the running
-  * configuration for a domain and a query type, without a query. The client
-  * (address, port, inbound...), the answer (ip_cidr...) and remote rule sets
-@@ -1416,6 +1441,7 @@ const methods = {
+ /* Kanged from ucode/luci */
+ function shellquote(s) {
+@@ -1400,6 +1400,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
- 			features.hp_has_xhttp = hasXHTTP();
-+			features.hp_has_reality_mlkem = hasRealityMLKEM();
+ 			features.hp_has_xhttp = core_has_xhttp();
++			features.hp_has_reality_mlkem = core_has_reality_mlkem();
  
  			return features;
  		}

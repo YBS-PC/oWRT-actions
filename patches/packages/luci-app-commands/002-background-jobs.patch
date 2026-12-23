@@ -34,6 +34,8 @@ are kept for a day, at most 16.
 
 The ACL grants jobs and poll for reading, start and stop for writing.
 
+Requires: 001-shell-commands-safe-arguments
+
 Checked: the runner under dash and busybox ash with exit code, arguments with spaces
 and quotes, stop of the process group, time limit with a command that
 ignores SIGTERM (SIGKILL after 3 s), the output limit, a 20 MiB file

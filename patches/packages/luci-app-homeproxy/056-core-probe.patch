@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:44:14 +0000
+Subject: [PATCH] fix: a wrong answer on what sing-box can do is not kept
+Requires: 025-fallback-group
+
+What the installed sing-box can do (the fallback group of 025, xhttp and
+X25519MLKEM768 of x01 and x02) is asked with "sing-box check" of a small
+configuration, and the answer is kept until the next core. That
+configuration was a file with a fixed name: the generator and the rpcd
+plugin deleted each other's file when they asked at the same time, and
+the wrong "no" was kept, so nodes with xhttp were blocked until the next
+core. A check that failed for another reason was a "no" as well.
+singbox.uc asks through stdin, keeps a "no" only when sing-box names
+something it does not know, and is the one place for these questions.
+
+Checked: the question of x01 14 times from two processes at once, 5
+wrong answers before, none now; sing-box 1.14.10-extended-2.7.6 yes,
+1.14.10 and 1.13.21 no.
+---
+ root/etc/homeproxy/scripts/generate_client.uc | 29 +++-----------
+ root/etc/homeproxy/scripts/singbox.uc         | 39 +++++++++++++++++++
+ 2 files changed, 44 insertions(+), 24 deletions(-)
+ create mode 100644 root/etc/homeproxy/scripts/singbox.uc
+
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 2efc163e..0842d518 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -7,7 +7,7 @@
+ 
+ 'use strict';
+ 
+-import { popen, readfile, stat, unlink, writefile } from 'fs';
++import { popen, readfile, unlink, writefile } from 'fs';
+ import { isnan } from 'math';
+ import { connect } from 'ubus';
+ import { cursor } from 'uci';
+@@ -20,6 +20,7 @@ import {
+ 	adguard_is, adguard_build, adguard_add_answer, adguard_host_name, adguard_alias_cache, adguard_persist_prune,
+ 	ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
++import { core_supports } from 'singbox';
+ 
+ const ubus = connect();
+ 
+@@ -1364,31 +1365,11 @@ function urltest_outbound(tag, nodes, user, options) {
+ 
+ /* The fallback group of sing-box-extended: its outbounds are tried in order
+  * and the first one that connects is used; one that fails is skipped for
+- * blacklist_timeout. The official sing-box has no such group, and the build
+- * tags do not tell: the core is asked with a check of a small config, once
+- * per binary (its size and mtime). */
++ * blacklist_timeout. The official sing-box has no such group. */
+ let has_fallback;
+ function core_has_fallback() {
+-	if (has_fallback != null)
+-		return has_fallback;
+-
+-	const bin = '/usr/bin/sing-box', cache = '/var/run/homeproxy-fallback.probe';
+-	const st = stat(bin);
+-	if (!st)
+-		return (has_fallback = false);
+-
+-	const key = `${st.size}-${st.mtime}`;
+-	const cached = split(trim(readfile(cache) || ''), ' ');
+-	if (cached[0] === key)
+-		return (has_fallback = (cached[1] === '1'));
+-
+-	const probe = '/var/run/homeproxy-fallback-probe.json';
+-	writefile(probe, '{"outbounds":[{"type":"direct","tag":"probe-direct"},' +
+-		'{"type":"fallback","tag":"probe","outbounds":["probe-direct"]}]}\n');
+-	has_fallback = (system(`${bin} check -c ${probe} >/dev/null 2>&1`) === 0);
+-	unlink(probe);
+-	writefile(cache, `${key} ${has_fallback ? 1 : 0}\n`);
+-
++	has_fallback ??= core_supports('fallback', '{"outbounds":[{"type":"direct","tag":"probe-direct"},' +
++		'{"type":"fallback","tag":"probe","outbounds":["probe-direct"]}]}');
+ 	return has_fallback;
+ }
+ 
+diff --git a/root/etc/homeproxy/scripts/singbox.uc b/root/etc/homeproxy/scripts/singbox.uc
+new file mode 100644
+index 00000000..ad0ce625
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/singbox.uc
+@@ -0,0 +1,39 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * What the installed sing-box can do: the builds differ (the official one,
++ * sing-box-extended, podkop-engine) and their build tags do not tell.
++ *
++ * Used by generate_client.uc and the rpcd plugin.
++ */
++
++'use strict';
++
++import { popen, readfile, stat, writefile } from 'fs';
++
++const SING_BOX = '/usr/bin/sing-box';
++
++/* Does sing-box take this configuration (JSON text)? It is asked with "check",
++ * and the answer is kept until the next core (the size and the mtime of the
++ * binary). The text goes through stdin: with a file two processes that asked
++ * at once (a LuCI page and the generator) deleted each other's file, and a
++ * wrong "no" stayed. "No" is kept only when sing-box says it does not know
++ * something ("unknown ..."); after another error it is asked again. */
++export function core_supports(name, conf) {
++	const st = stat(SING_BOX);
++	if (!st)
++		return false;
++
++	const cache = `/var/run/homeproxy-${name}.probe`, key = `${st.size}-${st.mtime}`;
++	const cached = split(trim(readfile(cache) || ''), ' ');
++	if (cached[0] === key && length(cached) === 2)
++		return (cached[1] === '1');
++
++	const fd = popen(`printf '%s' '${replace(conf, "'", "'\\''")}' | ${SING_BOX} check -c stdin 2>&1`);
++	const out = fd ? fd.read('all') : '';
++	const supported = ((fd ? fd.close() : 1) === 0);
++	if (supported || index(out || '', 'unknown') >= 0)
++		writefile(cache, `${key} ${supported ? 1 : 0}\n`);
++
++	return supported;
++};

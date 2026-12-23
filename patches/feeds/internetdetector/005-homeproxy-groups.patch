@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 12:00:00 +0000
+Subject: [PATCH] internet-detector: Fallback groups and backup nodes of
+ homeproxy in the outbound check
+Requires: 001-check-fixes-ip-version-outbound-check 003-luci-new-check-options
+
+With the check "sing-box outbound (Clash API)" the name or label of a
+homeproxy routing node is turned into the tag of its outbound:
+
+- Only a URLTest routing node was known as a group, named after the
+  routing node. homeproxy makes a group of a Fallback routing node and of
+  a node with a backup node too (patches 025 and 047 of homeproxy). The
+  tag was wrong then: a Fallback routing node was never found and was not
+  in the list on the page, and with a backup node only the node itself was
+  checked, so the instance was offline while the backup node worked.
+- The tags, the address and the secret of the Clash API were read once,
+  at the first check. After another node was set in the routing node the
+  running instance asked for the old one and was offline until the service
+  restarted. Now they are read again when homeproxy has made another
+  configuration (the time of /var/run/homeproxy/sing-box-c.json).
+
+The tag is found in one place (routingNodeTag in main.lua), for the check
+and for the page.
+
+The name of the outbound that answered is put into the page and the status
+overview as text, not as HTML: with other packages it can come from a
+subscription.
+
+Checked: the tags of 742 routing nodes in 430 configurations made by the
+generator of homeproxy are all there (288 were wrong before); the check
+with another node, with a backup node and with another secret set while
+it runs.
+
+diff --git a/internet-detector/files/usr/lib/lua/internet-detector/main.lua b/internet-detector/files/usr/lib/lua/internet-detector/main.lua
+index 9e2a96f7..69ec6d83 100644
+--- a/internet-detector/files/usr/lib/lua/internet-detector/main.lua
++++ b/internet-detector/files/usr/lib/lua/internet-detector/main.lua
+@@ -575,10 +575,24 @@ function InternetDetector:resolveClashApi()
+ 	self.clashApiSecret = secret
+ end
+ 
++-- Tag of the outbound of a homeproxy routing node: named after its node
++-- (cfg-<node>-out), a group (urltest, fallback, a node with a backup node)
++-- after the routing node itself.
++function InternetDetector:routingNodeTag(name)
++	local node   = uciCursor:get("homeproxy", name, "node")
++	local backup = uciCursor:get("homeproxy", name, "backup_node")
++	if not node or node == "" then
++		return
++	end
++	if node == "urltest" or node == "fallback" or (backup and backup ~= "" and backup ~= node and
++		(backup == "direct-out" or uciCursor:get("homeproxy", backup) == "node")) then
++		node = name
++	end
++	return "cfg-" .. node .. "-out"
++end
++
+ -- Outbound tag: a tag as it is (cfg-...-out, direct-out), or the name or
+--- label of a homeproxy routing node or node. homeproxy names the outbound
+--- of a routing node after its node (cfg-<node>-out), of an urltest routing
+--- node after the routing node itself.
++-- label of a homeproxy routing node or node.
+ function InternetDetector:resolveOutboundTag(tag)
+ 	tag = tostring(tag)
+ 	if self.outboundTags[tag] then
+@@ -586,24 +600,16 @@ function InternetDetector:resolveOutboundTag(tag)
+ 	end
+ 	local res = tag
+ 	if not tag:match("^cfg%-.+%-out$") and tag ~= "direct-out" and tag ~= "block-out" then
+-		local function routingTag(name)
+-			local node = uciCursor:get("homeproxy", name, "node")
+-			if node == "urltest" then
+-				return "cfg-" .. name .. "-out"
+-			elseif node and node ~= "" then
+-				return "cfg-" .. node .. "-out"
+-			end
+-		end
+ 		local stype = uciCursor:get("homeproxy", tag)
+ 		local found
+ 		if stype == "routing_node" then
+-			found = routingTag(tag)
++			found = self:routingNodeTag(tag)
+ 		elseif stype == "node" then
+ 			found = "cfg-" .. tag .. "-out"
+ 		else
+ 			uciCursor:foreach("homeproxy", "routing_node", function(s)
+ 				if not found and s.label == tag then
+-					found = routingTag(s[".name"])
++					found = self:routingNodeTag(s[".name"])
+ 				end
+ 			end)
+ 			if not found then
+@@ -622,6 +628,15 @@ end
+ 
+ function InternetDetector:checkClashOutbound(tag)
+ 	local sc   = self.serviceConfig
++	-- homeproxy has made another configuration: read its settings again
++	local st   = stat.stat(self.homeproxyConfig)
++	local made = st and st.st_mtime
++	if made ~= self.homeproxyMade then
++		self.homeproxyMade = made
++		self.outboundTags  = {}
++		self.clashApiUrl   = nil
++		uciCursor:unload("homeproxy")
++	end
+ 	if not self.clashApiUrl then
+ 		self:resolveClashApi()
+ 	end
+diff --git a/luci-app-internet-detector/htdocs/luci-static/resources/view/internet-detector.js b/luci-app-internet-detector/htdocs/luci-static/resources/view/internet-detector.js
+index 5c1c5f87..7f227d93 100644
+--- a/luci-app-internet-detector/htdocs/luci-static/resources/view/internet-detector.js
++++ b/luci-app-internet-detector/htdocs/luci-static/resources/view/internet-detector.js
+@@ -175,7 +175,7 @@ function idRenderCards(instances, describe, waiting) {
+ 		};
+ 		if(i.inet == 0 && i.outbound) {
+ 			rows.push(E('div', { 'class': 'id-kv' }, [
+-				E('span', {}, _('Outbound')), E('b', {}, i.outbound) ]));
++				E('span', {}, _('Outbound')), E('b', {}, [ i.outbound ]) ]));
+ 		};
+ 		if(i.inet == 1 && i.error) {
+ 			rows.push(E('div', { 'class': 'id-kv' }, [
+diff --git a/luci-app-internet-detector/htdocs/luci-static/resources/view/status/include/00_internet.js b/luci-app-internet-detector/htdocs/luci-static/resources/view/status/include/00_internet.js
+index 66844a50..323bb195 100644
+--- a/luci-app-internet-detector/htdocs/luci-static/resources/view/status/include/00_internet.js
++++ b/luci-app-internet-detector/htdocs/luci-static/resources/view/status/include/00_internet.js
+@@ -170,7 +170,7 @@ function idRenderCards(instances, describe, waiting) {
+ 		};
+ 		if(i.inet == 0 && i.outbound) {
+ 			rows.push(E('div', { 'class': 'id-kv' }, [
+-				E('span', {}, _('Outbound')), E('b', {}, i.outbound) ]));
++				E('span', {}, _('Outbound')), E('b', {}, [ i.outbound ]) ]));
+ 		};
+ 		if(i.inet == 1 && i.error) {
+ 			rows.push(E('div', { 'class': 'id-kv' }, [
+diff --git a/luci-app-internet-detector/root/usr/libexec/rpcd/luci.internet-detector b/luci-app-internet-detector/root/usr/libexec/rpcd/luci.internet-detector
+index c1e535b1..ee896626 100755
+--- a/luci-app-internet-detector/root/usr/libexec/rpcd/luci.internet-detector
++++ b/luci-app-internet-detector/root/usr/libexec/rpcd/luci.internet-detector
+@@ -149,19 +149,13 @@ local function clashProxies(input)
+ 	local body, code = data:match("^(.*)\n(%d+)$")
+ 	if code == "200" and body and body:match("^%s*{") then
+ 		-- Names of homeproxy routing nodes and nodes for the outbound tags
+-		-- (cfg-<node>-out; an urltest routing node: cfg-<routing node>-out)
+ 		local uciCursor, routing, labels = uci.cursor(), {}, {}
+ 		uciCursor:foreach("homeproxy", "node", function(s)
+ 			labels[#labels + 1] = string.format('%s:%s',
+ 				jsonString("cfg-" .. s[".name"] .. "-out"), jsonString(s.label or s[".name"]))
+ 		end)
+ 		uciCursor:foreach("homeproxy", "routing_node", function(s)
+-			local tag
+-			if s.node == "urltest" then
+-				tag = "cfg-" .. s[".name"] .. "-out"
+-			elseif s.node and s.node ~= "" then
+-				tag = "cfg-" .. s.node .. "-out"
+-			end
++			local tag = InternetDetector:routingNodeTag(s[".name"])
+ 			if tag then
+ 				routing[#routing + 1] = string.format('{"name":%s,"label":%s,"tag":%s}',
+ 					jsonString(s[".name"]), jsonString(s.label or s[".name"]), jsonString(tag))

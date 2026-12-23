@@ -1,0 +1,40 @@
+From: YBS-PC/oWRT-actions
+Subject: [PATCH] podkop: загрузка списков не держит блокировку init-скрипта
+
+rc.common на время работы init-скрипта держит блокировку (procd_lock,
+дескриптор 1000). reload выполняется внутри init-скрипта, и фоновая
+list_update получала этот дескриптор вместе с оболочкой. Следующий вызов
+(остановка из LuCI, reload из-за интерфейса) ждал, пока списки
+загрузятся или кончатся попытки, и не доходил до stop_main, который эту
+загрузку и прерывает.
+
+Теперь загрузка идёт с закрытым дескриптором 1000, как в netshift. Её
+pid, остановка по нему и запуск через procd, где этого дескриптора нет,
+прежние.
+
+Проверено с rc.common и procd.sh из OpenWrt и init-скриптом podkop без
+доступа к сети: второй reload сразу после первого — 31 с, с патчем —
+1 с; загрузка прошлого запуска при этом прерывается.
+---
+ podkop/files/usr/bin/podkop | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/podkop/files/usr/bin/podkop b/podkop/files/usr/bin/podkop
+index 2436be1..0caf2a9 100755
+--- a/podkop/files/usr/bin/podkop
++++ b/podkop/files/usr/bin/podkop
+@@ -140,7 +140,13 @@ start_main() {
+     /etc/init.d/sing-box start
+ 
+     log "Nice"
+-    list_update &
++    # "reload" runs inside the init script, which holds a lock on descriptor
++    # 1000 (procd_lock). The download inherited it, and every next call of the
++    # init script waited until all lists were loaded or given up on.
++    (
++        exec 1000>&-
++        list_update
++    ) &
+     echo $! > /var/run/podkop_list_update.pid
+ }
+ 

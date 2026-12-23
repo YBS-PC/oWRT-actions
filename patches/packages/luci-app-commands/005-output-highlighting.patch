@@ -26,9 +26,11 @@ the browser). For lines that have no terminal colors of their own:
 Lines with colors of their own are left as they are. The text itself
 and "Copy" do not change; "Save" now writes the output without terminal
 escape codes too, as "Copy" does (before, a colored output was saved
-with them). Lines longer than 2000 characters are not split. Every chunk of output is now a block of its own, so the
-browser lays out only the new chunk: without it 20000 highlighted lines
-took 6 s instead of 0.7 s to show.
+with them). The colored pieces are text nodes, markup in the output does
+nothing. Lines longer than 2000 characters are not split. Every chunk of
+output is now a block of its own, so the browser lays out only the new
+chunk: without it 20000 highlighted lines took 6 s instead of 0.7 s to
+show.
 
 Requires: 003-run-and-settings-pages 004-russian-translation
 
@@ -42,7 +44,7 @@ on 3800 lines of real zz1 logs marks only real errors and warnings;
 400 crafted lines of 2000 characters take 0.1 s.
 ---
 diff --git a/htdocs/luci-static/resources/view/commands/dashboard.js b/htdocs/luci-static/resources/view/commands/dashboard.js
-index 5a25d0d..64dadd8 100644
+index 8a127c5..9cd9dba 100644
 --- a/htdocs/luci-static/resources/view/commands/dashboard.js
 +++ b/htdocs/luci-static/resources/view/commands/dashboard.js
 @@ -82,6 +82,24 @@ pre.cmd-out { margin: 0; padding: .6em .7em; min-height: 6em; max-height: 62vh;
@@ -172,7 +174,7 @@ index 5a25d0d..64dadd8 100644
 +
 +/* append the text of a line to node, split into colored tokens */
 +function hlText(node, text) {
-+	const add = (t, cls) => node.appendChild(cls ? E('span', { 'class': 'cmd-h-' + cls }, t) : document.createTextNode(t));
++	const add = (t, cls) => node.appendChild(cls ? E('span', { 'class': 'cmd-h-' + cls }, [ t ]) : document.createTextNode(t));
 +
 +	if (text.length > HL_MAX) {
 +		add(text);
@@ -272,7 +274,7 @@ index 5a25d0d..64dadd8 100644
  			if (!cls && !st)
  				frag.appendChild(document.createTextNode(text));
  			else
- 				frag.appendChild(E('span', { 'class': cls || null, 'style': st || null }, text));
+ 				frag.appendChild(E('span', { 'class': cls || null, 'style': st || null }, [ text ]));
  		}
 +
 +		return null;

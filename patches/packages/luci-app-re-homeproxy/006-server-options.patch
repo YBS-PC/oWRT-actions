@@ -1,0 +1,46 @@
+From: YBS-PC/oWRT-actions
+Subject: [PATCH] generate_client: две настройки сервера
+
+То же, что homeproxy 058. Со страницы «Настройки сервера» до ядра не
+доходили:
+- «Окно приёма соединения QUIC» у Hysteria: страница сохраняет
+  hysteria_recv_window_client, а генератор читал
+  hysteria_revc_window_client, и значения в конфиге не было;
+- «Отключить TLS ALPN challenge» (ACME): значение попадало в конфиг
+  строкой "1" вместо true:
+
+  FATAL decode config: inbounds[4].tls.acme.disable_tls_alpn_challenge:
+  json: cannot unmarshal string into Go struct field ... of type bool
+
+  Сервер и клиент у форка в одном конфиге, поэтому с этой галочкой не
+  запускалось ядро целиком.
+
+Проверено: sing-box check (1.14.10-extended-2.7.6) конфига с сервером
+Hysteria и ACME проходит, окно в конфиге есть; конфиг без сервера
+прежний.
+---
+ root/etc/homeproxy/scripts/generate_client.uc | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 6166786..7439737 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -1121,7 +1121,7 @@ uci.foreach(uciconfig, uciserver, (cfg) => {
+ 			password: cfg.hysteria_obfs_password
+ 		} : cfg.hysteria_obfs_password,
+ 		recv_window_conn: strToInt(cfg.hysteria_recv_window_conn),
+-		recv_window_client: strToInt(cfg.hysteria_revc_window_client),
++		recv_window_client: strToInt(cfg.hysteria_recv_window_client),
+ 		max_conn_client: strToInt(cfg.hysteria_max_conn_client),
+ 		disable_mtu_discovery: strToBool(cfg.hysteria_disable_mtu_discovery),
+ 		ignore_client_bandwidth: strToBool(cfg.hysteria_ignore_client_bandwidth),
+@@ -1192,7 +1192,7 @@ uci.foreach(uciconfig, uciserver, (cfg) => {
+ 				email: cfg.tls_acme_email,
+ 				provider: cfg.tls_acme_provider,
+ 				disable_http_challenge: strToBool(cfg.tls_acme_dhc),
+-				disable_tls_alpn_challenge: (cfg.tls_acme_dtac),
++				disable_tls_alpn_challenge: strToBool(cfg.tls_acme_dtac),
+ 				alternative_http_port: strToInt(cfg.tls_acme_ahp),
+ 				alternative_tls_port: strToInt(cfg.tls_acme_atp),
+ 				external_account: (cfg.tls_acme_external_account === '1') ? {

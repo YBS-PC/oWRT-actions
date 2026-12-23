@@ -1,0 +1,59 @@
+From: YBS-PC/oWRT-actions
+Subject: [PATCH] initd: фоновые задания не держат блокировку init-скрипта
+
+rc.common на время работы init-скрипта держит блокировку (procd_lock,
+дескриптор 1000). Два фоновых задания, которые запускает
+service/initd.uc, получали этот дескриптор:
+- ожидание адреса у отслеживаемого интерфейса (start_interface_watch):
+  start-stop-daemon -b его не закрывает;
+- повтор неудачного запуска через 30 секунд (schedule_start_retry).
+Пока задание работало, остальные вызовы init-скрипта ждали. Остановить
+forkop, пока у интерфейса нет адреса или пока запуск не удаётся, было
+нельзя: задание завершает сама остановка, а она ждала его блокировку.
+
+Теперь оба запускаются с закрытым дескриптором 1000, как остальные
+фоновые процессы forkop-mod.
+
+Проверено с rc.common и procd.sh из OpenWrt, init-скриптом forkop-mod и
+busybox ash: остановка во время ожидания интерфейса и после неудачного
+запуска не выполнялась и за 12 с, с патчем — 0,1–0,2 с. Тесты
+forkop-mod: результат прежний.
+---
+ forkop/files/usr/lib/service/initd.uc | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/forkop/files/usr/lib/service/initd.uc b/forkop/files/usr/lib/service/initd.uc
+index d994fe6e..90e2c4cb 100644
+--- a/forkop/files/usr/lib/service/initd.uc
++++ b/forkop/files/usr/lib/service/initd.uc
+@@ -282,7 +282,9 @@ function schedule_start_retry(path, delay_seconds) {
+     let worker = command_from_args([ "sleep", delay_seconds ]) +
+         "; " + command_from_args([ "rm", "-f", path ]) +
+         "; exec " + command_from_args([ SERVICE_INIT, "retry_start_on_wan_up" ]);
+-    let result = command_capture(command_from_args([ "sh", "-c", worker ]) + " >/dev/null 2>&1 & echo $!");
++    // The init script holds a lock on fd 1000: a worker that inherits it keeps every other
++    // call of the init script waiting for the whole delay.
++    let result = command_capture(command_from_args([ "sh", "-c", worker ]) + " >/dev/null 2>&1 1000>&- & echo $!");
+     let pid = trim(result.output);
+     if (result.status != 0 || !numeric_text(pid))
+         return false;
+@@ -645,14 +647,16 @@ function start_interface_watch() {
+         "if [ \"$code\" -eq 10 ]; then " + start + "; continue; fi; " +
+         "if [ \"$code\" -ne 0 ]; then exit 0; fi; " +
+         "sleep " + INTERFACE_WATCH_INTERVAL + "; done";
+-    let launched = command_status_from_args([
++    // Without fd 1000, the lock of the init script (start-stop-daemon -b keeps it open): else
++    // "stop" cannot run until the interface gets an address.
++    let launched = command_status(command_from_args([
+         "start-stop-daemon", "-S", "-b", "-m",
+         "-p", INTERFACE_WATCH_PID,
+         "-x", "/bin/sh",
+         "--", "-c", script
+-    ]);
++    ]) + " 1000>&-");
+     if (launched != 0)
+-        command_status("sh -c " + shell_quote(script) + " >/dev/null 2>&1 &");
++        command_status("sh -c " + shell_quote(script) + " >/dev/null 2>&1 1000>&- &");
+     command_success_from_args([ "logger", "-t", SERVICE_NAME, "[info] Waiting in the background until a monitored interface has an address" ]);
+     return 0;
+ }
