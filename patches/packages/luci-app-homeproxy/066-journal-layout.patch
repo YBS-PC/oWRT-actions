@@ -1,0 +1,407 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 02:16:24 +0000
+Subject: [PATCH] feat(status): DNS journal: steady columns, filter by client
+Requires: 045-dns-journal-options 051-journal-own-rules 057-journal-and-checks-faster 062-text-not-html
+
+The table of the DNS journal took the width of each column from the rows on
+the page, so it jumped with every update, and "Allow" and "Block" had
+different widths.
+
+- The columns have fixed widths, a long name goes on in the next line, both
+  buttons are equally wide. The filter, the period and the options are in a
+  line of their own above the table.
+- A click on a client, in the journal or in the statistics, shows only its
+  queries; a click on it again, or the button next to the filter, shows all.
+  A whole address or name typed there means this client only, a part of it
+  is searched for in clients and domains as before.
+- The period has "last 25 queries" and "last 100 queries" too. The period
+  applies to the table as well as to the statistics, and the statistics of
+  the domains follow the filter.
+- A line tells how many queries match, how many of them were blocked and
+  since when the journal has queries. The time is shown in 24 hours, with
+  the date for another day.
+- The page is not redrawn when the journal has not changed, nor under the
+  pointer.
+
+Checked in Chromium with luci-base: every period, the filter, both buttons,
+widths of 390 (phone), 768, 1024, 1280 and 1700 pixels, the dark theme,
+updates while the page is open, names with markup.
+---
+ .../resources/view/homeproxy/status.js        | 238 ++++++++++--------
+ po/ru/homeproxy.po                            |  28 ++-
+ 2 files changed, 159 insertions(+), 107 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 5b46beae..1bd4e8ca 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -505,25 +505,32 @@ function getDnsJournal() {
+ 		expect: { '': {} }
+ 	});
+ 
+-	let names = {}, entries = [], loaded = false, paused = false;
++	let names = {}, entries = [], journal = null, paused = false;
+ 	const filter_el = E('input', {
+ 		'type': 'text',
+ 		'class': 'cbi-input-text',
+-		'style': 'margin-left: 4px; width: 16em;',
++		'style': 'margin: 0; min-width: 0; width: 20em;',
+ 		'placeholder': _('Domain, client or rule')
+ 	});
+ 	const blocked_el = E('input', { 'type': 'checkbox' });
+ 	const stats_el = E('input', { 'type': 'checkbox' });
+-	/* the period of the statistics, in seconds (0: all the journal has) */
+-	const period_el = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto; margin-left: 4px;' }, [
++	/* how much of the journal is shown: the last seconds, or, below 0, the
++	 * last queries (0: all) */
++	const period_el = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto; margin: 0;' }, [
+ 		E('option', { 'value': '0' }, _('all the journal keeps')),
++		E('option', { 'value': '-25' }, _('last 25 queries')),
++		E('option', { 'value': '-100' }, _('last 100 queries')),
+ 		E('option', { 'value': '3600' }, _('last hour')),
+ 		E('option', { 'value': '86400' }, _('last 24 hours')),
+ 		E('option', { 'value': '604800' }, _('last 7 days'))
+ 	]);
+ 	const stats_div = E('div', { 'style': 'align-items: flex-start; display: flex; flex-wrap: wrap; gap: 1em; margin-bottom: 1em;' });
+-	const table = E('table', { 'class': 'table' });
+-	const counts_el = E('span', { 'style': 'margin-left: 8px; font-weight: normal; font-size: smaller;' });
++	/* The widths of the columns do not depend on what is in them: the table
++	 * stays as it is when queries come, the domain has the rest. (The theme
++	 * shows the rows as blocks on a phone, the widths are not used there.) */
++	const TABLE = 'table-layout: fixed; overflow-wrap: anywhere;';
++	const table = E('table', { 'class': 'table', 'style': TABLE });
++	const counts_el = E('small');
+ 	const pause_el = E('small', { 'style': 'visibility: hidden;' }, _('Paused while the pointer is over the table.'));
+ 
+ 	/* AdGuard rule sets of a DNS rule, for the hint of its cell */
+@@ -532,10 +539,10 @@ function getDnsJournal() {
+ 		return (Array.isArray(sets) ? sets : (sets ? [ sets ] : [])).map((s) =>
+ 			uci.get('homeproxy', s, 'label') || s).join(', ');
+ 	};
+-	const today = new Date().toDateString();
+ 	const when = (t) => {
+-		const d = new Date(t * 1000);
+-		return (d.toDateString() === today) ? d.toLocaleTimeString() : d.toLocaleString();
++		const d = new Date(t * 1000), time = d.toLocaleTimeString([], { hourCycle: 'h23' });
++		return (d.toDateString() === new Date().toDateString()) ? time :
++			d.toLocaleDateString([], { day: '2-digit', month: '2-digit' }) + ' ' + time;
+ 	};
+ 
+ 	const addRule = (e, action) => {
+@@ -555,109 +562,136 @@ function getDnsJournal() {
+ 
+ 	const clientName = (a) => (a === '127.0.0.1' || a === '::1') ? _('this router') :
+ 		(names[a] ? '%s (%s)'.format(names[a], a) : a);
++	const ruleName = (e) => e.label || (e.result === 'blocked' ? e.rule :
++		(e.result === 'answered') ? _('Local DNS records') : _('DNS server')) || '';
++	const cell = (content, attr) => E('td', Object.assign({ 'class': 'td' }, attr), [ content ]);
++	const link = (content, title, click) => cell(content, { 'style': 'cursor: pointer;', 'title': title, 'click': click });
+ 	/* a domain checked on a click (Check a domain) */
+-	const domainCell = (domain, type) => E('td', Object.assign({ 'class': 'td', 'style': 'word-break: break-all;' },
+-		dnsCheck ? {
+-			'style': 'word-break: break-all; cursor: pointer;',
+-			'title': _('Check this domain'),
+-			'click': () => dnsCheck(domain, type)
+-		} : {}), [ domain ]);
+-
+-	/* Statistics: the most frequent of the loaded queries */
+-	const drawStats = () => {
++	const domainCell = (domain, type) => dnsCheck ?
++		link(domain, _('Check this domain'), () => dnsCheck(domain, type)) : cell(domain);
++	/* a click on a client is a filter for its queries, the next one clears it */
++	const clientCell = (a) => {
++		const name = clientName(a), on = (filter_el.value === name);
++		return link(on ? E('strong', {}, [ name ]) : name, on ? _('Show the queries of all clients') : _('Show only the queries of this client'), () => {
++			filter_el.value = on ? '' : name;
++			draw();
++			if (bar.getBoundingClientRect().top < 0)
++				bar.scrollIntoView({ block: 'start' });
++		});
++	};
++
++	/* Statistics: the most frequent of the queries shown */
++	const drawStats = (queries, all) => {
+ 		if (!stats_el.checked) {
+ 			dom.content(stats_div, []);
+ 			return;
+ 		}
+-		const period = parseInt(period_el.value) || 0;
+-		const since = period ? Date.now() / 1000 - period : 0;
+-		const in_period = entries.filter((e) => e.time >= since);
+-		const top = (key, pick) => {
++		const tableOf = (title, from, key, keyCell) => {
+ 			let c = {};
+-			for (let e of in_period)
+-				if (!pick || pick(e))
+-					c[key(e)] = (c[key(e)] || 0) + 1;
+-			return Object.entries(c).sort((a, b) => b[1] - a[1]).slice(0, 10);
++			for (let e of from)
++				c[e[key]] = (c[e[key]] || 0) + 1;
++			const rows = Object.entries(c).sort((a, b) => b[1] - a[1]).slice(0, 10);
++			return E('table', { 'class': 'table', 'style': TABLE + ' flex: 1; min-width: 16em; width: auto;' }, [
++				/* not .table-titles: the theme hides those on a phone */
++				E('tr', { 'class': 'tr', 'style': 'background: var(--background-color-medium);' }, [
++					E('th', { 'class': 'th' }, title),
++					E('th', { 'class': 'th', 'style': 'width: 7em;' }, _('Queries'))
++				]),
++				...(rows.length ? rows.map((r) => E('tr', { 'class': 'tr' }, [ keyCell(r[0]), cell(r[1]) ])) :
++					[ E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': 2 }, _('No queries.'))) ])
++			]);
+ 		};
+-		const tableOf = (title, rows, cell) => E('table', { 'class': 'table', 'style': 'flex: 1; min-width: 16em; width: auto;' }, [
+-			E('tr', { 'class': 'tr table-titles' }, [
+-				E('th', { 'class': 'th' }, title),
+-				E('th', { 'class': 'th' }, _('Queries'))
+-			]),
+-			...(rows.length ? rows.map((r) => E('tr', { 'class': 'tr' }, [ cell(r[0]), E('td', { 'class': 'td' }, r[1]) ])) :
+-				[ E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': 2 }, _('No queries.'))) ])
+-		]);
+-		/* the journal keeps the last queries: the oldest one it has */
+-		const oldest = entries.length ? entries[0].time : null;
+ 		dom.content(stats_div, [
+-			E('div', { 'style': 'flex-basis: 100%;' }, E('small', {}, [
+-				_('%d queries in the period, %d blocked.').format(in_period.length, in_period.filter((e) => e.result === 'blocked').length),
+-				oldest ? ' ' + _('The journal has queries since %s.').format(when(oldest)) : ''
+-			])),
+-			tableOf(_('Blocked domains'), top((e) => e.domain, (e) => e.result === 'blocked'), (d) => domainCell(d)),
+-			tableOf(_('Domains'), top((e) => e.domain), (d) => domainCell(d)),
+-			tableOf(_('Clients'), top((e) => e.client), (c) => E('td', { 'class': 'td' }, [ clientName(c) ]))
++			tableOf(_('Blocked domains'), queries.filter((e) => e.result === 'blocked'), 'domain', (d) => domainCell(d)),
++			tableOf(_('Domains'), queries, 'domain', (d) => domainCell(d)),
++			tableOf(_('Clients'), all, 'client', clientCell)
+ 		]);
+ 	};
+ 
+ 	const draw = () => {
+-		const blocked_count = entries.filter((e) => e.result === 'blocked').length;
+-		counts_el.textContent = loaded ? _('%d queries, %d blocked').format(entries.length, blocked_count) : '';
+-		drawStats();
+-
+-		const q = filter_el.value.trim().toLowerCase(), only_blocked = blocked_el.checked;
+-		let rows = [];
+-		for (let i = entries.length - 1; i >= 0 && rows.length < 300; i--) {
+-			const e = entries[i];
+-			const client = clientName(e.client);
+-			const rule = e.label || (e.result === 'blocked' ? e.rule :
+-				(e.result === 'answered') ? _('Local DNS records') : _('DNS server'));
+-			if (only_blocked && e.result !== 'blocked')
+-				continue;
+-			if (q && ![e.domain, client, rule || ''].some((v) => String(v).toLowerCase().includes(q)))
+-				continue;
++		/* The filter is one client when it is the address or the name of one
++		 * as a whole (a click on it), else a part of a domain, client or rule */
++		const q = filter_el.value.trim().toLowerCase();
++		const is_client = (e) => e.client === q || clientName(e.client).toLowerCase() === q;
++		const one_client = !!q && entries.some(is_client);
++		const found = !q ? () => true : one_client ? is_client :
++			(e) => [ e.domain, clientName(e.client), ruleName(e) ].some((v) => String(v).toLowerCase().includes(q));
++		/* the last queries are counted among those the filter leaves */
++		const shown = (accept) => {
++			const list = entries.filter(accept), n = parseInt(period_el.value), since = Date.now() / 1000 - n;
++			return (n < 0) ? list.slice(n) : n ? list.filter((e) => e.time >= since) : list;
++		};
+ 
+-			const blocked = (e.result === 'blocked');
+-			rows.push(E('tr', { 'class': 'tr' }, [
+-				E('td', { 'class': 'td' }, when(e.time)),
+-				E('td', { 'class': 'td' }, [ client ]),
+-				domainCell(e.domain, e.type),
+-				E('td', { 'class': 'td' }, e.type),
+-				E('td', { 'class': 'td', 'style': (blocked || e.result === 'error') ? 'color: red;' : null }, [
+-					blocked ? _('blocked (%s)').format(e.rcode) :
+-					(e.result === 'answered') ? (e.answer ? _('local answer: %s').format(e.answer.join(', ')) :
+-						_('local answer (%s)').format(e.rcode)) :
+-					(e.result === 'cached') ? _('%s (cache)').format(e.rcode) : e.rcode ]),
+-				E('td', { 'class': 'td', 'title': e.rule ? ruleSets(e.rule) : null }, [ rule || '' ]),
+-				E('td', { 'class': 'td' }, (e.result === 'answered') ? '' : E('button', {
+-					'class': 'btn cbi-button ' + (blocked ? 'cbi-button-positive' : 'cbi-button-negative'),
+-					'title': blocked ? _('Add the exception %s').format('@@||' + e.domain + '^$important') :
+-						_('Add the rule %s').format('||' + e.domain + '^'),
+-					'click': ui.createHandlerFn(this, addRule, e, blocked ? 'allow' : 'block')
+-				}, blocked ? _('Allow') : _('Block')))
+-			]));
+-		}
++		const queries = shown((e) => found(e) && (!blocked_el.checked || e.result === 'blocked')),
++		      rows = queries.slice(-300).reverse();
++		dom.content(counts_el, (journal == null) ? [] : [
++			_('%d queries, %d blocked').format(queries.length, queries.filter((e) => e.result === 'blocked').length),
++			(rows.length < queries.length) ? '; ' + _('the last %d are shown').format(rows.length) : '',
++			'. ',
++			/* the oldest one it has */
++			entries.length ? _('The journal has queries since %s.').format(when(entries[0].time)) : ''
++		]);
++		clear_el.disabled = !filter_el.value;
++		drawStats(shown(found), shown(one_client ? () => true : found));
+ 
+ 		dom.content(table, [
+ 			E('tr', { 'class': 'tr table-titles' }, [
+-				E('th', { 'class': 'th' }, _('Time')),
+-				E('th', { 'class': 'th' }, _('Client')),
+-				E('th', { 'class': 'th' }, _('Domain')),
+-				E('th', { 'class': 'th' }, _('Type')),
+-				E('th', { 'class': 'th' }, _('Result')),
+-				E('th', { 'class': 'th' }, _('DNS rule')),
+-				E('th', { 'class': 'th' })
+-			]),
+-			...(rows.length ? rows : [ E('tr', { 'class': 'tr placeholder' },
++				[ _('Time'), '6em' ],
++				[ _('Client'), 'clamp(9.5em, 20vw - 2.7em, 17em)' ],
++				[ _('Domain'), 'auto' ],
++				[ _('Type'), '5.5em' ],
++				[ _('Result'), 'clamp(8.5em, 17vw - 1.5em, 15.5em)' ],
++				[ _('DNS rule'), 'clamp(7.5em, 11vw, 11em)' ],
++				[ '', '9.5em' ]
++			].map((c) => E('th', { 'class': 'th', 'style': 'width: %s;'.format(c[1]) }, c[0]))),
++			...(rows.length ? rows.map((e) => {
++				const blocked = (e.result === 'blocked');
++				return E('tr', { 'class': 'tr' }, [
++					cell(when(e.time)),
++					clientCell(e.client),
++					domainCell(e.domain, e.type),
++					cell(e.type),
++					cell(blocked ? _('blocked (%s)').format(e.rcode) :
++						(e.result === 'answered') ? (e.answer ? _('local answer: %s').format(e.answer.join(', ')) :
++							_('local answer (%s)').format(e.rcode)) :
++						(e.result === 'cached') ? _('%s (cache)').format(e.rcode) : e.rcode,
++						{ 'style': (blocked || e.result === 'error') ? 'color: red;' : null }),
++					cell(ruleName(e), { 'title': e.rule ? ruleSets(e.rule) : null }),
++					cell((e.result === 'answered') ? '' : E('button', {
++						'class': 'btn cbi-button ' + (blocked ? 'cbi-button-positive' : 'cbi-button-negative'),
++						/* both of the same width */
++						'style': 'max-width: 12em; padding: 0 .5em; width: 100%;',
++						'title': blocked ? _('Add the exception %s').format('@@||' + e.domain + '^$important') :
++							_('Add the rule %s').format('||' + e.domain + '^'),
++						'click': ui.createHandlerFn(this, addRule, e, blocked ? 'allow' : 'block')
++					}, blocked ? _('Allow') : _('Block')))
++				]);
++			}) : [ E('tr', { 'class': 'tr placeholder' },
+ 				E('td', { 'class': 'td', 'colspan': 7 },
+-					loaded ? _('No queries.') : _('Collecting data...'))) ])
++					(journal != null) ? _('No queries.') : _('Collecting data...'))) ])
+ 		]);
+ 	};
+ 
++	const clear_el = E('button', {
++		'class': 'btn cbi-button',
++		'style': 'flex: none;',
++		'title': _('Clear the filter'),
++		'click': () => {
++			filter_el.value = '';
++			draw();
++		}
++	}, '\u00d7');
++	const bar = E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap; gap: .5em 1em; margin-bottom: .5em;' }, [
++		E('span', { 'style': 'display: flex; gap: .25em; min-width: 0;' }, [ filter_el, clear_el ]),
++		period_el,
++		E('label', { 'style': 'white-space: nowrap;' }, [ blocked_el, ' ', _('Blocked only') ]),
++		E('label', { 'style': 'white-space: nowrap;' }, [ stats_el, ' ', _('Statistics') ])
++	]);
++
+ 	filter_el.addEventListener('input', draw);
+ 	blocked_el.addEventListener('change', draw);
+ 	stats_el.addEventListener('change', draw);
+-	period_el.addEventListener('change', drawStats);
++	period_el.addEventListener('change', draw);
+ 	/* new rows move the others down: no refresh under the pointer */
+ 	table.addEventListener('mouseenter', () => {
+ 		paused = true;
+@@ -681,7 +715,11 @@ function getDnsJournal() {
+ 	});
+ 
+ 	poll.add(L.bind(() => {
+-		return fs.read_direct(hp_dir + '/dns-journal.log', 'text').then((res) => {
++		return fs.read_direct(hp_dir + '/dns-journal.log', 'text').catch(() => '').then((res) => {
++			/* nothing new: the page stays as it is, but for a period */
++			if (res === journal && !(period_el.value > 0))
++				return;
++			journal = res;
+ 			entries = res.split('\n').map((l) => {
+ 				try {
+ 					return l ? JSON.parse(l) : null;
+@@ -689,10 +727,6 @@ function getDnsJournal() {
+ 					return null;
+ 				}
+ 			}).filter((e) => e && e.domain);
+-		}).catch(() => {
+-			entries = [];
+-		}).then(() => {
+-			loaded = true;
+ 			if (!paused)
+ 				draw();
+ 		});
+@@ -702,11 +736,6 @@ function getDnsJournal() {
+ 	return E('div', { 'class': 'cbi-map' }, [
+ 		E('h3', { 'name': 'content', 'style': 'align-items: center; display: flex;' }, [
+ 			_('DNS journal'),
+-			counts_el,
+-			filter_el,
+-			E('label', { 'style': 'margin-left: 8px;' }, [ blocked_el, ' ', _('Blocked only') ]),
+-			E('label', { 'style': 'margin-left: 8px;' }, [ stats_el, ' ', _('Statistics') ]),
+-			period_el,
+ 			E('button', {
+ 				'class': 'btn cbi-button cbi-button-action',
+ 				'style': 'margin-left: 4px;',
+@@ -716,12 +745,15 @@ function getDnsJournal() {
+ 			}, [ _('Clean log') ])
+ 		]),
+ 		E('div', { 'class': 'cbi-section' }, [
++			bar,
++			E('div', { 'style': 'display: flex; flex-wrap: wrap; gap: 0 1em; justify-content: space-between; margin-bottom: .5em;' }, [
++				counts_el,
++				pause_el
++			]),
+ 			stats_div,
+ 			table,
+-			E('div', { 'style': 'display: flex; justify-content: space-between;' }, [
+-				pause_el,
+-				E('small', {}, _('Refresh every %s seconds.').format(L.env.pollinterval))
+-			])
++			E('div', { 'style': 'text-align: right;' },
++				E('small', {}, _('Refresh every %s seconds.').format(L.env.pollinterval)))
+ 		])
+ 	]);
+ }
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index d05ce4a4..f946a6a0 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4162,10 +4162,6 @@ msgstr "перед восстановлением"
+ msgid "by hand"
+ msgstr "вручную"
+ 
+-#: htdocs/luci-static/resources/view/homeproxy/status.js
+-msgid "%d queries in the period, %d blocked."
+-msgstr "За период %d запросов, заблокировано %d."
+-
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "Clients left out of the journal"
+ msgstr "Клиенты вне журнала"
+@@ -4487,3 +4483,27 @@ msgstr "доменов: %d, адресов: %d"
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "depends on the client"
+ msgstr "зависит от клиента"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "last 25 queries"
++msgstr "последние 25 запросов"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "last 100 queries"
++msgstr "последние 100 запросов"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Show only the queries of this client"
++msgstr "Показать только запросы этого клиента"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Show the queries of all clients"
++msgstr "Показать запросы всех клиентов"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Clear the filter"
++msgstr "Очистить фильтр"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "the last %d are shown"
++msgstr "показаны последние %d"

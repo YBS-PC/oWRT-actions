@@ -1,0 +1,560 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 02:02:39 +0000
+Subject: [PATCH] feat(luci): a pasted list becomes one item per value
+Requires: 045-dns-journal-options 053-domain-check-in-time 063-any-section-name
+
+A list copied from somewhere and pasted into a field with several values
+(domains, suffixes, keywords, regular expressions, addresses, ports) was
+added as one item with blanks in it, and saving the form refused it.
+
+The text is split at line breaks, blanks, tabs, commas, semicolons, quotes
+and brackets now (regular expressions only at white space), and "+" or Enter
+adds an item per value, without those the list has already. Comments of a
+pasted text ("#", "!") are left out. A value that is not valid stays in the
+field with the reason, the others are added. Names are written the way
+sing-box compares them: lower case, no dot at the end, "*.example.com" as
+".example.com", an international name in Punycode. A regular expression that
+RE2 of sing-box does not take is refused, and so is a subnet with a mask
+instead of a prefix length (192.0.2.0/255.255.255.0): sing-box would refuse
+the whole configuration.
+
+A list of more than 15 items scrolls in itself, with a finger too: LuCI
+would move the item under it. Adding thousands of values takes about a
+second: LuCI compares each item with all the others. LuCI saves the changed
+options of a section in one request and uhttpd takes 64 KB, so changed lists
+longer than that are refused with a message instead of a failed save.
+
+config_load of the init script joins the values of a list one by one, which
+took seconds for thousands of them, several times in a restart. The script
+reads no list, so it skips them.
+
+Checked in Chromium with luci-base: pasted text in every kind of field, a
+mix of valid and wrong values, a field with choices, deleting, saving and
+what is written to UCI, scrolling with a finger; 121 regular expressions,
+the same verdict as RE2 of Go; 2500 names added in 0.9 s and saved in 0.7 s,
+126 KB refused. config_load with 3000 values: 1.7 s before, 0.01 s now.
+---
+ htdocs/luci-static/resources/homeproxy.js     | 263 ++++++++++++++++++
+ .../resources/view/homeproxy/client.js        |  76 ++---
+ po/ru/homeproxy.po                            |  16 ++
+ root/etc/init.d/homeproxy                     |   6 +
+ 4 files changed, 326 insertions(+), 35 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/homeproxy.js b/htdocs/luci-static/resources/homeproxy.js
+index f87a7952..233fe1ce 100644
+--- a/htdocs/luci-static/resources/homeproxy.js
++++ b/htdocs/luci-static/resources/homeproxy.js
+@@ -6,11 +6,13 @@
+ 
+ 'use strict';
+ 'require baseclass';
++'require dom';
+ 'require form';
+ 'require fs';
+ 'require rpc';
+ 'require uci';
+ 'require ui';
++'require validation';
+ 
+ /* What some fields take for something else than a section */
+ const RESERVED_IDS = [ 'nil', 'same', 'urltest', 'fallback' ];
+@@ -33,7 +35,268 @@ function sectionIdOf(uciconfig, name) {
+ 	return free;
+ }
+ 
++/* The error of a value for a datatype of LuCI, null when it fits: LuCI itself
++ * checks only the whole text of an input */
++function datatypeError(datatype, value) {
++	const check = {
++		factory: validation,
++		value: value,
++		error: null,
++		assert(condition, message) {
++			this.error = condition ? null : message;
++			return !!condition;
++		},
++		apply(type, value, args) {
++			if (value != null)
++				this.value = value;
++			return validation.types[type].apply(this, args);
++		}
++	};
++	const [ func, args ] = validation.compile(datatype || 'string');
++	return func.apply(check, args) ? null : check.error;
++}
++
++/* sing-box compares names as they are with the lower-case name of a query,
++ * without its last dot, an international name in Punycode */
++function hostName(v) {
++	v = v.toLowerCase().replace(/\.$/, '');
++	if (v.match(/[^\x00-\x7f]/))
++		try {
++			v = new URL('http://' + v).hostname;
++		} catch(e) { }
++	return v;
++}
++
++/* sing-box refuses the whole configuration for a regular expression that RE2
++ * does not take. The browser checks it, but for the differences below. */
++function regexError(v) {
++	/* only RE2: "(?i)", "(?P<name>", "\Qtext\E", "]" as the first character
++	 * of a class */
++	const js = v.replace(/\\Q[^]*?(?:\\E|$)|\\[^]|\[(\^?)(\]?)((?:\\[^]|[^\\\]])*)|\(\?(?:P(?=<)|[imsU-]+([:)]))/g,
++		(m, not, first, body, end) =>
++			(m[0] === '[') ? '[' + not + (first && '\\]') + body :
++			(m[0] === '(') ? (end === ')' ? '' : '(?' + (end ?? '')) :
++			(m[1] === 'Q') ? '_' : m);
++	/* only the browser: lookaround, backreferences and some other escapes,
++	 * more than 1000 repeats */
++	const rest = js
++		.replace(/\\(?:[^0-9A-Za-z\x80-\uffff]|[AbBzdDsSwWafnrtv]|x[0-9A-Fa-f]{2}|[pP](?:[A-Z]|\{\^?\w+\}))/g, '_')
++		.replace(/\[[^\]]*\]/g, '_');
++	let ok = !rest.match(/\\|\(\?<?[=!]/) &&
++		![ ...rest.matchAll(/\{(\d+),?(\d*)\}/g) ].some((m) => m[1] > 1000 || m[2] > 1000);
++	try {
++		new RegExp(js);
++	} catch(e) {
++		ok = false;
++	}
++	return ok ? null : _('valid regular expression, without lookaround and backreferences');
++}
++
++/* What the values of a list are (valuetype of CBIValueList): how a value is
++ * written for sing-box and what is wrong with it; without a valuetype the
++ * datatype of the option decides */
++const VALUE_TYPES = {
++	domain: {
++		normalize: hostName,
++		error: (v) => datatypeError('hostname', v)
++	},
++	/* "*.example.com" of other formats is ".example.com": subdomains only */
++	domain_suffix: {
++		normalize: (v) => v.replace(/^(\*?\.)?(.*)$/, (m, dot, name) => (dot ? '.' : '') + hostName(name)),
++		error: (v) => datatypeError('hostname', v.replace(/^\./, ''))
++	},
++	domain_keyword: {
++		normalize: (v) => v.toLowerCase(),
++		error: (v) => v.match(/^[a-z0-9_.-]+$/) ? null : _('a part of a domain name')
++	},
++	domain_regex: {
++		separator: /\s+/,
++		error: regexError
++	}
++};
++
++/* uhttpd takes 64 KB in a request, and the changed lists of a section are
++ * saved in one */
++const LISTS_MAX_SIZE = 60000;
++
++/* A list where a text of several values, pasted from another list with line
++ * breaks, blanks or tabs between them, is added as an item per value. For LuCI
++ * the text is one value. */
++const UIValueList = ui.DynamicList.extend({
++	__init__(values, choices, options) {
++		this.super('__init__', [ values, choices, Object.assign({}, options, {
++			datatype: 'string',
++			/* the text of the input, and '' for the list itself: a text left
++			 * in the input is not lost silently when the form is saved */
++			validate: (text) => {
++				const given = this.split(text || this.inputText()), wrong = given.find(options.error);
++				if (wrong != null)
++					return (given.length > 1 ? wrong + ': ' : '') + options.error(wrong);
++				return options.listError();
++			}
++		}) ]);
++	},
++
++	inputText() {
++		const input = this.node?.querySelector('.add-item > input[type="text"]');
++		return input ? input.value : '';
++	},
++
++	split(text) {
++		return [ ...new Set(String(text ?? '').split(this.options.separator).filter((v) => v).map(this.options.normalize)) ];
++	},
++
++	render() {
++		/* LuCI compares each item it adds with all the others, minutes for a
++		 * list of thousands */
++		const values = this.values;
++		this.values = [];
++		const dl = this.super('render', []);
++		this.values = values;
++		this.insertItems(dl, values);
++
++		dl.addEventListener('cbi-dynlist-change', () => this.limitHeight(dl));
++		/* LuCI moves the touched item, a long list has to scroll */
++		dl.addEventListener('touchstart', (ev) => {
++			if (dl.style.maxHeight && ev.target.closest('.item'))
++				ev.stopPropagation();
++		}, { capture: true, passive: true });
++		dl.addEventListener('paste', (ev) => {
++			const text = ev.clipboardData?.getData('text') || '';
++			if (!text.match(/[\r\n]/) || !dom.matches(ev.target, 'input'))
++				return;
++
++			/* an input has no line breaks: blanks for them, no comments */
++			ev.preventDefault();
++			ev.target.setRangeText(text.split(/[\r\n]+/).map((l) => l.replace(/^\s*!.*|(^|\s)#.*/, '').trim()).filter((l) => l).join(' '),
++				ev.target.selectionStart, ev.target.selectionEnd, 'end');
++			ev.target.dispatchEvent(new Event('keyup'));
++		});
++
++		return dl;
++	},
++
++	insertItems(dl, values, flash) {
++		const have = new Set(Array.from(dl.querySelectorAll('.item > input[type="hidden"]'), (i) => i.value)),
++		      items = document.createDocumentFragment();
++		for (const v of values) {
++			if (have.has(v))
++				continue;
++			have.add(v);
++
++			let label = this.choices?.[v];
++			if (dom.elem(label))
++				label = label.cloneNode(true);
++			items.appendChild(E('div', { 'class': flash ? 'item flash' : 'item', 'tabindex': 0, 'draggable': true }, [
++				E('span', {}, [ label ?? v ]),
++				E('input', { 'type': 'hidden', 'name': this.options.name, 'value': v })
++			]));
++		}
++		dl.insertBefore(items, dl.querySelector('.add-item'));
++		this.limitHeight(dl);
++	},
++
++	/* a long list scrolls in itself, with the input in sight */
++	limitHeight(dl) {
++		const long = dl.querySelectorAll('.item').length > 15, add = dl.querySelector('.add-item');
++		dl.style.display = long ? 'block' : '';
++		dl.style.width = long ? 'fit-content' : '';
++		dl.style.maxHeight = long ? '30em' : '';
++		dl.style.overflowY = long ? 'auto' : '';
++		add.style.position = long ? 'sticky' : '';
++		add.style.bottom = long ? '0' : '';
++	},
++
++	addValues(dl, values) {
++		if (!values.length)
++			return;
++		this.insertItems(dl, values, true);
++		dl.scrollTop = dl.scrollHeight;
++		this.dispatchCbiDynlistChange(dl, values[values.length - 1]);
++	},
++
++	/* the values that fit become items, the others stay in the input */
++	addText(dl, input) {
++		const given = this.split(input.value);
++		this.addValues(dl, given.filter((v) => !this.options.error(v)));
++		input.value = given.filter((v) => this.options.error(v)).join(' ');
++		input.dispatchEvent(new Event('keyup'));
++	},
++
++	handleClick(ev) {
++		if (!this.options.disabled && dom.matches(ev.target, '.add-item > .cbi-button-add'))
++			this.addText(ev.currentTarget, ev.target.previousElementSibling);
++		else
++			this.super('handleClick', [ ev ]);
++	},
++
++	handleKeydown(ev) {
++		if (ev.keyCode === 13 && dom.matches(ev.target, '.add-item > .cbi-input-text')) {
++			this.addText(ev.currentTarget, ev.target);
++			ev.preventDefault();
++		} else
++			this.super('handleKeydown', [ ev ]);
++	},
++
++	/* a field with choices: a typed text, not one of them */
++	handleDropdownChange(ev) {
++		const picked = ev.detail.value?.element;
++		if (!picked?.hasAttribute('created'))
++			return this.super('handleDropdownChange', [ ev ]);
++
++		ev.detail.instance.setValues(ev.detail.element, null);
++		this.addValues(ev.currentTarget, this.split(ev.detail.value.value));
++		/* the dropdown is not done with it yet */
++		window.setTimeout(() => picked.remove(), 0);
++	},
++
++	getValue() {
++		/* as with LuCI, a text not added yet counts */
++		return [ ...new Set([
++			...Array.from(this.node.querySelectorAll('.item > input[type="hidden"]'), (i) => i.value),
++			...this.split(this.inputText()).filter((v) => !this.options.error(v))
++		]) ];
++	}
++});
++
++const CBIValueList = form.DynamicList.extend({
++	__name__: 'CBI.ValueList',
++
++	renderWidget(section_id, _option_index, cfgvalue) {
++		const type = VALUE_TYPES[this.valuetype] || {}, validate = this.getValidator(section_id);
++
++		return new UIValueList(L.toArray(cfgvalue ?? this.default), this.transformChoices(), {
++			id: this.cbid(section_id),
++			sort: this.keylist,
++			optional: this.optional || this.rmempty,
++			placeholder: this.placeholder,
++			disabled: this.readonly ?? this.map.readonly,
++			/* lists of names, addresses and ports in other formats: "a", 'b'; [c] */
++			separator: type.separator || /[\s,;"'`\[\]]+/,
++			normalize: type.normalize || ((v) => v),
++			/* the message for a value, null when it fits */
++			error: (v) => {
++				const expected = type.error ? type.error(v) : datatypeError(this.datatype, v);
++				if (expected)
++					return _('Expecting: %s').format(expected);
++				const res = validate(v);
++				return (res === true) ? null : res;
++			},
++			listError: () => {
++				const size = this.section.children.filter((o) => o instanceof CBIValueList).reduce((n, o) => {
++					const text = JSON.stringify(o.formvalue(section_id) || []);
++					return (text === JSON.stringify(L.toArray(o.cfgvalue(section_id)))) ? n : n + text.length;
++				}, 0);
++				return (size <= LISTS_MAX_SIZE) ? true :
++					_('The lists are too long to be saved: %d KB, up to %d KB fit. Divide them between several rule sets.').format(size / 1000, LISTS_MAX_SIZE / 1000);
++			}
++		}).render();
++	}
++});
++
+ return baseclass.extend({
++	CBIValueList: CBIValueList,
++
+ 	dns_strategy: {
+ 		'': _('Default'),
+ 		'prefer_ipv4': _('Prefer IPv4'),
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index e1ea03dd..6cfe5845 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1087,26 +1087,29 @@ return view.extend({
+ 		so.depends('action', 'resolve');
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_host', form.DynamicList, 'domain', _('Domain name'),
++		so = ss.taboption('field_host', hp.CBIValueList, 'domain', _('Domain name'),
+ 			_('Match full domain.'));
+-		so.datatype = 'hostname';
++		so.valuetype = 'domain';
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_host', form.DynamicList, 'domain_suffix', _('Domain suffix'),
++		so = ss.taboption('field_host', hp.CBIValueList, 'domain_suffix', _('Domain suffix'),
+ 			_('Match domain suffix.'));
++		so.valuetype = 'domain_suffix';
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_host', form.DynamicList, 'domain_keyword', _('Domain keyword'),
++		so = ss.taboption('field_host', hp.CBIValueList, 'domain_keyword', _('Domain keyword'),
+ 			_('Match domain using keyword.'));
++		so.valuetype = 'domain_keyword';
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_host', form.DynamicList, 'domain_regex', _('Domain regex'),
++		so = ss.taboption('field_host', hp.CBIValueList, 'domain_regex', _('Domain regex'),
+ 			_('Match domain using regular expression.'));
++		so.valuetype = 'domain_regex';
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_host', form.DynamicList, 'source_ip_cidr', _('Source IP CIDR'),
++		so = ss.taboption('field_host', hp.CBIValueList, 'source_ip_cidr', _('Source IP CIDR'),
+ 			_('Match source IP CIDR.'));
+-		so.datatype = 'or(cidr, ipaddr)';
++		so.datatype = 'or(cidr, ipaddr("nomask"))';
+ 		so.modalonly = true;
+ 		/* the addresses of known clients (DHCP and others) to pick */
+ 		addHostHints(so, hosts);
+@@ -1114,30 +1117,30 @@ return view.extend({
+ 		so = ss.taboption('field_host', form.Flag, 'source_ip_is_private', _('Match private source IP'));
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_host', form.DynamicList, 'ip_cidr', _('IP CIDR'),
++		so = ss.taboption('field_host', hp.CBIValueList, 'ip_cidr', _('IP CIDR'),
+ 			_('Match IP CIDR.'));
+-		so.datatype = 'or(cidr, ipaddr)';
++		so.datatype = 'or(cidr, ipaddr("nomask"))';
+ 		so.modalonly = true;
+ 
+ 		so = ss.taboption('field_host', form.Flag, 'ip_is_private', _('Match private IP'));
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_port', form.DynamicList, 'source_port', _('Source port'),
++		so = ss.taboption('field_port', hp.CBIValueList, 'source_port', _('Source port'),
+ 			_('Match source port.'));
+ 		so.datatype = 'port';
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_port', form.DynamicList, 'source_port_range', _('Source port range'),
++		so = ss.taboption('field_port', hp.CBIValueList, 'source_port_range', _('Source port range'),
+ 			_('Match source port range. Format as START:/:END/START:END.'));
+ 		so.validate = hp.validatePortRange;
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_port', form.DynamicList, 'port', _('Port'),
++		so = ss.taboption('field_port', hp.CBIValueList, 'port', _('Port'),
+ 			_('Match port.'));
+ 		so.datatype = 'port';
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_port', form.DynamicList, 'port_range', _('Port range'),
++		so = ss.taboption('field_port', hp.CBIValueList, 'port_range', _('Port range'),
+ 			_('Match port range. Format as START:/:END/START:END.'));
+ 		so.validate = hp.validatePortRange;
+ 		so.modalonly = true;
+@@ -1334,7 +1337,7 @@ return view.extend({
+ 		so.placeholder = '1000';
+ 		so.depends('journal', '1');
+ 
+-		so = ss.option(form.DynamicList, 'journal_exclude', _('Clients left out of the journal'),
++		so = ss.option(hp.CBIValueList, 'journal_exclude', _('Clients left out of the journal'),
+ 			_('The queries of these addresses are not written to the journal and are not in the statistics; the DNS rules work for them as before. 127.0.0.1 and ::1: the router itself.'));
+ 		so.datatype = 'or(ip4addr("nomask"), ip6addr("nomask"))';
+ 		so.value('127.0.0.1', _('this router'));
+@@ -1711,26 +1714,29 @@ return view.extend({
+ 		so.depends('action', 'predefined');
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_host', form.DynamicList, 'domain', _('Domain name'),
++		so = ss.taboption('field_host', hp.CBIValueList, 'domain', _('Domain name'),
+ 			_('Match full domain.'));
+-		so.datatype = 'hostname';
++		so.valuetype = 'domain';
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_host', form.DynamicList, 'domain_suffix', _('Domain suffix'),
++		so = ss.taboption('field_host', hp.CBIValueList, 'domain_suffix', _('Domain suffix'),
+ 			_('Match domain suffix.'));
++		so.valuetype = 'domain_suffix';
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_host', form.DynamicList, 'domain_keyword', _('Domain keyword'),
++		so = ss.taboption('field_host', hp.CBIValueList, 'domain_keyword', _('Domain keyword'),
+ 			_('Match domain using keyword.'));
++		so.valuetype = 'domain_keyword';
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_host', form.DynamicList, 'domain_regex', _('Domain regex'),
++		so = ss.taboption('field_host', hp.CBIValueList, 'domain_regex', _('Domain regex'),
+ 			_('Match domain using regular expression.'));
++		so.valuetype = 'domain_regex';
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_host', form.DynamicList, 'source_ip_cidr', _('Source IP CIDR'),
++		so = ss.taboption('field_host', hp.CBIValueList, 'source_ip_cidr', _('Source IP CIDR'),
+ 			_('Match source IP CIDR.'));
+-		so.datatype = 'or(cidr, ipaddr)';
++		so.datatype = 'or(cidr, ipaddr("nomask"))';
+ 		so.modalonly = true;
+ 		/* the addresses of known clients (DHCP and others) to pick */
+ 		addHostHints(so, hosts);
+@@ -1738,31 +1744,31 @@ return view.extend({
+ 		so = ss.taboption('field_host', form.Flag, 'source_ip_is_private', _('Match private source IP'));
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_host', form.DynamicList, 'ip_cidr', _('IP CIDR'),
++		so = ss.taboption('field_host', hp.CBIValueList, 'ip_cidr', _('IP CIDR'),
+ 			_('Match IP CIDR with query response. Current rule will be skipped if not match.'));
+-		so.datatype = 'or(cidr, ipaddr)';
++		so.datatype = 'or(cidr, ipaddr("nomask"))';
+ 		so.modalonly = true;
+ 
+ 		so = ss.taboption('field_host', form.Flag, 'ip_is_private', _('Match private IP'),
+ 			_('Match private IP with query response.'));
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_port', form.DynamicList, 'source_port', _('Source port'),
++		so = ss.taboption('field_port', hp.CBIValueList, 'source_port', _('Source port'),
+ 			_('Match source port.'));
+ 		so.datatype = 'port';
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_port', form.DynamicList, 'source_port_range', _('Source port range'),
++		so = ss.taboption('field_port', hp.CBIValueList, 'source_port_range', _('Source port range'),
+ 			_('Match source port range. Format as START:/:END/START:END.'));
+ 		so.validate = hp.validatePortRange;
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_port', form.DynamicList, 'port', _('Port'),
++		so = ss.taboption('field_port', hp.CBIValueList, 'port', _('Port'),
+ 			_('Match port.'));
+ 		so.datatype = 'port';
+ 		so.modalonly = true;
+ 
+-		so = ss.taboption('field_port', form.DynamicList, 'port_range', _('Port range'),
++		so = ss.taboption('field_port', hp.CBIValueList, 'port_range', _('Port range'),
+ 			_('Match port range. Format as START:/:END/START:END.'));
+ 		so.validate = hp.validatePortRange;
+ 		so.modalonly = true;
+@@ -1967,18 +1973,18 @@ return view.extend({
+ 		/* WAN IP policy start */
+ 		ss.tab('wan_ip_policy', _('WAN IP Policy'));
+ 
+-		so = ss.taboption('wan_ip_policy', form.DynamicList, 'wan_proxy_ipv4_ips', _('Proxy IPv4 IP-s'));
+-		so.datatype = 'or(ip4addr, cidr4)';
++		so = ss.taboption('wan_ip_policy', hp.CBIValueList, 'wan_proxy_ipv4_ips', _('Proxy IPv4 IP-s'));
++		so.datatype = 'or(ip4addr("nomask"), cidr4)';
+ 
+-		so = ss.taboption('wan_ip_policy', form.DynamicList, 'wan_proxy_ipv6_ips', _('Proxy IPv6 IP-s'));
+-		so.datatype = 'or(ip6addr, cidr6)';
++		so = ss.taboption('wan_ip_policy', hp.CBIValueList, 'wan_proxy_ipv6_ips', _('Proxy IPv6 IP-s'));
++		so.datatype = 'or(ip6addr("nomask"), cidr6)';
+ 		so.depends('homeproxy.config.ipv6_support', '1');
+ 
+-		so = ss.taboption('wan_ip_policy', form.DynamicList, 'wan_direct_ipv4_ips', _('Direct IPv4 IP-s'));
+-		so.datatype = 'or(ip4addr, cidr4)';
++		so = ss.taboption('wan_ip_policy', hp.CBIValueList, 'wan_direct_ipv4_ips', _('Direct IPv4 IP-s'));
++		so.datatype = 'or(ip4addr("nomask"), cidr4)';
+ 
+-		so = ss.taboption('wan_ip_policy', form.DynamicList, 'wan_direct_ipv6_ips', _('Direct IPv6 IP-s'));
+-		so.datatype = 'or(ip6addr, cidr6)';
++		so = ss.taboption('wan_ip_policy', hp.CBIValueList, 'wan_direct_ipv6_ips', _('Direct IPv6 IP-s'));
++		so.datatype = 'or(ip6addr("nomask"), cidr6)';
+ 		so.depends('homeproxy.config.ipv6_support', '1');
+ 		/* WAN IP policy end */
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 4bb9ddb0..89525763 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4439,3 +4439,19 @@ msgstr "в наборе «%s», числа указаны там"
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "Not all of its lists were searched for the domain: no time left."
+ msgstr "Не все его списки просмотрены на этот домен: не хватило времени."
++
++#: htdocs/luci-static/resources/homeproxy.js
++msgid "a part of a domain name"
++msgstr "часть доменного имени"
++
++#: htdocs/luci-static/resources/homeproxy.js
++msgid "valid regular expression, without lookaround and backreferences"
++msgstr "верное регулярное выражение, без просмотра вперёд и назад и обратных ссылок"
++
++#: htdocs/luci-static/resources/homeproxy.js
++msgid ""
++"The lists are too long to be saved: %d KB, up to %d KB fit. Divide them "
++"between several rule sets."
++msgstr ""
++"Списки слишком длинные, чтобы их сохранить: %d КБ, помещается до %d КБ. "
++"Разделите их между несколькими наборами правил."
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index a8441646..5331b56b 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -27,6 +27,12 @@ log() {
+ 	echo -e "$(date "+%Y-%m-%d %H:%M:%S") [DAEMON] $*" >> "$LOG_PATH"
+ }
+ 
++# config_load joins the values of a list one by one: seconds for a rule with
++# thousands of domains, several times in a restart. No list is needed here.
++list() {
++	return 0
++}
++
+ # A routing mode of another build (Re:HomeProxy) works as global, as in
+ # generate_client.uc (it says so in the log) and firewall_post.ut.
+ known_routing_mode() {

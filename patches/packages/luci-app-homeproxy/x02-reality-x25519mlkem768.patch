@@ -52,7 +52,7 @@ support-x25519mlkem768=true and only for REALITY.
  6 files changed, 61 insertions(+), 3 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index eda85595..9ca2fb15 100644
+index 09cfe8f1..63d273c3 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
 @@ -436,6 +436,9 @@ function parseShareLink(uri, features) {
@@ -80,7 +80,7 @@ index eda85595..9ca2fb15 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 4bb9ddb0..13648d3f 100644
+index f946a6a0..28a67fb3 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3704,6 +3704,21 @@ msgstr "без изменений"
@@ -106,19 +106,19 @@ index 4bb9ddb0..13648d3f 100644
  msgid "Local DNS records"
  msgstr "Локальные DNS-записи"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 83820516..d13f29fb 100755
+index 55c8d619..cedc84ef 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
-@@ -20,7 +20,7 @@ import {
- 	adguard_is, adguard_build, adguard_add_answer, adguard_host_name, adguard_alias_cache, adguard_persist_prune,
+@@ -21,7 +21,7 @@ import {
  	ADGUARD_MANIFEST, ALIAS_RUN
  } from 'adguard';
+ import { list_build } from 'ruleset';
 -import { core_has_xhttp, core_supports } from 'singbox';
 +import { core_has_reality_mlkem, core_has_xhttp, core_supports } from 'singbox';
  
  const ubus = connect();
  
-@@ -567,6 +567,24 @@ function xhttp_transport(node) {
+@@ -568,6 +568,24 @@ function xhttp_transport(node) {
  }
  /* xhttp transport end */
  
@@ -143,7 +143,7 @@ index 83820516..d13f29fb 100755
  function generate_outbound(node) {
  	if (type(node) !== 'object' || isEmpty(node))
  		return null;
-@@ -666,7 +684,8 @@ function generate_outbound(node) {
+@@ -667,7 +685,8 @@ function generate_outbound(node) {
  			reality: (node.tls_reality === '1') ? {
  				enabled: true,
  				public_key: node.tls_reality_public_key,
@@ -186,7 +186,7 @@ index 2346f2c2..ad89c881 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 9e062bff..41f0f3c2 100644
+index 2b42bcb8..e8f5f5a2 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -10,7 +10,7 @@
@@ -198,7 +198,7 @@ index 9e062bff..41f0f3c2 100644
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1400,6 +1400,7 @@ const methods = {
+@@ -1410,6 +1410,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = core_has_xhttp();

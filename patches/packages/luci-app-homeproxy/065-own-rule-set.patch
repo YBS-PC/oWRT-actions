@@ -1,0 +1,513 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 02:10:23 +0000
+Subject: [PATCH] feat: own rule sets of domains and addresses
+Requires: 031-local-dns-records 032-dns-check-journal-stats 039-adguard-built-on-flash 051-journal-own-rules 054-restart-once 056-core-probe 064-paste-lists
+
+A new type of rule set, "Own list": domains, suffixes, keywords, regular
+expressions and addresses entered in LuCI, with the same fields as in a
+routing rule. One list can be named by several rules, routing rules and DNS
+rules alike.
+
+- ruleset.uc: the generator writes the list as a source rule set and lets
+  sing-box compile it into a binary one (.srs) in
+  /var/run/homeproxy/ruleset, which is RAM. It is made again after a reboot
+  and when the list has changed; the same list is not compiled twice. When
+  sing-box refuses the new configuration, the lists of the running one are
+  put back with it.
+- An address or a regular expression sing-box cannot take is left out with a
+  line in the log, the other entries work. A list that cannot be built is
+  left out of the rule, and a rule with no rule set left is skipped (the
+  message for that says so).
+- In a DNS rule only the names of the list count: as long as sing-box takes
+  addresses there, it compares the answers with them and goes on to the next
+  rule when the server fails. Such a rule gets a copy without the addresses.
+  With "Rule set IP CIDR as source IP" the copy has them as addresses of
+  clients, so a list may have nothing else: a DNS rule with only ip_cidr in
+  its rule sets can make sing-box 1.14 refuse the configuration.
+- The table of the rule sets shows the names of the type and the format
+  instead of the values of the settings, and how many domains and addresses
+  a list has. "Check a domain or an address" knows the list by its name and
+  says when it depends on the client.
+- "Allow" of the DNS journal adds the exception to the AdGuard rule sets of
+  the DNS rule only when the rule blocks by nothing else. With own lists,
+  other rule sets or names in the rule, or an inverted one, the exception
+  had no effect; the name goes to "DNS journal: allowed" now.
+
+Without own lists the generated configuration is the same as before.
+
+Checked with "sing-box check" on the three cores (official and extended) and
+both ucode versions of 25.12: lists with names, addresses, both, empty, with
+wrong entries, of clients, in an inverted rule, with backup servers, together
+with AdGuard lists, in the old and the new mode of the DNS rules; live DNS
+answers in both modes, by name and by client; "Allow" for four kinds of DNS
+rules; a refused configuration; the form in Chromium with luci-base.
+---
+ .../resources/view/homeproxy/client.js        |  53 ++++++++-
+ .../resources/view/homeproxy/status.js        |   3 +-
+ po/ru/homeproxy.po                            |  32 ++++++
+ root/etc/homeproxy/scripts/generate_client.uc |  50 ++++++++-
+ root/etc/homeproxy/scripts/ruleset.uc         | 103 ++++++++++++++++++
+ root/etc/init.d/homeproxy                     |   5 +
+ root/usr/share/rpcd/ucode/luci.homeproxy      |  34 ++++--
+ 7 files changed, 261 insertions(+), 19 deletions(-)
+ create mode 100644 root/etc/homeproxy/scripts/ruleset.uc
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 6cfe5845..6f2c9278 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1811,12 +1811,23 @@ return view.extend({
+ 		so.rmempty = false;
+ 		so.editable = true;
+ 
+-		so = ss.option(form.ListValue, 'type', _('Type'));
++		/* The table shows the value of the settings as it is otherwise, and a
++		 * format where the type has none */
++		const choiceText = function(section_id) {
++			if (this.option === 'format' && ['inline', 'list'].includes(uci.get(data[0], section_id, 'type')))
++				return null;
++			return this.vallist[this.keylist.indexOf(this.cfgvalue(section_id) ?? this.default)] ?? null;
++		}
++
++		so = ss.option(form.ListValue, 'type', _('Type'),
++			_('"Own list": domains and addresses entered here. They are compiled into a binary rule set (.srs) on the router, for routing rules and DNS rules. "Rules in the settings": lines in the AdGuard filter format.'));
+ 		so.value('local', _('Local'));
+ 		so.value('remote', _('Remote'));
++		so.value('list', _('Own list'));
+ 		so.value('inline', _('Rules in the settings'));
+ 		so.default = 'remote';
+ 		so.rmempty = false;
++		so.textvalue = choiceText;
+ 
+ 		so = ss.option(form.ListValue, 'format', _('Format'),
+ 			_('An AdGuard filter list is turned into a binary rule set on the router. Lists of this format that one rule names together are joined, so their exceptions (<code>@@</code>) apply to each other. A list by URL is downloaded through homeproxy, if that fails directly; a changed local file is taken within an hour.'));
+@@ -1825,6 +1836,7 @@ return view.extend({
+ 		so.value('adguard', _('AdGuard filter list'));
+ 		so.default = 'binary';
+ 		so.rmempty = false;
++		so.textvalue = choiceText;
+ 		so.depends('type', 'local');
+ 		so.depends('type', 'remote');
+ 
+@@ -1847,6 +1859,36 @@ return view.extend({
+ 				uci.unset(data[0], section_id, 'rules');
+ 		}
+ 
++		so = ss.option(hp.CBIValueList, 'domain', _('Domain name'),
++			_('Match full domain.'));
++		so.valuetype = 'domain';
++		so.depends('type', 'list');
++		so.modalonly = true;
++
++		so = ss.option(hp.CBIValueList, 'domain_suffix', _('Domain suffix'),
++			_('Match domain suffix.'));
++		so.valuetype = 'domain_suffix';
++		so.depends('type', 'list');
++		so.modalonly = true;
++
++		so = ss.option(hp.CBIValueList, 'domain_keyword', _('Domain keyword'),
++			_('Match domain using keyword.'));
++		so.valuetype = 'domain_keyword';
++		so.depends('type', 'list');
++		so.modalonly = true;
++
++		so = ss.option(hp.CBIValueList, 'domain_regex', _('Domain regex'),
++			_('Match domain using regular expression.'));
++		so.valuetype = 'domain_regex';
++		so.depends('type', 'list');
++		so.modalonly = true;
++
++		so = ss.option(hp.CBIValueList, 'ip_cidr', _('IP CIDR'),
++			_('For routing rules. In a DNS rule only the names of the list count, unless its option "Rule set IP CIDR as source IP" is on: then these are addresses of clients.'));
++		so.datatype = 'or(cidr, ipaddr("nomask"))';
++		so.depends('type', 'list');
++		so.modalonly = true;
++
+ 		so = ss.option(form.Value, 'path', _('Path'));
+ 		so.datatype = 'file';
+ 		so.placeholder = '/etc/homeproxy/ruleset/example.json';
+@@ -1902,7 +1944,14 @@ return view.extend({
+ 		so = ss.option(form.DummyValue, '_adguard_state', _('State'),
+ 			_('Lists in the AdGuard filter format: rules taken, the time of the download. The list by URL is downloaded at once with "Update now".'));
+ 		so.modalonly = false;
+-		so.textvalue = (section_id) => renderAdguardState(section_id, data[3] || {});
++		so.textvalue = (section_id) => {
++			if (uci.get(data[0], section_id, 'type') !== 'list')
++				return renderAdguardState(section_id, data[3] || {});
++
++			const count = (...options) => options.reduce((n, o) => n + L.toArray(uci.get(data[0], section_id, o)).length, 0);
++			return _('domains: %d, addresses: %d').format(
++				count('domain', 'domain_suffix', 'domain_keyword', 'domain_regex'), count('ip_cidr'));
++		}
+ 		/* Rule set settings end */
+ 
+ 		/* ACL settings start */
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 193dff62..5b46beae 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -276,7 +276,8 @@ function getDnsCheck() {
+ 	};
+ 	const setText = (rs) => {
+ 		const state = (rs[1] === true) ? _('matches') : (rs[1] === false) ? _('does not match') :
+-			(rs[2] === 'remote') ? _('remote, not checked') : (rs[2] === 'time') ? _('not checked: no time left') : _('no file');
++			(rs[2] === 'remote') ? _('remote, not checked') : (rs[2] === 'time') ? _('not checked: no time left') :
++			(rs[2] === 'client') ? _('depends on the client') : _('no file');
+ 		return '%s (%s)'.format(rs[0], state);
+ 	};
+ 	const marks = {
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 89525763..d05ce4a4 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4455,3 +4455,35 @@ msgid ""
+ msgstr ""
+ "Списки слишком длинные, чтобы их сохранить: %d КБ, помещается до %d КБ. "
+ "Разделите их между несколькими наборами правил."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Own list"
++msgstr "Свой список"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"\"Own list\": domains and addresses entered here. They are compiled into a "
++"binary rule set (.srs) on the router, for routing rules and DNS rules. "
++"\"Rules in the settings\": lines in the AdGuard filter format."
++msgstr ""
++"«Свой список»: домены и адреса, введённые здесь. Из них на роутере "
++"собирается двоичный набор правил (.srs) — для правил маршрутизации и "
++"DNS-правил. «Правила в настройках»: строки в формате фильтров AdGuard."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"For routing rules. In a DNS rule only the names of the list count, unless "
++"its option \"Rule set IP CIDR as source IP\" is on: then these are "
++"addresses of clients."
++msgstr ""
++"Для правил маршрутизации. В DNS-правиле учитываются только имена из списка, "
++"а с его опцией «IP CIDR набора правил как источник» — ещё и адреса, как "
++"адреса клиентов."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "domains: %d, addresses: %d"
++msgstr "доменов: %d, адресов: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "depends on the client"
++msgstr "зависит от клиента"
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index ee8f1e1e..c346a599 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -20,6 +20,7 @@ import {
+ 	adguard_is, adguard_build, adguard_add_answer, adguard_host_name, adguard_alias_cache, adguard_persist_prune,
+ 	ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
++import { list_build } from 'ruleset';
+ import { core_supports } from 'singbox';
+ 
+ const ubus = connect();
+@@ -547,11 +548,39 @@ function adguard_tag(sections, user) {
+ 	return (tag in adguard_tags) ? tag : null;
+ }
+ 
++/* Own lists (see ruleset.uc) are built here too, the ones rules name. In a
++ * DNS rule only the names of a list count: with its addresses sing-box, as
++ * long as it takes them there, compares the answers with them and goes on to
++ * the next rule when the server fails. When the rule compares them with the
++ * client, the list has them as addresses of clients: a DNS rule with nothing
++ * but ip_cidr in its rule sets can make sing-box refuse the configuration. */
++let own_lists = {};
++function own_list(section, user, dns_rule) {
++	const cfg = uci.get_all(uciconfig, section), what = `rule set "${cfg.label || section}"`;
++	const kind = !(dns_rule && length(cfg.ip_cidr)) ? null :
++		(dns_rule.rule_set_ip_cidr_match_source === '1') ? 'clients' : 'names';
++	const tag = `cfg-${section}${kind ? '-' + kind : ''}-rule`;
++	if (!(tag in own_lists)) {
++		own_lists[tag] = list_build(cfg, kind);
++		if (own_lists[tag].ok && own_lists[tag].message)
++			foreign_warn(replace(what, /^r/, 'R'), own_lists[tag].message);
++	}
++
++	const list = own_lists[tag];
++	if (!list.ok)
++		foreign_warn(user, `${what} is not built (${list.message}), left out`);
++	else if (kind === 'names' && !list.names)
++		foreign_warn(user, `${what} has only addresses, a DNS rule needs names, left out`);
++	else
++		return tag;
++	return null;
++}
++
+ /* A rule set that is off or gone while a rule still names it made sing-box
+  * refuse the whole configuration ("rule-set not found"). It is left out of
+  * the rule, and the log says so; a rule with none of its rule sets left is
+  * skipped by the caller, it would match far more than meant otherwise. */
+-function get_ruleset(cfg, user) {
++function get_ruleset(cfg, user, dns_rule) {
+ 	if (isEmpty(cfg))
+ 		return null;
+ 
+@@ -566,6 +595,12 @@ function get_ruleset(cfg, user) {
+ 				push(adguard, i);
+ 			continue;
+ 		}
++		if (!isEmpty(i) && uci.get(uciconfig, i, 'type') === 'list') {
++			const tag = own_list(i, user, dns_rule);
++			if (tag)
++				push(rules, tag);
++			continue;
++		}
+ 		push(rules, isEmpty(i) ? null : 'cfg-' + i + '-rule');
+ 	}
+ 	if (length(adguard)) {
+@@ -593,7 +628,7 @@ function options_left_none(rule, options, kind, cfg) {
+ function ruleset_left_none(rules, kind, cfg) {
+ 	if (rules === null || length(rules))
+ 		return false;
+-	foreign_warn(rule_user(kind, cfg), 'none of its rule sets is on, the rule is skipped');
++	foreign_warn(rule_user(kind, cfg), 'none of its rule sets can be used, the rule is skipped');
+ 	return true;
+ }
+ /* Config helper end */
+@@ -1068,7 +1103,7 @@ if (!isEmpty(main_node)) {
+ 		if (cfg.enabled !== '1')
+ 			return;
+ 
+-		const rule_set = get_ruleset(cfg.rule_set, rule_user('DNS rule', cfg));
++		const rule_set = get_ruleset(cfg.rule_set, rule_user('DNS rule', cfg), cfg);
+ 		if (ruleset_left_none(rule_set, 'DNS rule', cfg))
+ 			return;
+ 		for (let t in (rule_set || []))
+@@ -1842,7 +1877,7 @@ if (!isEmpty(main_node)) {
+ 
+ 	/* Rule set */
+ 	uci.foreach(uciconfig, uciruleset, (cfg) => {
+-		if (cfg.enabled !== '1' || adguard_is(cfg))
++		if (cfg.enabled !== '1' || cfg.type === 'list' || adguard_is(cfg))
+ 			return null;
+ 
+ 		push(config.route.rule_set, {
+@@ -1855,6 +1890,13 @@ if (!isEmpty(main_node)) {
+ 			update_interval: cfg.update_interval
+ 		});
+ 	});
++	for (let tag in filter(keys(own_lists), (t) => own_lists[t].ok))
++		push(config.route.rule_set, {
++			type: 'local',
++			tag: tag,
++			format: 'binary',
++			path: own_lists[tag].path
++		});
+ 	for (let tag, ag in adguard_tags)
+ 		push(config.route.rule_set, {
+ 			type: 'local',
+diff --git a/root/etc/homeproxy/scripts/ruleset.uc b/root/etc/homeproxy/scripts/ruleset.uc
+new file mode 100644
+index 00000000..41577f4b
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/ruleset.uc
+@@ -0,0 +1,103 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Own lists: rule sets of the type "list", the domains, suffixes, keywords,
++ * regular expressions and addresses of the settings. sing-box compiles them
++ * into a binary rule set (.srs). It is in RAM: made again after a reboot and
++ * when the list has changed.
++ *
++ * Used by generate_client.uc.
++ */
++
++'use strict';
++
++import { popen, readfile, rename, stat, unlink, writefile } from 'fs';
++
++const LIST_RUN = '/var/run/homeproxy/ruleset';
++const SING_BOX = '/usr/bin/sing-box';
++
++function values(v) {
++	return uniq(filter(map((type(v) === 'array') ? v : [ v ], (i) => trim(i ?? '')), length));
++}
++
++/* sing-box compares names as they are with the lower-case name of a query,
++ * without its last dot; "*.example.com" is written as ".example.com" */
++function names(v) {
++	return uniq(filter(map(values(v), (i) => replace(replace(lc(i), /\.$/, ''), /^\*\./, '.')), length));
++}
++
++function is_address(v) {
++	const m = match(v, /^([0-9A-Fa-f:.]+)(\/([0-9]+))?$/), bytes = m ? length(iptoarr(m[1])) : null;
++	return bytes != null && (m[3] == null || int(m[3]) <= bytes * 8);
++}
++
++/* sing-box rule-set <args>: null, or the error */
++function rule_set(args) {
++	const fd = popen(`${SING_BOX} rule-set ${args} 2>&1`);
++	const out = fd ? fd.read('all') : '';
++	if (fd?.close() === 0)
++		return null;
++
++	const lines = filter(split(replace(out || '', /\x1b\[[0-9;]*m/g, ''), '\n'), (l) => length(trim(l)));
++	return replace(trim(lines[-1] || 'sing-box does not work'), /^FATAL\[[0-9]+\] */, '');
++}
++
++/* Builds "<section>.srs", for a DNS rule "<section>-<kind>.srs": of the kind
++ * "names" without the addresses, "clients" with them as addresses of clients.
++ * Returns { ok, path, names, message }: how many names it has; message: the
++ * entries sing-box cannot take (left out, the others work), or the error. */
++export function list_build(cfg, kind) {
++	const base = `${LIST_RUN}/${cfg['.name']}${kind ? '-' + kind : ''}`, srs = base + '.srs', source = base + '.json';
++	const addresses = (kind === 'names') ? [] : values(cfg.ip_cidr);
++	let wrong = filter(addresses, (v) => !is_address(v)), rule = {};
++	for (let k in [ 'domain', 'domain_suffix' ])
++		rule[k] = names(cfg[k]);
++	/* a part of a name, "ads." for one: with its dots */
++	rule.domain_keyword = uniq(map(values(cfg.domain_keyword), (v) => lc(v)));
++	rule.domain_regex = values(cfg.domain_regex);
++	rule[(kind === 'clients') ? 'source_ip_cidr' : 'ip_cidr'] = filter(addresses, is_address);
++
++	const text = () => {
++		const r = {};
++		for (let k, v in rule)
++			if (length(v))
++				r[k] = v;
++		return sprintf('%J\n', { version: 2, rules: length(r) ? [ r ] : [] });
++	};
++	let err = null;
++	if (!stat(srs) || readfile(source) !== text()) {
++		system(`mkdir -p ${LIST_RUN}`);
++		unlink(source);
++		while (true) {
++			const now = text();
++			writefile(source + '.new', now);
++			err = rule_set(`compile --output ${srs}.new ${source}.new`);
++			/* a wrong regular expression is found only when the rule set is
++			 * loaded, and then sing-box does not start */
++			if (!err && length(rule.domain_regex))
++				err = rule_set(`match -f binary ${srs}.new example.com`);
++			const m = match(err || '', /domain_regex: parse expression ([0-9]+)/),
++			      regex = m ? rule.domain_regex[int(m[1])] : null;
++			if (regex == null)
++				break;
++			push(wrong, regex);
++			rule.domain_regex = filter(rule.domain_regex, (v) => v !== regex);
++		}
++		if (err) {
++			unlink(srs + '.new');
++			unlink(source + '.new');
++			return { ok: false, message: err };
++		}
++		rename(srs + '.new', srs);
++		/* the text of the list as it is in the settings: with an entry left
++		 * out it is another one, and the next start says so again */
++		rename(source + '.new', source);
++	}
++
++	return {
++		ok: true,
++		path: srs,
++		names: length(rule.domain) + length(rule.domain_suffix) + length(rule.domain_keyword) + length(rule.domain_regex),
++		message: length(wrong) ? `left out as wrong: ${join(', ', wrong)}` : null
++	};
++};
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 5331b56b..d33391eb 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -566,6 +566,8 @@ check_new_config() {
+ 	for file in $CONFIG_FILES; do
+ 		[ ! -e "$RUN_DIR/$file" ] || cp -p "$RUN_DIR/$file" "$saved/$file"
+ 	done
++	# Own lists (ruleset.uc): the running configuration names their files.
++	[ ! -d "$RUN_DIR/ruleset" ] || cp -pR "$RUN_DIR/ruleset" "$saved/ruleset"
+ 
+ 	HP_NEW_CONFIG=""
+ 	rm -f "$RUN_DIR/sing-box-c.json.checked" "$RUN_DIR/sing-box-s.json.checked"
+@@ -602,6 +604,9 @@ check_new_config() {
+ 				rm -f "$RUN_DIR/$file"
+ 			fi
+ 		done
++		for file in "$saved/ruleset/"*; do
++			[ ! -e "$file" ] || mv -f "$file" "$RUN_DIR/ruleset/"
++		done
+ 		rm -f "$RUN_DIR/sing-box-c.json.checked" "$RUN_DIR/sing-box-s.json.checked"
+ 		log "Error: the new configuration failed the check, the running service is kept."
+ 	fi
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 8c5c6281..7d7a3715 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -48,10 +48,12 @@ function qtype_num(v) {
+ 	return match(`${v}`, /^[0-9]+$/) ? int(v) : DNS_TYPES[uc(`${v}`)];
+ }
+ 
+-/* sections of a rule set tag of homeproxy: cfg-<section>[+<section>...]-rule */
++/* sections of a rule set tag of homeproxy: cfg-<section>[+<section>...]-rule,
++ * cfg-<section>-names-rule and cfg-<section>-clients-rule for an own list in
++ * a DNS rule (ruleset.uc) */
+ function tag_sections(tag) {
+ 	const m = match(tag || '', /^cfg-(.+)-rule$/);
+-	return m ? split(m[1], '+') : null;
++	return m ? split(replace(m[1], /-(names|clients)$/, ''), '+') : null;
+ }
+ 
+ function check_ruleset(ctx, tag, value) {
+@@ -60,6 +62,8 @@ function check_ruleset(ctx, tag, value) {
+ 	const key = (value === ctx.domain) ? tag : `${tag}|${value}`;
+ 	if (exists(ctx.sets, key))
+ 		return ctx.sets[key];
++	if (match(tag, /-clients-rule$/))
++		return { match: null, why: 'client' };
+ 	/* rpc waits 20 s, a big rule set takes a while to load */
+ 	if (ctx.deadline && time() > ctx.deadline)
+ 		return { match: null, why: 'time' };
+@@ -145,7 +149,7 @@ function check_rule(ctx, r) {
+ 		const res = check_ruleset(ctx, tag);
+ 		push(group, res.match);
+ 		if (res.why)
+-			push(deps, `${res.why}:${tag}`);
++			push(deps, (res.why === 'client') ? 'client' : `${res.why}:${tag}`);
+ 	}
+ 	if (length(group))
+ 		and((true in group) ? true : ((null in group) ? null : false));
+@@ -574,8 +578,9 @@ const methods = {
+ 	/* Buttons of the DNS journal: "allow" adds the exception
+ 	 * @@||domain^$important to the rule set of the type "inline" of the DNS
+ 	 * rule that blocked the query (a new one when the rule has none, then
+-	 * homeproxy reloads); the rule must have AdGuard rule sets, they are
+-	 * joined with it (generate_client.uc). "block" adds ||domain^ to the rule set
++	 * homeproxy reloads); all rule sets of the rule must be AdGuard ones, they
++	 * are joined with it (generate_client.uc); else the name goes to
++	 * "DNS journal: allowed". "block" adds ||domain^ to the rule set
+ 	 * dns.journal_ruleset, or else to the first one of the type "inline" of a
+ 	 * DNS rule that blocks. The opposite rule of the same rule set is
+ 	 * removed. The rule sets are rebuilt without a restart. */
+@@ -667,13 +672,18 @@ const methods = {
+ 			}
+ 
+ 			if (action === 'allow') {
+-				/* a DNS rule with AdGuard rule sets gets an exception among
+-				 * them; any other (no rule sets, another kind of block) the
+-				 * DNS rule "DNS journal: allowed" before it */
+-				const adguard_rule = rule && rule !== 'journal_block' && uci.get('homeproxy', rule) === 'dns_rule' &&
+-					length(filter(list(uci.get('homeproxy', rule, 'rule_set')), (s) =>
+-					uci.get('homeproxy', s) === 'ruleset' && uci.get('homeproxy', s, 'enabled') === '1' &&
+-					(uci.get('homeproxy', s, 'type') === 'inline' || uci.get('homeproxy', s, 'format') === 'adguard')));
++				/* a DNS rule that blocks by AdGuard rule sets gets an
++				 * exception among them; any other (with names of its own or
++				 * other rule sets, an inverted one, another kind of block)
++				 * the DNS rule "DNS journal: allowed" before it */
++				const sets = (rule && rule !== 'journal_block' && uci.get('homeproxy', rule) === 'dns_rule') ?
++					filter(list(uci.get('homeproxy', rule, 'rule_set')), (s) =>
++						uci.get('homeproxy', s) === 'ruleset' && uci.get('homeproxy', s, 'enabled') === '1') : [];
++				const adguard_rule = length(sets) && uci.get('homeproxy', rule, 'invert') !== '1' &&
++					!length(filter(sets, (s) => uci.get('homeproxy', s, 'type') !== 'inline' &&
++						uci.get('homeproxy', s, 'format') !== 'adguard')) &&
++					!length(filter([ 'domain', 'domain_suffix', 'domain_keyword', 'domain_regex' ],
++						(k) => length(list(uci.get('homeproxy', rule, k)))));
+ 				if (!adguard_rule)
+ 					target = journal_rule('allow');
+ 				for (let s in (target ? [] : list(uci.get('homeproxy', rule, 'rule_set'))))

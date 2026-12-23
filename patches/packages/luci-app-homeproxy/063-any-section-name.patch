@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 01:57:13 +0000
+Subject: [PATCH] feat(luci): any characters in the name of a new section
+
+A rule, rule set, DNS server, routing node, node or server could be added
+only under a name that is a UCI identifier: with "-", ":", a blank or a
+letter that is not Latin the field said "Expecting: valid UCI identifier"
+and the button did nothing.
+
+Any text is a name now. It is stored as the label of the section, which the
+pages show anyway, and the identifier of the section is made from it:
+Cyrillic letters become Latin ones, the other characters "_", and a number
+is added when it is taken ("nil", "same", "urltest" and "fallback" count as
+taken: some fields use them for something else). A name that is a UCI
+identifier is used as it is, as before. A name another section of the same
+type shows already is refused. The existing sections stay as they are.
+
+Checked in Chromium with luci-base, all six tables: Cyrillic, Chinese,
+blanks, "-", ":", quotes and markup in names, a name taken by a section of
+another type, a repeated name, a cancelled dialog; the names show up as text
+in the title of the dialog and in the lists of the rules.
+---
+ htdocs/luci-static/resources/homeproxy.js     | 56 +++++++++++++++----
+ .../resources/view/homeproxy/node.js          | 21 +------
+ 2 files changed, 46 insertions(+), 31 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/homeproxy.js b/htdocs/luci-static/resources/homeproxy.js
+index 0448f297..f87a7952 100644
+--- a/htdocs/luci-static/resources/homeproxy.js
++++ b/htdocs/luci-static/resources/homeproxy.js
+@@ -12,6 +12,27 @@
+ 'require uci';
+ 'require ui';
+ 
++/* What some fields take for something else than a section */
++const RESERVED_IDS = [ 'nil', 'same', 'urltest', 'fallback' ];
++
++/* The UCI section for a name typed by the user, which is its label. UCI takes
++ * letters, digits and "_" for a section: another name is turned into them. */
++function sectionIdOf(uciconfig, name) {
++	const cyrillic = 'абвгдеёжзийклмнопрстуфхцчшщъыьэюя',
++	      latin = 'a,b,v,g,d,e,e,zh,z,i,y,k,l,m,n,o,p,r,s,t,u,f,h,ts,ch,sh,sch,,y,,e,yu,ya'.split(',');
++	let id = name;
++	if (!id.match(/^[A-Za-z0-9_]+$/))
++		id = id.replace(/[а-яё]/gi, (c) => {
++			const lower = c.toLowerCase(), l = latin[cyrillic.indexOf(lower)];
++			return (c === lower) ? l : l.charAt(0).toUpperCase() + l.substring(1);
++		}).replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '').substring(0, 40) || 'item';
++
++	let free = id;
++	for (let n = 2; uci.get(uciconfig, free) || RESERVED_IDS.includes(free); n++)
++		free = id + '_' + n;
++	return free;
++}
++
+ return baseclass.extend({
+ 	dns_strategy: {
+ 		'': _('Default'),
+@@ -222,22 +243,33 @@ return baseclass.extend({
+ 
+ 	renderSectionAdd(section, extra_class) {
+ 		let el = form.GridSection.prototype.renderSectionAdd.apply(section, [ extra_class ]),
+-			nameEl = el.querySelector('.cbi-section-create-name');
+-		ui.addValidator(nameEl, 'uciname', true, (v) => {
++			nameEl = el.querySelector('.cbi-section-create-name'),
++			uciconfig = section.uciconfig || section.map.config;
++
++		/* any text is a name; this validator comes after the one of LuCI, which
++		 * takes UCI identifiers only, and has the last word */
++		ui.addValidator(nameEl, 'string', true, (v) => {
+ 			let button = el.querySelector('.cbi-section-create > .cbi-button-add');
+-			let uciconfig = section.uciconfig || section.map.config;
+ 
+-			if (!v) {
+-				button.disabled = true;
+-				return true;
+-			} else if (uci.get(uciconfig, v)) {
++			v = v.trim();
++			if (v && uci.sections(uciconfig, section.sectiontype).some((s) => (s.label || s['.name']) === v)) {
+ 				button.disabled = true;
+-				return _('Expecting: %s').format(_('unique UCI identifier'));
+-			} else {
+-				button.disabled = null;
+-				return true;
++				return _('Expecting: %s').format(_('unique value'));
+ 			}
+-		}, 'blur', 'keyup');
++
++			button.disabled = v ? null : true;
++			return true;
++		}, 'blur', 'keyup', 'input');
++
++		section.handleAdd = function(ev, name) {
++			name = name.trim();
++			const id = sectionIdOf(uciconfig, name);
++			/* the settings of the section open after this, with its label */
++			const res = form.GridSection.prototype.handleAdd.apply(this, [ ev, id ]);
++			if (id !== name)
++				uci.set(uciconfig, id, 'label', name);
++			return res;
++		};
+ 
+ 		return el;
+ 	},
+diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
+index 8006609b..a0ca0e3f 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/node.js
++++ b/htdocs/luci-static/resources/view/homeproxy/node.js
+@@ -1437,25 +1437,8 @@ return view.extend({
+ 				])
+ 			])
+ 		}
+-		ss.renderSectionAdd = function(/* ... */) {
+-			let el = form.GridSection.prototype.renderSectionAdd.apply(this, arguments),
+-				nameEl = el.querySelector('.cbi-section-create-name');
+-
+-			ui.addValidator(nameEl, 'uciname', true, (v) => {
+-				let button = el.querySelector('.cbi-section-create > .cbi-button-add');
+-				let uciconfig = this.uciconfig || this.map.config;
+-
+-				if (!v) {
+-					button.disabled = true;
+-					return true;
+-				} else if (uci.get(uciconfig, v)) {
+-					button.disabled = true;
+-					return _('Expecting: %s').format(_('unique UCI identifier'));
+-				} else {
+-					button.disabled = null;
+-					return true;
+-				}
+-			}, 'blur', 'keyup');
++		ss.renderSectionAdd = function(extra_class) {
++			let el = hp.renderSectionAdd(this, extra_class);
+ 
+ 			el.appendChild(E('button', {
+ 				'class': 'cbi-button cbi-button-add',
