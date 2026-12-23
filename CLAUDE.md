@@ -102,8 +102,7 @@
 |---|---|
 | `.github/workflows/Universal_WRT_Builder.yml` | сборка: job `setup` (матрица), `build`, `notify` (итог в Telegram) |
 | `.github/workflows/Cleanup.yml` | удаление старых запусков и артефактов |
-| `.github/workflows/Cleanup_All.yml` | удаление всех завершённых запусков (только вручную) |
-| `.github/workflows/Check.yml`, `sh/check-repo.sh`, `sh/ucode-check.sh` | проверка файлов и серий патчей (на `BASE` и на последнем коммите автора; файлы ucode — компиляцией ucode из OpenWrt 25.12): после загрузки и вручную; итог в Telegram |
+| `.github/workflows/Check.yml`, `sh/check-repo.sh`, `sh/ucode-check.sh` | проверка файлов и серий патчей (на `BASE` и на последнем коммите автора; файлы ucode — компиляцией ucode из OpenWrt 25.12): только вручную; итог в Telegram |
 | `sh/WRT-part1.sh` … `part3.sh` | шаги сборки: подготовка, фиды и `.config`, сторонние пакеты и патчи |
 | `sh/feeds-from-repo.sh`, `patch-drift.sh`, `verify-sha256.sh` | фиды, сверка патчей с исходниками, проверка загрузок |
 | `config/WRT.config`, `config/conf/<устройство>` | общий и посекционный `.config`; правила записи — `config/config_rules.txt` |
