@@ -11,15 +11,15 @@ strings it or luci-base translate already are not repeated.
 
 Requires: 002-touch-screens-and-file-operations
 ---
- po/ru/filemanager-ext.po | 494 +++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 494 insertions(+)
+ po/ru/filemanager-ext.po | 500 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 500 insertions(+)
 
 diff --git a/po/ru/filemanager-ext.po b/po/ru/filemanager-ext.po
 new file mode 100644
-index 0000000..12ec399
+index 0000000..cb222e3
 --- /dev/null
 +++ b/po/ru/filemanager-ext.po
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,500 @@
 +msgid ""
 +msgstr ""
 +"Content-Type: text/plain; charset=UTF-8\n"
@@ -407,6 +407,9 @@ index 0000000..12ec399
 +msgid "link to %s"
 +msgstr "ссылка на %s"
 +
++msgid "changed on the router"
++msgstr "изменён на роутере"
++
 +msgid "deleted on the router"
 +msgstr "удалён на роутере"
 +
@@ -421,6 +424,9 @@ index 0000000..12ec399
 +
 +msgid "\"%s\" was changed on the router after it was opened. Overwrite those changes?"
 +msgstr "«%s» изменили на роутере после открытия. Перезаписать эти изменения?"
++
++msgid "\"%s\" was changed on the router, it is read again."
++msgstr "«%s» изменился на роутере и прочитан заново."
 +
 +msgid "Overwrite"
 +msgstr "Перезаписать"
@@ -503,8 +509,8 @@ index 0000000..12ec399
 +msgid "Save (Ctrl+S) writes the file in place: its permissions, owner, line ends and BOM stay the same. A link is saved to its target."
 +msgstr "«Сохранить» (Ctrl+S) записывает файл на место: права, владелец, концы строк и BOM не меняются. Ссылка сохраняется в свою цель."
 +
-+msgid "If the file was changed on the router after it was opened, saving asks before overwriting."
-+msgstr "Если файл изменили на роутере после открытия, перед перезаписью будет вопрос."
++msgid "A file changed on the router after it was opened is read again. With unsaved changes the editor only says so, and saving asks before overwriting."
++msgstr "Файл, который после открытия изменился на роутере, читается заново. Если есть несохранённые правки, редактор только сообщает об этом, а перед перезаписью будет вопрос."
 +
 +msgid "Tab inserts a tab character; press Escape and then Tab to leave the text field."
 +msgstr "Tab вставляет табуляцию; чтобы выйти из поля, нажмите Escape, затем Tab."
