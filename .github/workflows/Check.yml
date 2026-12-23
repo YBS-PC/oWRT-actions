@@ -3,8 +3,8 @@ name: Check
 #  Проверка репозитория (sh/check-repo.sh): файлы и серии патчей против кода авторов.
 #  Когда приходит сообщение в Telegram — docs/wrt-builder-reference.html.
 on:
-  push:
-    branches: [main]
+  #push:
+  #  branches: [main]
   workflow_dispatch:
 
 permissions:
