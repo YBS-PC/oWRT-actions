@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:13:20 +0000
+Subject: [PATCH] luci-theme-bootstrap: phones: tabs in one row
+
+Tabs took a row for every two or three of them on a phone. They are in one row
+now, which is swiped sideways, and the open tab is brought into view when the
+page opens and when a tab is chosen.
+---
+ htdocs/luci-static/bootstrap/mobile.css        |  6 ++++++
+ htdocs/luci-static/resources/menu-bootstrap.js | 15 +++++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/htdocs/luci-static/bootstrap/mobile.css b/htdocs/luci-static/bootstrap/mobile.css
+index 2b290a95..a0339a58 100644
+--- a/htdocs/luci-static/bootstrap/mobile.css
++++ b/htdocs/luci-static/bootstrap/mobile.css
+@@ -11,10 +11,16 @@ header h3 a, header .brand {
+ 		background: linear-gradient(var(--background-color-high) 20%, var(--border-color-medium) 100%);
+ 		background-size: 1px 34px;
+ 		margin-bottom: 10px;
++		flex-wrap: nowrap;
++		overflow-x: auto;
++		overflow-y: hidden;
++		scrollbar-width: none;
+ 	}
+ 
+ 	.tabs > li, .cbi-tabmenu > li {
++		flex: 0 0 auto;
+ 		height: 30px;
++		max-width: none;
+ 	}
+ 
+ 	.tabs > li > a, .cbi-tabmenu > li > a {
+diff --git a/htdocs/luci-static/resources/menu-bootstrap.js b/htdocs/luci-static/resources/menu-bootstrap.js
+index a246cc1e..03e2415e 100644
+--- a/htdocs/luci-static/resources/menu-bootstrap.js
++++ b/htdocs/luci-static/resources/menu-bootstrap.js
+@@ -5,6 +5,19 @@
+ return baseclass.extend({
+ 	__init__() {
+ 		ui.menu.load().then((tree) => this.render(tree));
++
++		/* phones: the tabs are a single row, see mobile.css */
++		document.addEventListener('cbi-tab-active', () => this.showActiveTabs(), true);
++	},
++
++	showActiveTabs() {
++		document.querySelectorAll('.tabs > .active, .cbi-tabmenu > .cbi-tab').forEach((tab) => {
++			const bar = tab.parentNode.getBoundingClientRect();
++			const pos = tab.getBoundingClientRect();
++
++			if (pos.left < bar.left || pos.right > bar.right)
++				tab.parentNode.scrollLeft += pos.left - bar.left - (bar.width - pos.width) / 2;
++		});
+ 	},
+ 
+ 	render(tree) {
+@@ -51,6 +64,8 @@ return baseclass.extend({
+ 		if (activeNode)
+ 			this.renderTabMenu(activeNode, url + '/' + activeNode.name, (level || 0) + 1);
+ 
++		this.showActiveTabs();
++
+ 		return ul;
+ 	},
+ 

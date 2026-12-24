@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:13:19 +0000
+Subject: [PATCH] luci-theme-bootstrap: wider page and select fields
+Requires: 003-footer-width
+
+The page was 1180 px wide on any screen. It takes 92% of the window now, from
+1180 to 1600 px; the header and the footer follow. Windows up to 1280 px and
+phones look as before.
+
+A select in a form was 210 px wide and cut long values. It is as wide as its
+longest value now, up to 400 px. Selects in tables take the width of their
+column as before.
+---
+ htdocs/luci-static/bootstrap/cascade.css | 19 ++++++++++++++-----
+ htdocs/luci-static/bootstrap/mobile.css  |  5 +++++
+ 2 files changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/htdocs/luci-static/bootstrap/cascade.css b/htdocs/luci-static/bootstrap/cascade.css
+index ae49a035..b08b618a 100644
+--- a/htdocs/luci-static/bootstrap/cascade.css
++++ b/htdocs/luci-static/bootstrap/cascade.css
+@@ -114,6 +114,8 @@
+ 
+ 	--disabled-opacity: .7;
+ 
++	--page-width: max(1180px, min(92vw, 1600px));
++
+ 	color-scheme: light;
+ 
+ 	--font-sans: Helvetica Neue, Helvetica, Arial, ui-sans-serif, system-ui, sans-serif;
+@@ -290,7 +292,7 @@ body {
+ 
+ .container {
+ 	width: 100%;
+-	max-width: 1180px;
++	max-width: var(--page-width);
+ 	margin-left: auto;
+ 	margin-right: auto;
+ 	zoom: 1;
+@@ -613,6 +615,13 @@ select,
+ 	width: auto;
+ }
+ 
++/* form fields only: selects in tables take the width of their column */
++.cbi-value > .cbi-value-field select {
++	min-width: 210px;
++	max-width: min(400px, 100%);
++	width: auto;
++}
++
+ .cbi-dynlist {
+ 	height: auto;
+ 	min-height: 30px;
+@@ -1069,8 +1078,8 @@ header {
+ 	box-shadow: 0 1px 3px hsla(var(--border-color-low-hsl), .25), inset 0 -1px 0 hsla(var(--border-color-low-hsl), .01);
+ 	padding: 0;
+ 	/* the redundant properties below work around a csstidy bug */
+-	padding-left: calc((100% - 1180px) / 2);
+-	padding-right: calc((100% - 1180px) / 2);
++	padding-left: calc((100% - var(--page-width)) / 2);
++	padding-right: calc((100% - var(--page-width)) / 2);
+ }
+ 
+ .nav {
+@@ -1371,8 +1380,8 @@ footer {
+ 	font-size: 12px;
+ 	color: var(--text-color-medium);
+ 	/* the redundant properties below work around a csstidy bug */
+-	padding-left: calc((100% - 1180px) / 2);
+-	padding-right: calc((100% - 1180px) / 2);
++	padding-left: calc((100% - var(--page-width)) / 2);
++	padding-right: calc((100% - var(--page-width)) / 2);
+ }
+ 
+ footer a {
+diff --git a/htdocs/luci-static/bootstrap/mobile.css b/htdocs/luci-static/bootstrap/mobile.css
+index 435e46b4..6046ddb4 100644
+--- a/htdocs/luci-static/bootstrap/mobile.css
++++ b/htdocs/luci-static/bootstrap/mobile.css
+@@ -217,6 +217,11 @@ header h3 a, header .brand {
+ 		height: 30px;
+ 	}
+ 
++	.cbi-value > .cbi-value-field select {
++		width: 100%;
++		max-width: none;
++	}
++
+ 	input.cbi-input-password {
+ 		width: calc(100% - 25px);
+ 	}

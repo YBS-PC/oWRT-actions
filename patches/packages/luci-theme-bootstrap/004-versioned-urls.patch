@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:13:19 +0000
+Subject: [PATCH] luci-theme-bootstrap: versioned URLs for styles and translations
+
+The build adds the version of the package to the URLs of the styles and of
+cbi.js. It stays the same when only patches change, so the browser may show
+the styles of the firmware before. The time of the package database, which
+luci.js has in its URL already, is used instead. The translation catalog gets
+it as well: with patch 005 of luci-base the browser keeps the catalog.
+---
+ ucode/template/themes/bootstrap/header.ut | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/ucode/template/themes/bootstrap/header.ut b/ucode/template/themes/bootstrap/header.ut
+index a7bbf298..730455ef 100644
+--- a/ucode/template/themes/bootstrap/header.ut
++++ b/ucode/template/themes/bootstrap/header.ut
+@@ -31,18 +31,18 @@
+ 		{% endif %}
+ 		<meta name="viewport" content="width=device-width, initial-scale=1">
+ 		<meta name="darkreader-lock">
+-		<link rel="stylesheet" href="{{ media }}/cascade.css">
+-		<link rel="stylesheet" media="only screen and (max-device-width: 854px)" href="{{ media }}/mobile.css" />
++		<link rel="stylesheet" href="{{ media }}/cascade.css?v={{ pkgs_update_time }}">
++		<link rel="stylesheet" media="only screen and (max-device-width: 854px)" href="{{ media }}/mobile.css?v={{ pkgs_update_time }}" />
+ 		<link rel="icon" href="{{ media }}/logo_48.png" sizes="48x48">
+ 		<link rel="icon" href="{{ media }}/logo.svg" sizes="any">
+ 		{% if (node?.css): %}
+-		<link rel="stylesheet" href="{{ resource }}/{{ node.css }}">
++		<link rel="stylesheet" href="{{ resource }}/{{ node.css }}?v={{ pkgs_update_time }}">
+ 		{% endif %}
+ 		{% if (css): %}
+ 		<style title="text/css">{{ css }}</style>
+ 		{% endif %}
+-		<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}"></script>
+-		<script src="{{ resource }}/cbi.js"></script>
++		<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}?v={{ pkgs_update_time }}"></script>
++		<script src="{{ resource }}/cbi.js?v={{ pkgs_update_time }}"></script>
+ 	</head>
+ 
+ 	<body class="lang_{{ dispatcher.lang }} {{ entityencode(striptags(node?.title ?? ''), true) }}" data-page="{{ entityencode(join('-', length(ctx.request_path) ? ctx.request_path : ctx.path), true) }}">

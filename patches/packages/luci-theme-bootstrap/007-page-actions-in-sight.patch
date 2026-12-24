@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:13:19 +0000
+Subject: [PATCH] luci-theme-bootstrap: keep the buttons of the page in sight
+
+"Save & Apply", "Save" and "Reset" were at the end of the page, on a phone
+many screens below. They stay at the lower edge of the window now while the
+page is longer, and are in their place at its end. Dialogs are not concerned.
+
+Fields reached with the Tab key stop above the buttons. The list of "Save &
+Apply" opens upwards, also on touch screens. On phones the three buttons fit
+in one row from 360 px on.
+---
+ htdocs/luci-static/bootstrap/cascade.css | 21 +++++++++++++++++++++
+ htdocs/luci-static/bootstrap/mobile.css  | 11 +++++++++++
+ 2 files changed, 32 insertions(+)
+
+diff --git a/htdocs/luci-static/bootstrap/cascade.css b/htdocs/luci-static/bootstrap/cascade.css
+index b08b618a..1d6bde5f 100644
+--- a/htdocs/luci-static/bootstrap/cascade.css
++++ b/htdocs/luci-static/bootstrap/cascade.css
+@@ -967,6 +967,27 @@ textarea[readonly] {
+ 	margin: 0;
+ }
+ 
++/* keep the buttons of the page in sight, below open dropdowns and the header */
++#view > .cbi-page-actions {
++	position: sticky;
++	bottom: 0;
++	z-index: 700;
++	padding-top: 10px;
++	padding-bottom: 10px;
++	border-radius: 0;
++}
++
++/* a field reached with the keyboard stops above the buttons */
++#view > :not(.cbi-page-actions) * {
++	scroll-margin-bottom: 60px;
++}
++
++/* on touch screens LuCI places the list below the button, off the screen here */
++#view > .cbi-page-actions .cbi-dropdown > ul.dropdown {
++	top: auto !important;
++	bottom: 100%;
++}
++
+ /*
+  * Tables.less
+  * Tables for, you guessed it, tabular data
+diff --git a/htdocs/luci-static/bootstrap/mobile.css b/htdocs/luci-static/bootstrap/mobile.css
+index 6046ddb4..2b290a95 100644
+--- a/htdocs/luci-static/bootstrap/mobile.css
++++ b/htdocs/luci-static/bootstrap/mobile.css
+@@ -250,6 +250,17 @@ header h3 a, header .brand {
+ 		padding: 8px;
+ 	}
+ 
++	#view > .cbi-page-actions {
++		border-top: 1px solid var(--border-color-medium);
++		padding: 6px 4px;
++	}
++
++	#view > .cbi-page-actions .cbi-dropdown > ul > li {
++		font-size: 14px !important;
++		padding-left: 0;
++		padding-right: 0;
++	}
++
+ 	[data-page="admin-status-overview"] .td[width="33%"] {
+ 		flex-basis: 33%;
+ 	}

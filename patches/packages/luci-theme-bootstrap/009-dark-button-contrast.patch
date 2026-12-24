@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:13:20 +0000
+Subject: [PATCH] luci-theme-bootstrap: dark mode: readable text on colored buttons
+
+In dark mode the text on the filled blue, green and red buttons was dark on a
+medium tone, with a contrast of 3.0 to 4.2 to 1. It is white on a darker tone
+now, 4.8 to 7.3 to 1 (4.5 is the common minimum). The light mode is the same.
+---
+ htdocs/luci-static/bootstrap/cascade.css | 22 ++++++++++++++++------
+ 1 file changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/htdocs/luci-static/bootstrap/cascade.css b/htdocs/luci-static/bootstrap/cascade.css
+index 1d6bde5f..805b771c 100644
+--- a/htdocs/luci-static/bootstrap/cascade.css
++++ b/htdocs/luci-static/bootstrap/cascade.css
+@@ -112,6 +112,11 @@
+ 	--warn-color-low: #f2d24f;
+ 	--on-warn-color: var(--text-color-highest);
+ 
++	--button-primary: linear-gradient(var(--primary-color-medium), var(--primary-color-low));
++	--button-success: linear-gradient(var(--success-color-medium), var(--success-color-low));
++	--button-error: linear-gradient(var(--error-color-medium), var(--error-color-low));
++	--on-button-color: var(--background-color-high);
++
+ 	--disabled-opacity: .7;
+ 
+ 	--page-width: max(1180px, min(92vw, 1600px));
+@@ -150,6 +155,11 @@
+ 	--warn-color-low: #a68732;
+ 	--on-warn-color: var(--background-color-high);
+ 
++	--button-primary: linear-gradient(#3c7a8d, #306271);
++	--button-success: linear-gradient(#007d4f, #00643f);
++	--button-error: linear-gradient(#b14946, #913b39);
++	--on-button-color: #fff;
++
+ 	--disabled-opacity: .4;
+ 
+ 	color-scheme: dark;
+@@ -1603,21 +1613,21 @@ body.modal-overlay-active #modal_overlay {
+ .cbi-button-action.important,
+ .cbi-page-actions .cbi-button-apply,
+ .cbi-section-actions .cbi-button-edit {
+-	--on-color: var(--on-primary-color);
+-	background: linear-gradient(var(--primary-color-medium), var(--primary-color-low));
++	--on-color: var(--on-button-color);
++	background: var(--button-primary);
+ 	border-color: var(--primary-color-high);
+ }
+ 
+ .cbi-button-positive.important,
+ .cbi-page-actions .cbi-button-save {
+-	--on-color: var(--on-success-color);
+-	background: linear-gradient(var(--success-color-medium), var(--success-color-low));
++	--on-color: var(--on-button-color);
++	background: var(--button-success);
+ 	border-color: var(--success-color-high);
+ }
+ 
+ .cbi-button-negative.important {
+-	--on-color: var(--on-error-color);
+-	background: linear-gradient(var(--error-color-medium), var(--error-color-low));
++	--on-color: var(--on-button-color);
++	background: var(--button-error);
+ 	border-color: var(--error-color-high);
+ }
+ 
