@@ -80,7 +80,7 @@ index 09cfe8f1..63d273c3 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index c0251f9f..d9914730 100644
+index ae9ef1c9..a4b07f14 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3682,6 +3682,21 @@ msgstr "без изменений"
@@ -186,7 +186,7 @@ index 99d0191d..97da9ac6 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index b6864ea4..7b5aaa7a 100644
+index 01628ca2..c0b4621e 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -11,7 +11,7 @@ import { access, error, glob, lsdir, lstat, open, popen, readfile, stat, unlink,
@@ -198,7 +198,7 @@ index b6864ea4..7b5aaa7a 100644
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1510,6 +1510,7 @@ const methods = {
+@@ -1528,6 +1528,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = core_has_xhttp();

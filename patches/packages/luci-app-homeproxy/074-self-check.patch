@@ -44,7 +44,7 @@ report.
  create mode 100755 root/etc/homeproxy/scripts/self_check.uc
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
-index 5e5d5898..3b707008 100644
+index 5aae5491..d8585586 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/status.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/status.js
 @@ -866,6 +866,209 @@ function getSnapshots() {
@@ -268,7 +268,7 @@ index 5e5d5898..3b707008 100644
  		o.render = L.bind(getDnsCheck, this);
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 05ee4028..b04e9d02 100644
+index 906cc8d8..34c229fc 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -4838,3 +4838,282 @@ msgid ""

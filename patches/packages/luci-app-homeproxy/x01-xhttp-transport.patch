@@ -699,7 +699,7 @@ index 9e7a3ea6..99d0191d 100755
  				config.ws_host = uri.host;
  				config.ws_path = uri.path;
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index f9ad6139..b6864ea4 100644
+index fcd2f1fb..01628ca2 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -11,6 +11,7 @@ import { access, error, glob, lsdir, lstat, open, popen, readfile, stat, unlink,
@@ -710,7 +710,7 @@ index f9ad6139..b6864ea4 100644
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1508,6 +1509,7 @@ const methods = {
+@@ -1526,6 +1527,7 @@ const methods = {
  			features.hp_has_tcp_brutal = hasKernelModule('brutal.ko');
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');

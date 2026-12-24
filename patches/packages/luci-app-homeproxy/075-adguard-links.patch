@@ -146,7 +146,7 @@ index 3065a328..b81b9f5f 100644
  
  		so = ss.option(form.ListValue, 'outbound', _('Outbound'),
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index b04e9d02..c0251f9f 100644
+index 34c229fc..ae9ef1c9 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3433,20 +3433,6 @@ msgstr "Спрашиваются в этом порядке, после серв

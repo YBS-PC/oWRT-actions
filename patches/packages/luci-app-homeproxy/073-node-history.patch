@@ -48,7 +48,7 @@ index 1c3afd36..3065a328 100644
  		/* Routing settings start */
  		o = s.taboption('routing', form.SectionValue, '_routing', form.NamedSection, 'routing', 'homeproxy');
 diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
-index 5a5a9c23..5e5d5898 100644
+index 5a5a9c23..5aae5491 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/status.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/status.js
 @@ -866,6 +866,76 @@ function getSnapshots() {
@@ -101,7 +101,7 @@ index 5a5a9c23..5e5d5898 100644
 +			])) : [ empty(4, _('No groups in the running configuration.')) ])
 +		]);
 +		dom.content(list_el, [
-+			row([ _('Time'), _('Group'), _('From'), _('To'), _('Reason') ]),
++			row([ _('Time'), _('Group'), _('From node'), _('To node'), _('Reason') ]),
 +			...((res.items || []).length ? res.items.map((e) => E('tr', { 'class': 'tr' }, [
 +				td(when(e.time)), td(name(e.group)), td(name(e.from)), td(name(e.to)), td(reason(e))
 +			])) : [ empty(5, _('No switches yet.')) ])
@@ -139,7 +139,7 @@ index 5a5a9c23..5e5d5898 100644
  		o.render = L.bind(getSnapshots, this);
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 365c146b..05ee4028 100644
+index 365c146b..906cc8d8 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -4753,3 +4753,88 @@ msgstr ""
@@ -209,11 +209,11 @@ index 365c146b..05ee4028 100644
 +msgstr "В работающей конфигурации нет групп."
 +
 +#: htdocs/luci-static/resources/view/homeproxy/status.js
-+msgid "From"
++msgid "From node"
 +msgstr "С узла"
 +
 +#: htdocs/luci-static/resources/view/homeproxy/status.js
-+msgid "To"
++msgid "To node"
 +msgstr "На узел"
 +
 +#: htdocs/luci-static/resources/view/homeproxy/status.js

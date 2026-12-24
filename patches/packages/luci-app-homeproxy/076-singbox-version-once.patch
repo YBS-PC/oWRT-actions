@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:20:22 +0000
+Subject: [PATCH] perf(rpcd): ask sing-box for its version once
+
+The client, node and server pages ask for the version and the build tags of
+sing-box each time they are opened. Every time the router started "sing-box
+version" for it, about 0.12 s on the test machine set to the speed of a
+NanoPi R6S. The answer is kept while rpcd runs, until the file of sing-box
+changes (inode, size or time). A failed start is not remembered.
+---
+ root/usr/share/rpcd/ucode/luci.homeproxy | 50 ++++++++++++++++--------
+ 1 file changed, 34 insertions(+), 16 deletions(-)
+
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index f9ad6139..fcd2f1fb 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -24,6 +24,39 @@ function hasKernelModule(kmod) {
+ const HP_DIR = '/etc/homeproxy';
+ const RUN_DIR = '/var/run/homeproxy';
+ 
++/* Version and build tags of sing-box. The pages ask for them each time they
++ * are opened, so the answer is kept while rpcd runs and the file is the same. */
++let singbox_known = null;
++
++function singbox_version() {
++	const st = stat('/usr/bin/sing-box');
++	const file = st ? join(' ', [ st.dev?.major, st.dev?.minor, st.inode, st.size, st.mtime, st.ctime ]) : null;
++
++	if (file && singbox_known?.file === file)
++		return singbox_known.features;
++
++	let features = {};
++
++	const fd = popen('/usr/bin/sing-box version');
++	if (fd) {
++		for (let line = fd.read('line'); length(line); line = fd.read('line')) {
++			if (match(trim(line), /^sing-box version (.*)/))
++				features.version = match(trim(line), /^sing-box version (.*)/)[1];
++
++			let tags = match(trim(line), /^Tags: (.*)/);
++			if (tags)
++				for (let i in split(tags[1], ','))
++					features[i] = true;
++		}
++
++		fd.close();
++	}
++
++	singbox_known = features.version ? { file, features } : null;
++
++	return features;
++}
++
+ /* "Check a domain" (rpcd dns_check): the DNS rules of the running
+  * configuration for a domain and a query type, without a query. The client
+  * (address, port, inbound...), the answer (ip_cidr...) and remote rule sets
+@@ -1487,22 +1520,7 @@ const methods = {
+ 
+ 	singbox_get_features: {
+ 		call: function() {
+-			let features = {};
+-
+-			const fd = popen('/usr/bin/sing-box version');
+-			if (fd) {
+-				for (let line = fd.read('line'); length(line); line = fd.read('line')) {
+-					if (match(trim(line), /^sing-box version (.*)/))
+-						features.version = match(trim(line), /^sing-box version (.*)/)[1];
+-
+-					let tags = match(trim(line), /^Tags: (.*)/);
+-					if (tags)
+-						for (let i in split(tags[1], ','))
+-							features[i] = true;
+-				}
+-
+-				fd.close();
+-			}
++			let features = { ...singbox_version() };
+ 
+ 			features.hp_has_ip_full = access('/usr/libexec/ip-full');
+ 			features.hp_has_tcp_brutal = hasKernelModule('brutal.ko');
