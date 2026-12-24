@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 20:38:52 +0000
+Subject: [PATCH] fix(client): a cancelled DNS query is no failure of a
+ Fallback group
+Requires: 023-check-inbound 025-fallback-group
+
+sing-box cancels the connection of a DNS query that has lost the race or run
+out of time. A Fallback group of sing-box-extended takes any error for a
+failed outbound, so a node that works was skipped for blacklist_timeout: the
+traffic went to the next node, and the history of node switches said "does
+not answer: context canceled".
+
+DNS servers whose outbound is such a group now reach it through the inbound
+"check-in" of sing-box itself (023). The connection goes on there when the
+query is cancelled, and the group sees only real failures. It sees them
+sooner than before: a DNS query gives up after 2 seconds, a connection to a
+node that is down fails after 5 to 15.
+
+Not for DNS servers that resolve the names of nodes or of other DNS servers,
+and not with infra.check_port 0: there is no such inbound then.
+---
+ root/etc/homeproxy/scripts/generate_client.uc | 43 +++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index b6ff6d43..beaa9348 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -2125,6 +2125,49 @@ if (check_port !== '0') {
+ 			...config.route.rules
+ 		];
+ 	}
++
++	/* DNS servers behind a Fallback group. sing-box cancels the connection of
++	 * a DNS query that has lost the race or run out of time, and the group
++	 * takes that for a failed outbound: a node that works is skipped for
++	 * blacklist_timeout. So these servers reach the group through the inbound
++	 * above: there the connection goes on, and only a real failure counts.
++	 * The ones that resolve the names of nodes and DNS servers stay as they
++	 * are: sing-box could not see a loop through the inbound. */
++	const by_tag = {}, resolvers = [], dns_ways = [];
++	for (let o in [...config.outbounds, ...(config.endpoints || [])])
++		if (o?.tag)
++			by_tag[o.tag] = o;
++	for (let o in [ { domain_resolver: config.route.default_domain_resolver }, ...values(by_tag), ...(config.dns?.servers || []) ])
++		if (o?.domain_resolver)
++			push(resolvers, (type(o.domain_resolver) === 'object') ? o.domain_resolver.server : o.domain_resolver);
++	function to_fallback(tag, seen) {
++		const o = by_tag[tag];
++		if (!o || tag in seen)
++			return false;
++		return o.type === 'fallback' || length(filter([ ...(o.outbounds || []), o.detour ],
++			(t) => t && to_fallback(t, [...seen, tag]))) > 0;
++	}
++	for (let sv in (config.dns?.servers || [])) {
++		const tag = sv.detour;
++		if (!(tag in check_tags) || sv.tag in resolvers || !to_fallback(tag, []))
++			continue;
++		sv.detour = 'dns-' + tag;
++		if (tag in dns_ways)
++			continue;
++		push(dns_ways, tag);
++		push(config.outbounds, {
++			type: 'socks',
++			tag: sv.detour,
++			server: '127.0.0.1',
++			server_port: int(check_port),
++			username: tag,
++			password: tag,
++			/* the inbound ends a UDP association of port 53 after 10 to
++			 * 20 s without traffic: only over TCP is that seen here, else
++			 * the next query is lost */
++			udp_over_tcp: true
++		});
++	}
+ }
+ 
+ /* sing-box 1.14 matches DNS rules in a new way as soon as one of them needs
