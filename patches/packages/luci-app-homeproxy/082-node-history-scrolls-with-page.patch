@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 20:20:45 +0000
+Subject: [PATCH] fix(view): the history of node switches scrolls with the page
+Requires: 073-node-history 077-dns-and-self-check-pages 080-pages-while-busy
+
+The list was a part of the page with a height of its own. On a phone it
+scrolled apart from the table above it, and sideways too: the rows of the
+theme are three pixels wider than such a part.
+
+Now it is a plain table of the page with the last 20 switches. A button
+shows all of them, 100 at most.
+---
+ .../resources/view/homeproxy/check.js         | 36 +++++++++++++------
+ po/ru/homeproxy.po                            | 20 ++++++-----
+ 2 files changed, 38 insertions(+), 18 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/check.js b/htdocs/luci-static/resources/view/homeproxy/check.js
+index 094c8d41..4de3f6d5 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/check.js
++++ b/htdocs/luci-static/resources/view/homeproxy/check.js
+@@ -345,8 +345,26 @@ function getNodeHistory() {
+ 	const td = (c) => E('td', { 'class': 'td' }, [].concat(c));
+ 	const row = (titles) => E('tr', { 'class': 'tr table-titles' }, titles.map((t) => E('th', { 'class': 'th' }, [ t ])));
+ 	const empty = (cols, text) => E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': cols }, E('em', {}, [ text ])));
+-	const now_el = E('table', { 'class': 'table' }), list_el = E('table', { 'class': 'table', 'style': 'overflow-wrap: anywhere;' });
+-	let shown = null;
++	const now_el = E('table', { 'class': 'table' }), list_el = E('table', { 'class': 'table', 'style': 'margin-top: 1em; overflow-wrap: anywhere;' });
++	/* no part of the page that scrolls in itself: on a phone it moves apart
++	 * from the rest, sideways too. The last switches, all of them on demand. */
++	const ROWS = 20;
++	let shown = null, items = [], all = false;
++	const all_el = E('button', {
++		'class': 'btn cbi-button cbi-button-action',
++		'style': 'display: none; margin-bottom: .5em;',
++		'click': () => { all = true; showItems(); }
++	});
++	const showItems = () => {
++		dom.content(list_el, [
++			row([ _('Time'), _('Group'), _('From node'), _('To node'), _('Reason') ]),
++			...(items.length ? items.slice(0, all ? items.length : ROWS).map((e) => E('tr', { 'class': 'tr' }, [
++				td(when(e.time)), td(name(e.group)), td(name(e.from)), td(name(e.to)), td(reason(e))
++			])) : [ empty(5, _('No switches yet.')) ])
++		]);
++		all_el.textContent = _('Show all: %d').format(items.length);
++		all_el.style.display = (all || items.length <= ROWS) ? 'none' : '';
++	};
+ 
+ 	poll.add(() => L.resolveDefault(callHistory(), {}).then((res) => {
+ 		const text = JSON.stringify(res);
+@@ -360,12 +378,9 @@ function getNodeHistory() {
+ 				td(name(g.name)), td(g.now ? name(g.now) : '…'), td(g.since ? when(g.since) : ''), td(String(g.day || 0))
+ 			])) : [ empty(4, _('No groups in the running configuration.')) ])
+ 		]);
+-		dom.content(list_el, [
+-			row([ _('Time'), _('Group'), _('From node'), _('To node'), _('Reason') ]),
+-			...((res.items || []).length ? res.items.map((e) => E('tr', { 'class': 'tr' }, [
+-				td(when(e.time)), td(name(e.group)), td(name(e.from)), td(name(e.to)), td(reason(e))
+-			])) : [ empty(5, _('No switches yet.')) ])
+-		]);
++		items = res.items || [];
++		all = all && items.length > 0;
++		showItems();
+ 	}));
+ 
+ 	return E('div', { 'class': 'cbi-map' }, [
+@@ -379,8 +394,9 @@ function getNodeHistory() {
+ 		]),
+ 		E('div', { 'class': 'cbi-section' }, [
+ 			now_el,
+-			E('div', { 'style': 'margin-top: 1em; max-height: 400px; overflow-y: auto;' }, list_el),
+-			E('small', {}, _('A Fallback group shows the node of its last connection. The last 100 switches are shown.'))
++			list_el,
++			all_el,
++			E('div', {}, E('small', {}, _('A Fallback group shows the node of its last connection. The list has the last 100 switches at most.')))
+ 		])
+ 	]);
+ }
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index ecdef796..8fe48f64 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4787,14 +4787,6 @@ msgstr "Причина"
+ msgid "No switches yet."
+ msgstr "Переключений ещё не было."
+ 
+-#: htdocs/luci-static/resources/view/homeproxy/status.js
+-msgid ""
+-"A Fallback group shows the node of its last connection. The last 100 "
+-"switches are shown."
+-msgstr ""
+-"У группы Fallback показан узел последнего соединения. Показаны последние 100 "
+-"переключений."
+-
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "less than 10 ms"
+ msgstr "меньше 10 мс"
+@@ -5458,3 +5450,15 @@ msgid ""
+ msgstr ""
+ "Не используется: %s. Поддержка IPv6 выключена, и публичных адресов IPv6 "
+ "роутер в LAN не раздаёт."
++
++#: htdocs/luci-static/resources/view/homeproxy/check.js
++msgid "Show all: %d"
++msgstr "Показать все: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/check.js
++msgid ""
++"A Fallback group shows the node of its last connection. The list has the "
++"last 100 switches at most."
++msgstr ""
++"У группы Fallback показан узел последнего соединения. В списке не больше 100 "
++"последних переключений."

@@ -80,7 +80,7 @@ index 09cfe8f1..63d273c3 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index ecdef796..1cd12d8d 100644
+index 8fe48f64..c970102b 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3682,6 +3682,21 @@ msgstr "без изменений"
