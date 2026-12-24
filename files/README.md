@@ -413,10 +413,13 @@ apk add sing-box && apk upgrade          # opkg: opkg flag user sing-box && opkg
 ```
 
 **Закрепление пакетов, собранных с патчами.** Пакеты из `patches/packages` (`luci-app-commands`,
-`luci-app-filemanager`, `luci-app-homeproxy` …) есть и в официальных фидах LuCI OpenWrt / ImmortalWrt, но без наших
+`luci-app-filemanager`, `luci-app-homeproxy`, `luci-base` …) есть и в официальных фидах LuCI OpenWrt / ImmortalWrt, но без наших
 правок: `apk upgrade` поставил бы версию автора, и правки пропали бы до следующей прошивки. Сборка записывает в
 `/etc/build_patched_pkgs` пакеты, к которым лёг хотя бы один патч; zz1 закрепляет их установленные версии (и
-русский перевод `luci-i18n-<имя>-ru`, если он стоит) так же, как выше. Снять: `apk add <пакет>`.
+русский перевод приложения `luci-i18n-<имя>-ru`, если он стоит) так же, как выше. Перевод самой LuCI
+(`luci-i18n-base-ru`) не закрепляется: патчи его не меняют. Закреплённый
+`luci-base` получает исправления автора только со следующей прошивкой, хотя остальные страницы LuCI обновляет
+`apk upgrade`. Снять: `apk add <пакет>`.
 
 ## 15. `/etc/banner`
 - Бэкап `/etc/banner.bak` (один раз)
