@@ -185,6 +185,7 @@ impact() {
 subdir() {
     case "$1:$2" in
         packages/luci-theme-*:openwrt/luci) echo "themes/${1#packages/}" ;;
+        packages/luci-base:openwrt/luci) echo "modules/luci-base" ;;
         packages/*:openwrt/luci) echo "applications/${1#packages/}" ;;
         *) echo "" ;;
     esac

@@ -23,6 +23,10 @@ import os, re, sys
 t, mods, absd, native = sys.argv[1:5]
 IMP = re.compile(r'\bimport\s+(?:([\w$]+)\s*,?\s*)?(\{[^}]*\}|\*\s*as\s+[\w$]+)?\s*from\s*([\'"])([^\'"]+)\3')
 
+# Модули OpenWrt на C: одноимённый файл пакета (controller/admin/uci.uc) — не они
+CMODS = {'debug', 'digest', 'fs', 'log', 'lua', 'math', 'nl80211', 'resolv',
+         'rtnl', 'socket', 'struct', 'ubus', 'uci', 'uloop', 'zlib'}
+
 def is_ucode(rel, p):
     if rel.endswith(('.uc', '.ut', '.mjs')) or '/rpcd/ucode/' in '/' + rel:
         return True
@@ -79,7 +83,7 @@ for p in files:
                 continue
             path = mod.replace('.', '/')
             link = os.path.join(mods, path + '.uc')
-            real = find(path + '.uc') or find(path + '.mjs')
+            real = None if mod in CMODS else find(path + '.uc') or find(path + '.mjs')
             if not real and mod.startswith('luci.'):
                 real = find('ucode/' + mod[5:].replace('.', '/') + '.uc')
             if real:
