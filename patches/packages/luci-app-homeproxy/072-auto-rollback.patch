@@ -1,0 +1,592 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 21:46:07 +0000
+Subject: [PATCH] feat(init): take back settings with which DNS does not answer
+Requires: 044-config-snapshots 048-restart-guard 068-skip-broken-entries 069-reload-in-place
+
+A configuration that sing-box takes can still be a wrong one: with a DNS
+server that does not answer nothing opens by name, and the page of the router
+may be the only thing left.
+
+A new option config.auto_rollback, off by default: "Take back settings without
+DNS", with the time for an answer (config.auto_rollback_time, 20 to 600 s, 60
+by default). Before changed settings are applied homeproxy asks the DNS of the
+router for a name nobody has asked for; when it answers, the running settings
+are kept in /etc/homeproxy/rollback.conf. After the change it asks once a
+second. With the first answer the new settings stay. Without one for the time
+above the ones before are put back and homeproxy reloads; the refused ones
+become a snapshot, "taken back: no DNS", and the settings page says so. While
+the DNS servers of WAN do not answer either, the time does not count: then it
+is not the settings. A trial goes on after a reboot, and with changes made
+one after another it goes back to the last settings that worked.
+
+Only DNS is checked, not every node and rule. Restoring a snapshot drops the
+changes that LuCI has staged but not applied: they would come back with the
+next "Save & Apply".
+
+Checked on a virtual router: a good and a bad change, two bad ones in a row, a
+bad one while WAN is down, a reboot and a stop during the trial, a change back
+by hand, sing-box as the DNS server of LAN on port 53, a DNS server of WAN
+with a public address.
+---
+ .../resources/view/homeproxy/client.js        |  35 ++++--
+ .../resources/view/homeproxy/status.js        |   3 +-
+ po/ru/homeproxy.po                            |  40 +++++-
+ root/etc/homeproxy/scripts/probe.uc           |  66 ++++++++++
+ root/etc/homeproxy/scripts/rollback.uc        |  92 ++++++++++++++
+ root/etc/init.d/homeproxy                     | 115 +++++++++++++++---
+ root/usr/share/rpcd/ucode/luci.homeproxy      |  19 ++-
+ 7 files changed, 335 insertions(+), 35 deletions(-)
+ create mode 100644 root/etc/homeproxy/scripts/probe.uc
+ create mode 100755 root/etc/homeproxy/scripts/rollback.uc
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index bad2cc21..1c3afd36 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -43,7 +43,7 @@ const callWriteDomainList = rpc.declare({
+ const callSwitchedOff = rpc.declare({
+ 	object: 'luci.homeproxy',
+ 	method: 'switched_off',
+-	expect: { list: [] }
++	expect: { '': {} }
+ });
+ 
+ const callAdguardStatus = rpc.declare({
+@@ -197,8 +197,10 @@ function renderStatus(isRunning, version) {
+ 	return renderHTML;
+ }
+ 
+-/* config.skip_broken: the entries sing-box refuses, switched off, and why */
+-function renderSwitchedOff(list) {
++/* config.skip_broken: the entries sing-box refuses, switched off, and why;
++ * config.auto_rollback: the settings before put back, and why */
++function renderSwitchedOff(res) {
++	const list = res.list || [], back = res.rolled_back;
+ 	const kinds = {
+ 		'Node': _('Node'),
+ 		'Routing node': _('Routing node'),
+@@ -210,11 +212,15 @@ function renderSwitchedOff(list) {
+ 		'Server': _('Server')
+ 	};
+ 
+-	return list.length ? [
+-		E('strong', { style: 'color:red' }, _('Switched off, sing-box refuses it:')),
+-		E('ul', { style: 'margin:0' }, list.map((e) =>
+-			E('li', {}, [ '%s «%s»: '.format(kinds[e.kind] || e.kind, e.label), E('em', {}, [ e.error ]) ])))
+-	] : [];
++	return [
++		...(back ? [ E('p', { style: 'color:red' }, _('The new settings are taken back (%s): DNS did not answer for %d s with them. The ones before work again; the new ones are a snapshot on the page "Service Status". Reload this page to see the settings as they are.').format(
++			new Date(back.time * 1000).toLocaleString(), back.seconds)) ] : []),
++		...(list.length ? [
++			E('strong', { style: 'color:red' }, _('Switched off, sing-box refuses it:')),
++			E('ul', { style: 'margin:0' }, list.map((e) =>
++				E('li', {}, [ '%s «%s»: '.format(kinds[e.kind] || e.kind, e.label), E('em', {}, [ e.error ]) ])))
++		] : [])
++	];
+ }
+ 
+ let stubValidator = {
+@@ -305,8 +311,8 @@ return view.extend({
+ 				});
+ 			});
+ 			poll.add(function () {
+-				return L.resolveDefault(callSwitchedOff(), []).then((list) => {
+-					dom.content(document.getElementById('switched_off'), renderSwitchedOff(list));
++				return L.resolveDefault(callSwitchedOff(), {}).then((res) => {
++					dom.content(document.getElementById('switched_off'), renderSwitchedOff(res));
+ 				});
+ 			});
+ 
+@@ -600,6 +606,15 @@ return view.extend({
+ 			_('One wrong entry (a node, a rule, a rule set, a DNS server) makes sing-box refuse all the settings: they are not applied, and after a reboot HomeProxy does not start. With this option only that entry is switched off and the rest works: the traffic of a node is blocked, not sent directly; default-dns takes the place of a DNS server; a rule or a rule set is left out. The entry and the reason are shown at the top of this page and in the log.'));
+ 		o.rmempty = false;
+ 
++		o = s.taboption('routing', form.Flag, 'auto_rollback', _('Take back settings without DNS'),
++			_('Once changed settings are applied, the DNS of the router has to answer. When it did so before and does not for the time below, the settings before are put back and HomeProxy reloads; the new ones stay as a snapshot (page "Service Status"). While the DNS servers of WAN do not answer either, the time does not count. Only DNS is checked, not every node and rule. Works from the next change of the settings on.'));
++
++		o = s.taboption('routing', form.Value, 'auto_rollback_time', _('Time for an answer'),
++			_('In seconds.'));
++		o.datatype = 'range(20, 600)';
++		o.placeholder = '60';
++		o.depends('auto_rollback', '1');
++
+ 		/* Custom routing settings start */
+ 		/* Routing settings start */
+ 		o = s.taboption('routing', form.SectionValue, '_routing', form.NamedSection, 'routing', 'homeproxy');
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index a1f8fb1c..5a5a9c23 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -781,7 +781,8 @@ function getSnapshots() {
+ 	const labels = {
+ 		'auto': _('after a start'),
+ 		'manual': _('by hand'),
+-		'before-restore': _('before a restore')
++		'before-restore': _('before a restore'),
++		'rolled-back': _('taken back: no DNS')
+ 	};
+ 	const enabled_el = E('input', { 'type': 'checkbox' });
+ 	const keep_el = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'style': 'width: 5em;', 'min': '1', 'max': '50' });
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 8498003e..365c146b 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3523,7 +3523,7 @@ msgid ""
+ "server of LAN."
+ msgstr ""
+ "Хранить последние 1000 DNS-запросов клиентов с DNS-правилом, которое их "
+-"решило, на странице «Состояние службы», с кнопками, добавляющими правило для "
++"решило, на странице «Статус службы», с кнопками, добавляющими правило для "
+ "домена. Для этого sing-box пишет отладочный журнал (через Clash API; если он "
+ "не задан — на 127.0.0.1), это немного нагружает процессор. Через dnsmasq все "
+ "запросы приходят от роутера; клиенты видны, когда sing-box — DNS-сервер LAN."
+@@ -4715,3 +4715,41 @@ msgstr "порта нет в портах маршрутизации"
+ msgid ""
+ "Past sing-box, straight from the firewall, whatever the rules below say: %s."
+ msgstr "Мимо sing-box, прямо из firewall, что бы ни говорили правила ниже: %s."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"The new settings are taken back (%s): DNS did not answer for %d s with them. "
++"The ones before work again; the new ones are a snapshot on the page "
++"\"Service Status\". Reload this page to see the settings as they are."
++msgstr ""
++"Новые настройки отменены (%s): с ними DNS не отвечал %d с. Снова работают "
++"прежние, а новые остались снимком на странице «Статус службы». Обновите эту "
++"страницу, чтобы увидеть действующие настройки."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Take back settings without DNS"
++msgstr "Отменять настройки, с которыми нет DNS"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Time for an answer"
++msgstr "Время на ответ"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "taken back: no DNS"
++msgstr "отменены: нет DNS"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"Once changed settings are applied, the DNS of the router has to answer. When "
++"it did so before and does not for the time below, the settings before are "
++"put back and HomeProxy reloads; the new ones stay as a snapshot (page "
++"\"Service Status\"). While the DNS servers of WAN do not answer either, the "
++"time does not count. Only DNS is checked, not every node and rule. Works "
++"from the next change of the settings on."
++msgstr ""
++"После применения изменённых настроек DNS роутера должен отвечать. Если до "
++"этого он отвечал, а теперь молчит дольше времени ниже, возвращаются прежние "
++"настройки и HomeProxy перезагружается; новые остаются снимком (страница "
++"«Статус службы»). Пока не отвечают и DNS-серверы WAN, время не идёт. "
++"Проверяется только DNS, а не каждый узел и правило. Действует со следующего "
++"изменения настроек."
+diff --git a/root/etc/homeproxy/scripts/probe.uc b/root/etc/homeproxy/scripts/probe.uc
+new file mode 100644
+index 00000000..2aae4ddf
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/probe.uc
+@@ -0,0 +1,66 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Whether DNS servers answer (rollback.uc, self_check.uc)
++ */
++
++'use strict';
++
++import { popen } from 'fs';
++
++import { shellQuote } from 'homeproxy';
++
++/* The output of commands that run at the same time. Not together with the ubus
++ * module: since its connect() the end of one command breaks off the reading of
++ * another one. */
++export function run_all(cmds) {
++	const fds = map(cmds, (c) => popen(`{ ${c}; } 2>/dev/null`));
++	return map(fds, (fd) => {
++		const text = fd?.read('all') || '';
++		fd?.close();
++		return text;
++	});
++};
++
++export function ubus_call(object, method, args) {
++	try {
++		return json(run_all([ `ubus call ${object} ${method} ${shellQuote(sprintf('%J', args || {}))}` ])[0] || 'null');
++	} catch (e) {
++		return null;
++	}
++};
++
++/* Asks DNS servers, { server, port }, all at once and each one for a name
++ * nobody has asked for before: no cache on the way has it. That there is no
++ * such name, or no address of it, is an answer too. Returns the time of each
++ * answer in ms (in steps of 10), null without one. */
++let asked = 0;
++export function dns_ask(servers) {
++	return map(run_all(map(servers, (s) => {
++		const now = clock(), zone = [ 'com', 'org', 'net' ][asked % 3];
++		return 'read a b < /proc/uptime; ' + sprintf('nslookup -type=a -timeout=4 -retry=2 %s t%x%x%x.example.%s %s; ',
++			s.port ? '-port=' + int(s.port) : '', now[0], now[1], asked++, zone, s.server) +
++			'echo "exit code $?"; read c d < /proc/uptime; echo "$a $c"';
++	})), (out) => {
++		if (index(out, '\nexit code 0\n') < 0 && index(out, 'NXDOMAIN') < 0)
++			return null;
++		const t = match(out, /([0-9.]+) ([0-9.]+)\n$/);
++		return t ? int((+t[2] - +t[1]) * 1000 + 0.5) : 0;
++	});
++};
++
++/* The DNS servers of WAN */
++export function wan_dns() {
++	return filter(ubus_call('network.interface.wan', 'status')?.['dns-server'] || [], (ip) => iptoarr(ip));
++};
++
++/* The same for addresses, asked past sing-box: for that moment they are among
++ * the reserved addresses, which the firewall rules leave alone */
++export function dns_ask_past(ips) {
++	const nft = (cmd, ip) => system(`nft ${cmd} element inet fw4 homeproxy_local_addr_v${(index(ip, ':') < 0) ? 4 : 6} '{ ${ip} }' >/dev/null 2>&1`) === 0;
++	const added = filter(ips, (ip) => !nft('get', ip) && nft('add', ip));
++	const res = dns_ask(map(ips, (ip) => ({ server: ip })));
++	for (let ip in added)
++		nft('delete', ip);
++	return res;
++};
+diff --git a/root/etc/homeproxy/scripts/rollback.uc b/root/etc/homeproxy/scripts/rollback.uc
+new file mode 100755
+index 00000000..f0e1f589
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/rollback.uc
+@@ -0,0 +1,92 @@
++#!/usr/bin/ucode
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * config.auto_rollback: settings after which the DNS of the router does not
++ * answer any more are taken back. The init script runs this
++ * - before a reload or restart with changed settings, "answers": exit code 0
++ *   says that DNS works with the running ones, so they are kept to go back to
++ *   (rollback.conf, on flash: a reboot does not end the trial);
++ * - after it, "watch": with the first answer the new settings stay. Without
++ *   one for config.auto_rollback_time seconds (60) the ones before are put
++ *   back and the new ones become a snapshot. While the DNS servers of WAN do
++ *   not answer either, the time does not count: it is not the settings then.
++ */
++
++'use strict';
++
++import { access, lsdir, open, readfile, rename, unlink, writefile } from 'fs';
++import { cursor } from 'uci';
++
++import { getTime, HP_DIR, RUN_DIR } from 'homeproxy';
++import { dns_ask, dns_ask_past, wan_dns } from 'probe';
++
++const GOOD = HP_DIR + '/rollback.conf', TRIAL = RUN_DIR + '/trial', INIT = '/etc/init.d/homeproxy';
++
++function log(msg) {
++	const logfile = open(`${RUN_DIR}/homeproxy.log`, 'a');
++	if (logfile) {
++		logfile.write(`${getTime()} [DAEMON] ${msg}\n`);
++		logfile.close();
++	}
++}
++
++const seconds = () => clock(true)[0];
++
++/* DNS as the devices of LAN use it */
++const answers = () => dns_ask([ { server: '127.0.0.1' } ])[0] != null;
++
++/* The DNS servers of WAN past sing-box: one of them is enough */
++function wan_answers() {
++	const servers = wan_dns();
++	return length(filter(dns_ask_past(length(servers) ? slice(servers, 0, 3) : [ '223.5.5.5' ]), (t) => t != null)) > 0;
++}
++
++function rollback(limit) {
++	/* the refused settings: the newest snapshot now */
++	system(`${INIT} snapshot rolled-back >/dev/null 2>&1`);
++	const refused = sort(filter(lsdir(HP_DIR + '/snapshots') || [], (f) => match(f, /-rolled-back\.conf$/)));
++	if (!rename(GOOD, '/etc/config/homeproxy')) {
++		log('Error: the settings before could not be put back.');
++		return;
++	}
++	log(`Error: DNS did not answer for ${limit} s with the new settings, the ones before are put back.`);
++	/* for the page of the settings, until other ones are applied */
++	writefile(RUN_DIR + '/rolled-back.json', sprintf('%J\n', { time: time(), seconds: limit, snapshot: replace(refused[-1] ?? '', /\.conf$/, '') }));
++	system(`HP_ROLLBACK=1 ${INIT} reload bg >/dev/null 2>&1`);
++}
++
++if (ARGV[0] === 'answers')
++	exit(answers() ? 0 : 1);
++
++if (ARGV[0] === 'watch') {
++	const uci = cursor();
++	let limit = int(uci.get('homeproxy', 'config', 'auto_rollback_time') || '60');
++	if (!(limit >= 20 && limit <= 600))
++		limit = 60;
++
++	/* Another reload takes the trial over (with an id of its own), the next
++	 * start does after a stop by hand. */
++	const trial = readfile(TRIAL), begin = seconds();
++	const goes_on = () => readfile(TRIAL) === trial && access(GOOD) && access(RUN_DIR + '/sing-box-c.json');
++	let since = null;
++	log(`DNS has to answer with the new settings within ${limit} s, else the ones before are put back.`);
++	while (true) {
++		sleep((seconds() - begin < 600) ? 1000 : 15000);
++		if (!goes_on())
++			break;
++		if (answers()) {
++			if (goes_on()) {
++				log('DNS answers, the new settings stay.');
++				unlink(GOOD);
++			}
++			break;
++		}
++		if (!wan_answers())
++			since = null;
++		else if (seconds() - (since ??= seconds()) >= limit && goes_on()) {
++			rollback(limit);
++			break;
++		}
++	}
++}
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 84f3afe1..fa86222d 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -104,6 +104,75 @@ direct_addresses() {
+ 	fi
+ }
+ 
++# config.auto_rollback (rollback.uc): changed settings are on trial after a
++# reload or restart until DNS answers, the ones before are kept meanwhile (on
++# flash: a reboot does not end the trial). $RUN_DIR/settings is what the
++# running service was started with.
++ROLLBACK="$HP_DIR/rollback.conf"
++
++# "new": the settings a configuration is about to be made of; without an
++# argument the service runs with them now
++trial_settings() {
++	local enabled
++
++	config_get_bool enabled "config" "auto_rollback" "0"
++	if [ "$enabled" != "1" ]; then
++		rm -f "$RUN_DIR/settings" "$RUN_DIR/settings.new" "$RUN_DIR/rolled-back.json" "$ROLLBACK"
++		return 0
++	fi
++	[ "$1" != "new" ] && [ -n "$HP_NEW_CONFIG" ] || \
++		( umask 077; cat "/etc/config/$CONF" > "$RUN_DIR/settings.new" )
++	[ "$1" != "new" ] || return 0
++	mv -f "$RUN_DIR/settings.new" "$RUN_DIR/settings"
++	# back to the settings before, by hand or by rollback.uc
++	! cmp -s "$ROLLBACK" "$RUN_DIR/settings" || rm -f "$ROLLBACK"
++}
++
++# Generates and checks the new configuration; meanwhile, when the settings are
++# other than the running ones, finds out whether DNS answers with those. While
++# the running ones are on trial themselves, it has not answered so far.
++trial_check() {
++	local pid="" other=""
++
++	config_load "$CONF"
++	trial_settings "new"
++	if [ -z "$HP_ROLLBACK" ] && [ -e "$RUN_DIR/settings" ] && \
++	   ! cmp -s "$RUN_DIR/settings" "$RUN_DIR/settings.new"; then
++		other="1"
++		if [ ! -e "$ROLLBACK" ]; then
++			ucode -S "$HP_DIR/scripts/rollback.uc" answers 1000>&- >"/dev/null" 2>&1 &
++			pid="$!"
++		fi
++	fi
++
++	if ! check_new_config; then
++		rm -f "$RUN_DIR/settings.new"
++		return 1
++	fi
++	[ -z "$other" ] || rm -f "$RUN_DIR/rolled-back.json"
++	if [ -n "$pid" ] && wait "$pid"; then
++		( umask 077; cat "$RUN_DIR/settings" > "$ROLLBACK.new" )
++		if cmp -s "$RUN_DIR/settings" "$ROLLBACK.new"; then
++			mv -f "$ROLLBACK.new" "$ROLLBACK"
++		else
++			rm -f "$ROLLBACK.new"
++		fi
++	fi
++	return 0
++}
++
++trial_watch() {
++	# the new settings switch the client off
++	if [ ! -e "$RUN_DIR/sing-box-c.json" ]; then
++		rm -f "$ROLLBACK"
++		[ ! -e "$RUN_DIR/settings.new" ] || mv -f "$RUN_DIR/settings.new" "$RUN_DIR/settings"
++		return 0
++	fi
++	[ -e "$ROLLBACK" ] || return 0
++	echo "$$ $(cat "/proc/uptime")" > "$RUN_DIR/trial"
++	ucode -S "$HP_DIR/scripts/rollback.uc" watch 1000>&- >"/dev/null" 2>&1 &
++}
++
+ start_service() {
+ 	config_load "$CONF"
+ 
+@@ -390,6 +459,9 @@ start_service() {
+ 
+ 	log "sing-box $(sing-box version -n) started."
+ 	applied_state > "$RUN_DIR/applied"
++	trial_settings
++	# a start at boot or by hand in the middle of a trial: it goes on
++	[ -n "$HP_NEW_CONFIG" ] || trial_watch
+ 
+ 	# The configuration sing-box has just taken: a snapshot of the settings
+ 	snapshot_take "auto"
+@@ -575,10 +647,11 @@ check_new_config() {
+ 
+ # Snapshots of the settings (/etc/config/homeproxy) in $SNAPSHOT_DIR, named
+ # "<epoch>-<label>.conf": "auto" after a start with settings sing-box took
+-# (config.snapshots), "manual" on demand and "before-restore" before a
+-# snapshot is put back (rpcd snapshot_restore), whatever config.snapshots
+-# says. The settings as the newest snapshot make none; the newest
+-# config.snapshots_keep (10) are kept. On flash, kept over a sysupgrade.
++# (config.snapshots), "manual" on demand, "before-restore" before a snapshot
++# is put back (rpcd snapshot_restore) and "rolled-back" for refused settings
++# (rollback.uc), whatever config.snapshots says. The settings as the newest
++# snapshot make none; the newest config.snapshots_keep (10) are kept. On
++# flash, kept over a sysupgrade.
+ SNAPSHOT_DIR="$HP_DIR/snapshots"
+ 
+ snapshot_take() {
+@@ -596,17 +669,21 @@ snapshot_take() {
+ 
+ 	mkdir -p "$SNAPSHOT_DIR" || return 1
+ 	newest="$(ls -1 "$SNAPSHOT_DIR"/*.conf 2>"/dev/null" | sort | tail -n 1)"
+-	[ -n "$newest" ] && cmp -s "$newest" "/etc/config/$CONF" && return 0
++	if [ -n "$newest" ] && cmp -s "$newest" "/etc/config/$CONF"; then
++		# refused settings are not taken for good ones
++		[ "$label" != "rolled-back" ] || mv "$newest" "${newest%%-*}-$label.conf"
++		return 0
++	fi
+ 	cp "/etc/config/$CONF" "$SNAPSHOT_DIR/$(date +%s)-$label.conf" || return 1
+ 
+ 	ls -1 "$SNAPSHOT_DIR"/*.conf 2>"/dev/null" | sort -r | sed -n "$((keep + 1)),\$p" | \
+ 		while read -r newest; do rm -f "$newest"; done
+ }
+ 
+-extra_command "snapshot" "Save a snapshot of the settings: snapshot [auto|manual|before-restore]"
++extra_command "snapshot" "Save a snapshot of the settings: snapshot [auto|manual|before-restore|rolled-back]"
+ snapshot() {
+ 	case "$1" in
+-	auto|before-restore) snapshot_take "$1" ;;
++	auto|before-restore|rolled-back) snapshot_take "$1" ;;
+ 	*) snapshot_take "manual" ;;
+ 	esac
+ }
+@@ -756,6 +833,7 @@ reload_in_place() {
+ 	fi
+ 	log "sing-box runs with the new configuration ($took ms), nothing else was restarted."
+ 	direct_addresses apply
++	trial_settings
+ 
+ 	set_cron_jobs
+ 	service_started
+@@ -768,19 +846,21 @@ reload_service() {
+ 	[ "$1" != "bg" ] || [ -e "$RUN_DIR/sing-box-c.json" ] || return 0
+ 	log "Reloading service..."
+ 
+-	check_new_config || return 1
+-	reload_in_place && return 0
+-	local dnsmasq_digest="$(dnsmasq_files_digest)"
+-	HP_DNSMASQ_DEFER=1
+-	guard_set
+-	stop
+-	start
+-	guard_clear
+-	restart_dnsmasq_if_changed "$dnsmasq_digest"
++	trial_check || return 1
++	if ! reload_in_place; then
++		local dnsmasq_digest="$(dnsmasq_files_digest)"
++		HP_DNSMASQ_DEFER=1
++		guard_set
++		stop
++		start
++		guard_clear
++		restart_dnsmasq_if_changed "$dnsmasq_digest"
++	fi
++	trial_watch
+ }
+ 
+ restart() {
+-	check_new_config || return 1
++	trial_check || return 1
+ 	local dnsmasq_digest="$(dnsmasq_files_digest)"
+ 	HP_DNSMASQ_DEFER=1
+ 	guard_set
+@@ -790,6 +870,7 @@ restart() {
+ 	start "$@"
+ 	guard_clear
+ 	restart_dnsmasq_if_changed "$dnsmasq_digest"
++	trial_watch
+ }
+ 
+ service_triggers() {
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 0e47f6a2..140223d3 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -7,7 +7,7 @@
+ 
+ 'use strict';
+ 
+-import { access, error, lsdir, lstat, popen, readfile, stat, unlink, writefile } from 'fs';
++import { access, error, glob, lsdir, lstat, popen, readfile, stat, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+ import { adguard_find, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
+ import { set_status } from '/etc/homeproxy/scripts/ruleset.uc';
+@@ -410,7 +410,7 @@ function group_now(conf, tag) {
+ const SNAPSHOT_DIR = `${HP_DIR}/snapshots`;
+ 
+ function snapshot_path(id) {
+-	return match(id || '', /^[0-9]+-(auto|manual|before-restore)$/) ? `${SNAPSHOT_DIR}/${id}.conf` : null;
++	return match(id || '', /^[0-9]+-(auto|manual|before-restore|rolled-back)$/) ? `${SNAPSHOT_DIR}/${id}.conf` : null;
+ }
+ 
+ function snapshots_state() {
+@@ -419,7 +419,7 @@ function snapshots_state() {
+ 	const cur = readfile('/etc/config/homeproxy');
+ 	let items = [];
+ 	for (let f in sort(lsdir(SNAPSHOT_DIR) || [], (a, b) => (a < b) ? 1 : ((a > b) ? -1 : 0))) {
+-		const m = match(f, /^(([0-9]+)-(auto|manual|before-restore))\.conf$/);
++		const m = match(f, /^(([0-9]+)-(auto|manual|before-restore|rolled-back))\.conf$/);
+ 		if (!m)
+ 			continue;
+ 		const path = `${SNAPSHOT_DIR}/${f}`;
+@@ -1057,8 +1057,10 @@ const methods = {
+ 			system('/etc/init.d/homeproxy snapshot before-restore >/dev/null 2>&1');
+ 			if (!writefile('/etc/config/homeproxy', content))
+ 				return { result: false, error: 'write failed' };
+-			/* changes staged in LuCI were made on the settings before */
+-			unlink('/tmp/.uci/homeproxy');
++			/* changes staged in LuCI (by session) or with uci were made on the
++			 * settings before */
++			for (let f in [ '/tmp/.uci/homeproxy', ...(glob('/var/run/rpcd/uci-*/homeproxy') || []) ])
++				unlink(f);
+ 			system(`echo "$(date '+%Y-%m-%d %H:%M:%S') [DAEMON] Settings restored from the snapshot ${id}." >> ${RUN_DIR}/homeproxy.log`);
+ 			system('/etc/init.d/homeproxy reload >/dev/null 2>&1 &');
+ 			return { result: true, ...snapshots_state() };
+@@ -1342,7 +1344,12 @@ const methods = {
+ 					list = [ ...list, ...json(text || '[]') ];
+ 				} catch (e) { }
+ 			}
+-			return { list: list };
++			/* config.auto_rollback: settings put back (rollback.uc) */
++			let rolled_back = null;
++			try {
++				rolled_back = json(readfile(`${RUN_DIR}/rolled-back.json`) || 'null');
++			} catch (e) { }
++			return { list: list, rolled_back: rolled_back };
+ 		}
+ 	},
+ 

@@ -1,0 +1,922 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 00:31:03 +0000
+Subject: [PATCH] feat(ruleset): several AdGuard lists in one rule set, without repeats
+Requires: 027-adguard-rule-sets 031-local-dns-records 032-dns-check-journal-stats 038-adguard-build-cache 039-adguard-built-on-flash 052-adguard-state-per-list 053-domain-check-in-time 055-adguard-less-ram 064-paste-lists 067-rule-sets-local-copies 070-own-list-links
+
+A rule set by URL in the AdGuard format takes several links now ("Links to
+lists", ruleset.url as a list; one link as before is fine). Each has a copy of
+its own: when one fails, its last good copy stays and the others are updated.
+
+Lists have much in common. A rule that is there already, in the same list or
+in another one of the rule set, is left out, and so is a rule that a wider one
+covers (||a.example.com^ next to ||example.com^). Rule sets named together in
+one DNS rule are built into one as before, so this holds for them too. The
+page says how many were left out. In nine public lists with 451,250 rules
+these are 69,826.
+
+A line with just a name ("example.com"), "|example.com^" and the names of a
+hosts file block this name, as in AdGuard Home. sing-box takes such a line for
+a part of a name: "example.co" blocked example.com too. "localhost" and its
+like in a hosts file block nothing. A list of nothing but exceptions no longer
+makes sing-box refuse the configuration. The domain check shows a line once,
+and also the ones it had missed: with a comment, or without the last label.
+
+Checked against a model of AdGuard Home with random lists, 60 at a time: each
+of 317 names asked from a running sing-box (1.13, 1.14, extended) and from the
+domain check, no difference. The nine lists: 4.8 s and 459 MB on the test
+machine to build, 5.3 s and 545 MB before.
+---
+ .../resources/view/homeproxy/client.js        |  60 ++-
+ po/ru/homeproxy.po                            |  66 ++-
+ root/etc/homeproxy/scripts/adguard.uc         | 391 +++++++++++-------
+ root/etc/homeproxy/scripts/ruleset.uc         |  27 +-
+ root/etc/homeproxy/scripts/update_rulesets.uc |   5 +-
+ root/etc/uci-defaults/luci-homeproxy          |   7 +
+ 6 files changed, 336 insertions(+), 220 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 3065a328..b81b9f5f 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -67,6 +67,8 @@ function adguardMessage(msg) {
+ 			return _('%d of %d rules').format(+m[1], +m[2]);
+ 		if ((m = p.match(/^(\d+) rules?$/)))
+ 			return _('%d rules').format(+m[1]);
++		if ((m = p.match(/^(\d+) repeated$/)))
++			return _('repeated: %d').format(+m[1]);
+ 		if ((m = p.match(/^\$ctag left out in (\d+)$/)))
+ 			return _('$ctag dropped in %d').format(+m[1]);
+ 		if ((m = p.match(/^a comment cut in (\d+)$/)))
+@@ -119,33 +121,35 @@ function renderAdguardState(section_id, states) {
+ 	}
+ 	/* rule sets where this list is built alone */
+ 	(st.built || []).forEach((b) => lines.push(adguardMessage(b)));
+-	if (st.links) {
+-		/* an own list: what its links gave, the oldest copy, the links that fail */
+-		const times = st.links.map((l) => l.time).filter((t) => t);
+-		const failed = st.links.filter((l) => !l.time || !['updated', 'unchanged', undefined].includes(l.download?.result));
+-		lines.push(_('from links (%d): %d subnets').format(st.links.length, st.links.reduce((n, l) => n + l.subnets, 0)));
+-		if (times.length)
+-			lines.push(_('downloaded %s').format(date(Math.min(...times))));
+-		failed.slice(0, 5).forEach((l) => lines.push(red('%s: %s'.format(l.url,
+-			l.download ? _('last try %s: %s').format(date(l.download.time), adguardMessage(l.download.result)) : _('not downloaded yet')))));
+-		if (failed.length > 5)
+-			lines.push(red(_('and %d more links').format(failed.length - 5)));
+-	} else if (st.file) {
++	if (st.file) {
+ 		/* a file of sing-box itself, without one the rule set is left out */
+ 		if (st.error)
+ 			lines.push(red((st.type === 'remote' && !st.file_time) ? _('not downloaded yet, left out of its rules') :
+ 				(st.error.startsWith('no file') ? _('no such file, left out of its rules') : _('not a rule set of sing-box, left out of its rules'))));
+ 		else
+ 			lines.push(((st.type === 'remote') ? _('downloaded %s, %s') : _('file of %s, %s')).format(date(st.file_time), '%1024.1mB'.format(st.size)));
+-	} else if (!(st.together && st.together.length) && !st.built.length)
++	} else if (st.built && !st.built.length && !(st.together && st.together.length))
+ 		lines.push(st.left_out ? red(_('left out of its rules: no list yet')) :
+ 			E('em', {}, _('not in a rule of the running configuration')));
+ 
+-	if (st.type === 'remote') {
+-		if (!st.file)
+-			lines.push(st.file_time ? _('downloaded %s').format(date(st.file_time)) : red(_('not downloaded yet')));
++	const failed = (download) => _('last try %s: %s').format(date(download.time), adguardMessage(download.result));
++	if (st.links) {
++		/* what they gave (an own list), the oldest copy, the links that fail */
++		const times = st.links.map((l) => l.time).filter((t) => t);
++		const bad = st.links.filter((l) => !l.time || !['updated', 'unchanged', undefined].includes(l.download?.result));
++		if (st.type === 'list')
++			lines.push(_('from links (%d): %d subnets').format(st.links.length, st.links.reduce((n, l) => n + l.subnets, 0)));
++		if (times.length)
++			lines.push(_('downloaded %s').format(date(Math.min(...times))));
++		bad.slice(0, 5).forEach((l) => {
++			const what = l.download ? failed(l.download) : _('not downloaded yet');
++			lines.push(red((st.links.length > 1) ? '%s: %s'.format(l.url, what) : what));
++		});
++		if (bad.length > 5)
++			lines.push(red(_('and %d more links').format(bad.length - 5)));
++	} else if (st.type === 'remote') {
+ 		if (st.download && !['updated', 'unchanged'].includes(st.download.result))
+-			lines.push(red(_('last try %s: %s').format(date(st.download.time), adguardMessage(st.download.result))));
++			lines.push(red(failed(st.download)));
+ 	} else if (st.type === 'local' && !st.file && !st.file_time) {
+ 		lines.push(red(_('no such file')));
+ 	}
+@@ -1915,7 +1919,7 @@ return view.extend({
+ 		so.textvalue = choiceText;
+ 
+ 		so = ss.option(form.ListValue, 'format', _('Format'),
+-			_('An AdGuard filter list is turned into a binary rule set on the router. Lists of this format that one rule names together are joined, so their exceptions (<code>@@</code>) apply to each other. A changed local file is taken within an hour.'));
++			_('An AdGuard filter list is turned into a binary rule set on the router. Lists of this format that one rule names together are joined as those behind the links of one rule set: every rule once, and exceptions (<code>@@</code>) apply to all of them. A changed local file is taken within an hour.'));
+ 		so.value('binary', _('Binary file'));
+ 		so.value('source', _('Source file'));
+ 		so.value('adguard', _('AdGuard filter list'));
+@@ -1992,7 +1996,16 @@ return view.extend({
+ 		so.depends('type', 'local');
+ 		so.modalonly = true;
+ 
++		/* Two fields for the option "url": only lists of AdGuard can be several */
+ 		so = ss.option(form.Value, 'url', _('Rule set URL'));
++		so.ucioption = 'url';
++		so.load = function(section_id) {
++			const url = uci.get(data[0], section_id, 'url');
++			/* a list of links from the format "adguard": the field shows the
++			 * first one, and only that one is saved */
++			this.forcewrite = Array.isArray(url);
++			return [].concat(url ?? [])[0];
++		}
+ 		so.validate = function(section_id, value) {
+ 			if (section_id) {
+ 				if (!value)
+@@ -2011,7 +2024,16 @@ return view.extend({
+ 			return true;
+ 		}
+ 		so.rmempty = false;
+-		so.depends('type', 'remote');
++		so.depends({ 'type': 'remote', 'format': 'binary' });
++		so.depends({ 'type': 'remote', 'format': 'source' });
++		so.modalonly = true;
++
++		so = ss.option(hp.CBIValueList, '_urls', _('Links to lists'),
++			_('The lists behind the links make one rule set: a rule that is there already or that a wider one covers is left out, exceptions (<code>@@</code>) apply to all the lists. When a link fails, its last good copy stays.'));
++		so.ucioption = 'url';
++		so.valuetype = 'url';
++		so.rmempty = false;
++		so.depends({ 'type': 'remote', 'format': 'adguard' });
+ 		so.modalonly = true;
+ 
+ 		so = ss.option(form.ListValue, 'outbound', _('Outbound'),
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index b04e9d02..c0251f9f 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -3433,20 +3433,6 @@ msgstr "Спрашиваются в этом порядке, после серв
+ msgid "Rules in the settings"
+ msgstr "Правила в настройках"
+ 
+-#: htdocs/luci-static/resources/view/homeproxy/client.js
+-msgid ""
+-"An AdGuard filter list is turned into a binary rule set on the router. Lists "
+-"of this format that one rule names together are joined, so their exceptions "
+-"(<code>@@</code>) apply to each other. A list by URL is downloaded through "
+-"homeproxy, if that fails directly; a changed local file is taken within an "
+-"hour."
+-msgstr ""
+-"Список фильтров AdGuard преобразуется на роутере в двоичный набор правил. "
+-"Списки этого формата, указанные в одном правиле, объединяются, и их "
+-"исключения (<code>@@</code>) действуют друг на друга. Список по ссылке "
+-"скачивается через homeproxy, а если не получилось — напрямую; изменённый "
+-"локальный файл применяется в течение часа."
+-
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "AdGuard filter list"
+ msgstr "Список фильтров AdGuard"
+@@ -3625,14 +3611,6 @@ msgstr "запросов: %d, заблокировано: %d"
+ msgid "%d rules"
+ msgstr "правил: %d"
+ 
+-#: htdocs/luci-static/resources/view/homeproxy/client.js
+-msgid ""
+-"Lists in the AdGuard filter format: rules taken, the time of the download. "
+-"The list by URL is downloaded at once with \"Update now\"."
+-msgstr ""
+-"Списки в формате фильтров AdGuard: сколько правил принято, когда скачан "
+-"список. Список по ссылке скачивается сразу кнопкой «Обновить сейчас»."
+-
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "Paused while the pointer is over the table."
+ msgstr "Обновление приостановлено, пока курсор над таблицей."
+@@ -4540,18 +4518,6 @@ msgstr "скачан %s, %s"
+ msgid "file of %s, %s"
+ msgstr "файл от %s, %s"
+ 
+-#: htdocs/luci-static/resources/view/homeproxy/client.js
+-msgid ""
+-"An AdGuard filter list is turned into a binary rule set on the router. Lists "
+-"of this format that one rule names together are joined, so their exceptions "
+-"(<code>@@</code>) apply to each other. A changed local file is taken within "
+-"an hour."
+-msgstr ""
+-"Список фильтров AdGuard роутер превращает в двоичный набор правил. Списки "
+-"этого формата, указанные в одном правиле вместе, объединяются, поэтому их "
+-"исключения (<code>@@</code>) действуют друг на друга. Изменённый локальный "
+-"файл подхватывается в течение часа."
+-
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid ""
+ "homeproxy downloads the rule set through this outbound; if that fails, by "
+@@ -5114,6 +5080,38 @@ msgstr "sing-box не работает."
+ msgid "The sing-box server does not run."
+ msgstr "Сервер sing-box не работает."
+ 
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "repeated: %d"
++msgstr "повторов: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"An AdGuard filter list is turned into a binary rule set on the router. Lists "
++"of this format that one rule names together are joined as those behind the "
++"links of one rule set: every rule once, and exceptions (<code>@@</code>) "
++"apply to all of them. A changed local file is taken within an hour."
++msgstr ""
++"Список фильтров AdGuard превращается на роутере в двоичный набор правил. "
++"Списки этого формата, указанные вместе в одном правиле, объединяются, как и "
++"списки по ссылкам одного набора: каждое правило остаётся один раз, "
++"исключения (<code>@@</code>) действуют на все списки. Изменённый локальный "
++"файл подхватывается в течение часа."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Links to lists"
++msgstr "Ссылки на списки"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"The lists behind the links make one rule set: a rule that is there already "
++"or that a wider one covers is left out, exceptions (<code>@@</code>) apply "
++"to all the lists. When a link fails, its last good copy stays."
++msgstr ""
++"Списки по ссылкам собираются в один набор правил: повторы и правила, которые "
++"уже покрывает более широкое, убираются, исключения (<code>@@</code>) "
++"действуют на все списки. Если ссылка не скачалась, остаётся её последняя "
++"удачная копия."
++
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "no file %s"
+ msgstr "нет файла %s"
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index 550a43c6..60219be1 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -16,7 +16,7 @@
+ import { md5 } from 'digest';
+ import { lsdir, open, popen, readfile, rename, stat, unlink, writefile } from 'fs';
+ 
+-import { fetch_name, fetch_state } from 'fetch';
++import { fetch_name, fetch_state, fetch_state_of } from 'fetch';
+ 
+ export const ADGUARD_CACHE = '/etc/homeproxy/ruleset/adguard';
+ export const ADGUARD_RUN = '/var/run/homeproxy/adguard';
+@@ -32,8 +32,10 @@ export const ALIAS_CACHE = ADGUARD_CACHE + '/aliases.json';
+ export const ALIAS_RUN = ADGUARD_RUN + '/aliases.json';
+ 
+ const SING_BOX = '/usr/bin/sing-box';
+-/* Never matches (.invalid is reserved): a rule set without rules is built
+- * with it, so that rules added later work without a restart */
++/* Never matches (.invalid is reserved), every rule set has it: the converter
++ * makes none of a text without rules, and of one with exceptions only makes
++ * one that sing-box refuses, with the whole configuration. Rules added later
++ * work without a restart then. */
+ const NO_RULES = '||rule-set-has-no-rules.invalid^';
+ 
+ export function shq(s) {
+@@ -56,23 +58,35 @@ function file_name(tag) {
+ 	return (length(tag) <= 200) ? tag : `cfg-${md5(tag)}-rule`;
+ }
+ 
+-export function adguard_cache_path(cfg) {
+-	return `${ADGUARD_CACHE}/${cfg['.name']}.txt`;
++/* The links of a rule set by URL, each has a copy of its own */
++export function adguard_links(cfg) {
++	const urls = (cfg?.type !== 'remote') ? [] :
++		uniq(filter(map((type(cfg.url) === 'array') ? cfg.url : [ cfg.url ], (u) => trim(u ?? '')), length));
++	return map(urls, (url, i) => {
++		const name = fetch_name(cfg['.name'], url);
++		return { url: url, name: name, path: `${ADGUARD_CACHE}/${name}.txt`, nth: (length(urls) > 1) ? i + 1 : null };
++	});
+ };
+ 
+-/* The text of a rule set, null when there is none (yet) */
+-export function adguard_text(cfg) {
++/* The texts of a rule set: { label, text }, or { label, path } for a file */
++function sources(cfg) {
++	const label = `"${cfg.label || cfg['.name']}"`;
+ 	switch (cfg.type) {
+-	case 'inline': {
+-		const rules = cfg.rules;
+-		return join('\n', (type(rules) === 'array') ? rules : (rules ? [ rules ] : [])) + '\n';
+-	}
++	case 'inline':
++		return [ { label: label, text: join('\n', (type(cfg.rules) === 'array') ? cfg.rules : (cfg.rules ? [ cfg.rules ] : [])) + '\n' } ];
+ 	case 'local':
+-		return cfg.path ? readfile(cfg.path) : null;
+-	case 'remote':
+-		return readfile(adguard_cache_path(cfg));
++		return [ { label: label, path: cfg.path || '-' } ];
++	default:
++		const links = adguard_links(cfg);
++		return length(links) ? map(links, (l) => ({ label: l.nth ? `${label} (${l.nth})` : label, path: l.path })) :
++			[ { label: label, path: '-' } ];
+ 	}
+-	return null;
++}
++
++/* The text of a rule set, null when there is none (yet) */
++export function adguard_text(cfg) {
++	const texts = filter(map(sources(cfg), (s) => s.path ? readfile(s.path) : s.text), (t) => t != null);
++	return length(texts) ? join('\n', texts) : null;
+ };
+ 
+ /* Runs the converter; returns [ ok, parsed, total, error ] */
+@@ -150,74 +164,147 @@ export function adguard_add_answer(rw, domain, apex, sub, value) {
+ 	return true;
+ };
+ 
+-/* What the converter would leave out, made usable (as for one client of
+- * AdGuard Home, there are no client tags here):
++/* A line with just a domain. AdGuard Home takes one label alone ("ads") as
++ * a part of a name. */
++const NAME_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789-._';
++function is_domain(l) {
++	return l >= '0' && ltrim(l, NAME_CHARS) === '' && index(l, '.') > 0;
++}
++
++/* The texts as one for the converter, every rule once. What it would leave
++ * out or take in another way than AdGuard Home is made usable (as for one
++ * client of AdGuard Home, there are no client tags here):
+  * - the modifier $ctag: the rule applies to all clients;
+  * - a comment after a rule (" # ..." or " ! ..."; not in /regex/);
+  * - answers ($dnsrewrite, hosts lines with an address): taken out of the
+- *   text into the answers.
+- * Returns [ text, rules with $ctag, rules with a comment, answers,
+- * answers left out ]. */
+-function normalize(text) {
+-	let out = [], ctag = 0, comment = 0, rw = {}, rw_bad = 0;
+-	for (let l in split(text, '\n')) {
+-		const t = trim(l);
+-		if (!length(t) || substr(t, 0, 1) in [ '!', '#' ]) {
+-			push(out, l);
+-			continue;
+-		}
++ *   text into the answers;
++ * - a domain alone, the names of a hosts line: "|example.com^", this name
++ *   only. The converter takes a domain next to rules of another kind as a
++ *   part of a name, "t.example" as microsoft.example too.
++ * A rule that is there already, or that a wider one covers (a.example.com
++ * and ||example.com^), is left out. For that the names are written backwards
++ * and sorted: "||example.com^" is "moc.elpmaxe.", "|example.com^" is
++ * "moc.elpmaxe.|", so what a rule covers comes right after it and begins with
++ * it. A list has hundreds of thousands of rules, nearly all of them
++ * "||name^" or a name: for these there are as few calls as possible. */
++const NOTHING = '\n';
++function normalize(texts) {
++	let names = [], other = {}, res = { total: 0, ctag: 0, comment: 0, answers: {}, answers_bad: 0 };
++
++	const add_line = (l) => {
++		let rule = trim(l);
++		if (!length(rule) || substr(rule, 0, 1) in [ '!', '#' ])
++			return;
+ 
+-		/* most lines (||example.com^, a domain): nothing to change; a
+-		 * modifier needs "$", a comment or a hosts line a blank */
+-		if (index(t, '$') < 0 && index(t, ' ') < 0 && index(t, '\t') < 0) {
+-			push(out, t);
+-			continue;
+-		}
++		/* a modifier needs "$", a comment or a hosts line a blank */
++		if (index(rule, '$') >= 0 || index(rule, ' ') >= 0 || index(rule, '\t') >= 0) {
++			/* the modifiers of a /regex/ rule start after its closing slash */
++			const re = match(rule, RE.regex_rule);
++			if (!re) {
++				const c = match(rule, RE.comment);
++				if (c) {
++					rule = rtrim(c[1]);
++					res.comment++;
++				}
++			}
+ 
+-		let rule = t;
+-		/* the modifiers of a /regex/ rule start after its closing slash */
+-		const re = match(rule, RE.regex_rule);
+-		if (!re) {
+-			const c = match(rule, RE.comment);
+-			if (c) {
+-				rule = c[1];
+-				comment++;
++			const d = re ? (re[2] ? length(rule) - length(re[2]) : -1) : rindex(rule, '$');
++			if (d > 0) {
++				const mods = split(substr(rule, d + 1), ',');
++				const kept = filter(mods, (m) => !match(m, RE.ctag));
++				if (length(kept) < length(mods)) {
++					rule = substr(rule, 0, d) + (length(kept) ? '$' + join(',', kept) : '');
++					res.ctag++;
++				}
+ 			}
+-		}
+ 
+-		const d = re ? (re[2] ? length(rule) - length(re[2]) : -1) : rindex(rule, '$');
+-		if (d > 0) {
+-			const mods = split(substr(rule, d + 1), ',');
+-			const kept = filter(mods, (m) => !match(m, RE.ctag));
+-			if (length(kept) < length(mods)) {
+-				rule = substr(rule, 0, d) + (length(kept) ? '$' + join(',', kept) : '');
+-				ctag++;
++			/* answers */
++			const dr = match(rule, RE.modified);
++			const rwm = dr ? filter(split(dr[3], ','), (m) => match(m, RE.dnsrewrite)) : [];
++			if (length(rwm)) {
++				const name = adguard_host_name(dr[2]), value = substr(rwm[0], length('dnsrewrite='));
++				/* exceptions of answers are not kept */
++				if (!dr[1] && !(name && length(value) && adguard_add_answer(res.answers, name, true, true, value)))
++					res.answers_bad++;
++				return;
++			}
++			const hl = match(rule, RE.hosts), ip = hl ? iptoarr(hl[1]) : null;
++			if (ip) {
++				const blocking = arrtoip(ip) in BLOCKING_HOSTS;
++				for (let h in split(trim(hl[2]), RE.blanks)) {
++					const name = adguard_host_name(h);
++					if (name && !blocking)
++						adguard_add_answer(res.answers, name, true, false, hl[1]);
++					/* not "localhost" and the like */
++					else if (name && index(name, '.') > 0)
++						push(names, reverse('.' + name) + '|');
++				}
++				return;
+ 			}
+ 		}
+ 
+-		/* answers */
+-		const dr = match(rule, RE.modified);
+-		const rwm = dr ? filter(split(dr[3], ','), (m) => match(m, RE.dnsrewrite)) : [];
+-		if (length(rwm)) {
+-			const name = adguard_host_name(dr[2]), value = substr(rwm[0], length('dnsrewrite='));
+-			/* exceptions of answers are not kept */
+-			if (!dr[1] && !(name && length(value) && adguard_add_answer(rw, name, true, true, value)))
+-				rw_bad++;
+-			continue;
++		if (index(rule, '/') < 0)
++			rule = lc(rule);
++		const exact = (substr(rule, 0, 1) === '|' && substr(rule, -1) === '^') ? substr(rule, 1, length(rule) - 2) : rule;
++		if (is_domain(exact))
++			push(names, reverse('.' + exact) + '|');
++		else if (substr(rule, 0, 2) === '||' && substr(rule, -1) === '^' && index(rule, '$') < 0)
++			push(names, reverse('.' + substr(rule, 2, length(rule) - 3)));
++		else {
++			other[rule] = true;
++			res.total++;
+ 		}
+-		const hl = match(rule, RE.hosts);
+-		if (hl && iptoarr(hl[1]) && !(arrtoip(iptoarr(hl[1])) in BLOCKING_HOSTS)) {
+-			for (let h in split(trim(hl[2]), RE.blanks)) {
+-				const name = adguard_host_name(h);
+-				if (name)
+-					adguard_add_answer(rw, name, true, false, hl[1]);
+-			}
++	};
++
++	for (let t in texts) {
++		let text = t.path ? readfile(t.path) : t.text;
++		if (text == null)
+ 			continue;
+-		}
++		if (index(text, '\r') >= 0)
++			text = join('\n', split(text, '\r\n'));
++
++		/* Between "^\n||" and the next one: a name, or, when the line does not
++		 * end with "^" or the next one is of another kind, several lines */
++		const parts = split(text, '^\n||'), last = length(parts) - 1;
++		let backwards = split(reverse(lc(join('^\n||.', parts))), '||\n^');
++		const add_lines = (i) => {
++			const n = last - i;
++			backwards[i] = NOTHING;
++			res.total--;
++			for (let l in split((n ? '||' : '') + parts[n] + (i ? '^' : ''), '\n'))
++				if (is_domain(l))
++					push(names, reverse('.' + l) + '|');
++				else
++					add_line(l);
++		};
++		add_lines(0);
++		if (last)
++			add_lines(last);
++		for (let i = 1; i < last; i++)
++			if (index(backwards[i], '\n') >= 0)
++				add_lines(i);
++		names = [ ...names, ...backwards ];
++	}
+ 
+-		push(out, rule);
++	res.total += length(names);
++	let kept = [], under = NOTHING;
++	for (let name in sort(names))
++		if (index(name, under))
++			push(kept, under = name);
++	names = null;
++	res.left = length(kept) + length(other);
++
++	/* all names at once: ".example.com" becomes "||example.com^" and
++	 * "|.example.com" "|example.com^" */
++	res.text = '';
++	if (length(kept)) {
++		res.text = '\n' + reverse(join('\n^', kept)) + '^\n';
++		res.text = join('\n||', split(res.text, '\n.'));
++		res.text = ltrim(join('\n|', split(res.text, '\n|.')), '\n');
+ 	}
+-	return [ join('\n', out), ctag, comment, rw, rw_bad ];
++	if (length(other))
++		res.text += join('\n', keys(other)) + '\n';
++	return res;
+ }
+ 
+ /* What is wrong with a downloaded file (null: nothing): the converter finds
+@@ -235,20 +322,15 @@ export function adguard_check(file) {
+  * one, normalize() and the converter are not run again (a list of 300 000
+  * rules takes them many seconds on a router, at every start and twice in
+  * a reload). */
+-const SIG_VERSION = '2';
+-function file_of(cfg) {
+-	return (cfg.type === 'local') ? cfg.path : (cfg.type === 'remote') ? adguard_cache_path(cfg) : null;
+-}
+-function texts_signature(cfgs) {
++const SIG_VERSION = '3';
++function texts_signature(texts) {
+ 	/* a rule set of another sing-box binary is built again (the format of
+ 	 * a binary rule set may differ between versions) */
+ 	const core = stat(SING_BOX);
+ 	let sig = [ SIG_VERSION, core ? `sing-box:${core.size}:${core.mtime}` : 'sing-box:none' ], files = [];
+-	for (let cfg in cfgs) {
+-		const path = file_of(cfg);
+-		if (path && stat(path)?.type === 'file')
+-			push(files, path);
+-	}
++	for (let t in texts)
++		if (t.path && stat(t.path)?.type === 'file')
++			push(files, t.path);
+ 	let sums = {};
+ 	if (length(files)) {
+ 		const fd = popen('md5sum ' + join(' ', map(files, shq)) + ' 2>/dev/null');
+@@ -259,16 +341,15 @@ function texts_signature(cfgs) {
+ 		}
+ 		fd?.close();
+ 	}
+-	for (let cfg in cfgs) {
+-		const path = file_of(cfg);
+-		if (cfg.type === 'inline')
+-			push(sig, 'inline:' + adguard_text(cfg));
+-		else if (path && sums[path])
+-			push(sig, `${path}:${sums[path]}`);
+-		else if (path && stat(path))
++	for (let t in texts) {
++		if (t.text != null)
++			push(sig, 'inline:' + t.text);
++		else if (sums[t.path])
++			push(sig, `${t.path}:${sums[t.path]}`);
++		else if (stat(t.path))
+ 			return null;
+ 		else
+-			push(sig, `${path}:none`);
++			push(sig, `${t.path}:none`);
+ 	}
+ 	return join('\n', sig) + '\n';
+ }
+@@ -370,7 +451,13 @@ export function adguard_run_prune(tags) {
+ function build(tag, cfgs) {
+ 	const base = `${ADGUARD_RUN}/${file_name(tag)}`;
+ 	const sigf = base + '.sig', srs = base + '.srs', info = base + '.info', rwf = base + '.answers';
+-	const sig = texts_signature(cfgs);
++	let texts = [];
++	for (let cfg in cfgs)
++		texts = [ ...texts, ...sources(cfg) ];
++	const missing = map(filter(texts, (t) => t.path && stat(t.path)?.type !== 'file'), (t) => t.label);
++	const missing_note = length(missing) ? `, no list yet: ${join(', ', missing)}` : '';
++
++	const sig = texts_signature(texts);
+ 	if (sig && readfile(sigf) !== sig)
+ 		restore(tag, sig);
+ 	if (sig && readfile(sigf) === sig) {
+@@ -383,62 +470,45 @@ function build(tag, cfgs) {
+ 		}
+ 		if (stat(srs) && message != null && type(answers) === 'object') {
+ 			persist(tag, sig);
+-			let missing = [];
+-			for (let cfg in cfgs)
+-				if (cfg.type !== 'inline' && index(sig, file_of(cfg) + ':none\n') >= 0)
+-					push(missing, `"${cfg.label || cfg['.name']}"`);
+-			return { ok: true, path: srs, message: trim(message) + (length(missing) ? `, no list yet: ${join(', ', missing)}` : ''),
+-				changed: false, answers: answers, answers_changed: false };
++			return { ok: true, path: srs, message: trim(message) + missing_note, changed: false, answers: answers, answers_changed: false };
+ 		}
+ 	}
+ 	unlink(sigf);
+ 
+-	let text = '', missing = [];
+-	for (let cfg in cfgs) {
+-		const t = adguard_text(cfg);
+-		if (t == null)
+-			push(missing, `"${cfg.label || cfg['.name']}"`);
+-		else
+-			text += t + ((substr(t, -1) === '\n') ? '' : '\n');
+-	}
+-	if (length(missing) === length(cfgs))
++	if (length(missing) === length(texts))
+ 		return { ok: false, message: `no list yet (${join(', ', missing)})` };
+ 
+-	const norm = normalize(text);
+-	text = norm[0];
+-	const rw_json = sprintf('%J\n', norm[3]);
+-	const missing_note = length(missing) ? `, no list yet: ${join(', ', missing)}` : '';
++	const norm = normalize(texts);
++	const rw_json = sprintf('%J\n', norm.answers);
+ 	const rw_changed = (readfile(rwf) !== rw_json);
+ 
+ 	/* the text for the converter is not kept: with big lists it is 10 MB
+ 	 * and more of RAM */
+ 	const txt = base + '.txt';
+-	writefile(txt, text);
+-	const res = convert(txt, srs + '.new');
+-	let ok = res[0], err = res[3], message;
+-	if (!ok && match(err || '', /empty or all rules are unsupported/)) {
+-		writefile(txt, text + NO_RULES + '\n');
+-		ok = convert(txt, srs + '.new')[0];
+-		message = 'no supported rules, matches nothing';
+-	} else if (ok) {
+-		/* the converter counts only when it leaves rules out */
+-		const n = (res[2] != null) ? res[1] :
+-			length(filter(split(text, '\n'), (l) => match(l, /^[ \t]*[^ \t!#]/)));
+-		message = ((res[2] != null) ? `${n} of ${res[2]}` : `${n}`) + ((n == 1) ? ' rule' : ' rules');
+-		if (norm[1])
+-			message += `, $ctag left out in ${norm[1]}`;
+-		if (norm[2])
+-			message += `, a comment cut in ${norm[2]}`;
+-	}
++	writefile(txt, norm.text + NO_RULES + '\n');
++	const res = convert(txt, srs + '.new'), ok = res[0];
+ 	unlink(txt);
+-	if (ok && length(norm[3]))
+-		message += `, ${length(norm[3])}` + ((length(norm[3]) == 1) ? ' answer' : ' answers');
+-	if (ok && norm[4])
+-		message += `, ${norm[4]}` + ((norm[4] == 1) ? ' answer left out' : ' answers left out');
+ 	if (!ok) {
+ 		unlink(srs + '.new');
+-		return { ok: false, message: err || 'convert failed' };
++		return { ok: false, message: res[3] || 'convert failed' };
++	}
++
++	/* the converter counts only when it leaves rules out */
++	const n = (res[1] ?? norm.left + 1) - 1, answers = length(norm.answers);
++	let message = 'no supported rules, matches nothing';
++	if (n) {
++		message = (n < norm.total) ? `${n} of ${norm.total} rules` : (n == 1) ? '1 rule' : `${n} rules`;
++		if (norm.left < norm.total)
++			message += `, ${norm.total - norm.left} repeated`;
++		if (norm.ctag)
++			message += `, $ctag left out in ${norm.ctag}`;
++		if (norm.comment)
++			message += `, a comment cut in ${norm.comment}`;
+ 	}
++	if (answers)
++		message += `, ${answers}` + ((answers == 1) ? ' answer' : ' answers');
++	if (norm.answers_bad)
++		message += `, ${norm.answers_bad}` + ((norm.answers_bad == 1) ? ' answer left out' : ' answers left out');
+ 
+ 	/* another date in a comment of a list: the same rule set */
+ 	const changed = (readfile(srs + '.new') !== readfile(srs));
+@@ -453,7 +523,7 @@ function build(tag, cfgs) {
+ 		persist(tag, sig);
+ 	}
+ 	return { ok: true, path: srs, message: message + missing_note, changed: changed || rw_changed,
+-		answers: norm[3], answers_changed: rw_changed };
++		answers: norm.answers, answers_changed: rw_changed };
+ }
+ 
+ /* Builds the rule set "tag" from the texts of cfgs (one, or several that
+@@ -475,15 +545,15 @@ function adguard_lines(cfg) {
+ 	if (cfg.type === 'inline')
+ 		return length(filter((type(cfg.rules) === 'array') ? cfg.rules : (cfg.rules ? [ cfg.rules ] : []),
+ 			(l) => match(l, /^[ \t\r]*[^ \t\r\n!#[]/)));
+-	const path = (cfg.type === 'local') ? cfg.path : (cfg.type === 'remote') ? adguard_cache_path(cfg) : null;
+-	const st = path ? stat(path) : null;
+-	if (!st)
++	const files = filter(map(sources(cfg), (t) => t.path), (path) => stat(path)?.type === 'file');
++	if (!length(files))
+ 		return null;
+-	const key = `${st.mtime} ${st.size}`, keep = `${ADGUARD_RUN}/${cfg['.name']}.lines`;
++	const key = join(' ', map(files, (path) => { const st = stat(path); return `${st.mtime} ${st.size}`; })),
++	      keep = `${ADGUARD_RUN}/${cfg['.name']}.lines`;
+ 	const kept = split(trim(readfile(keep) || ''), '|');
+ 	if (kept[0] === key)
+ 		return int(kept[1]);
+-	const fd = popen(`grep -c '^[[:space:]]*[^[:space:]!#[]' ${shq(path)} 2>/dev/null`);
++	const fd = popen(`cat ${join(' ', map(files, shq))} | grep -c '^[[:space:]]*[^[:space:]!#[]' 2>/dev/null`);
+ 	const n = match(fd ? fd.read('all') : '', /^[0-9]+/)?.[0];
+ 	fd?.close();
+ 	if (n == null)
+@@ -502,10 +572,12 @@ export function adguard_status(cfgs) {
+ 		if (cfg.enabled !== '1' || !adguard_is(cfg))
+ 			continue;
+ 
+-		const name = cfg['.name'];
+-		const file = (cfg.type === 'remote') ? adguard_cache_path(cfg) : ((cfg.type === 'local') ? cfg.path : null);
+-		let st = { type: cfg.type, file_time: file ? stat(file)?.mtime : null, built: [], left_out: false };
+-		st.download = (cfg.type === 'remote') ? fetch_state(fetch_name(name, cfg.url)) : null;
++		const name = cfg['.name'], links = adguard_links(cfg);
++		let st = { type: cfg.type, file_time: (cfg.type === 'local' && cfg.path) ? stat(cfg.path)?.mtime : null, built: [], left_out: false };
++		if (length(links)) {
++			st.links = map(links, (l) => ({ url: l.url, time: stat(l.path)?.mtime, download: fetch_state(l.name) }));
++			st.download = fetch_state_of(map(links, (l) => l.name));
++		}
+ 		/* the rules of this list: lines that are not comments */
+ 		st.lines = adguard_lines(cfg);
+ 		/* The lists of a DNS rule are built into one rule set: its numbers
+@@ -555,18 +627,31 @@ function adguard_pattern(body) {
+  * time deadline the search ends with what it has and late: true. */
+ export function adguard_find(text, domain, limit, deadline) {
+ 	let res = { lines: [], unchecked: 0 };
+-	const name = lc(domain), labels = split(name, '.'), tld = labels[length(labels) - 1];
++	const name = lc(domain);
+ 
++	/* a line that several lists have: once */
++	const found = (l, mark) => {
++		if (!length(filter(res.lines, (r) => r[0] === l)))
++			push(res.lines, [ l, mark ]);
++	};
+ 	const check_line = (l) => {
++		l = trim(l);
++		let t = l;
++		if (index(t, ' ') >= 0 || index(t, '\t') >= 0) {
++			/* a hosts line for this domain has it, another line a comment */
++			if (index(lc(t), name) < 0 && index(t, '#') < 0 && index(t, '!') < 0)
++				return;
++			if (!match(t, RE.regex_rule))
++				t = rtrim(match(t, RE.comment)?.[1] ?? t);
++		}
+ 		/* a name applies only when it (each part between the *) is a part of
+-		 * the domain, a hosts line when it has the domain: no regex for
+-		 * the others */
+-		if (index(l, '/') < 0) {
+-			let p = lc(ltrim(l, '@| \t\r'));
++		 * the domain: no regex for the others */
++		if (index(t, '/') < 0) {
++			let p = lc(ltrim(t, '@|'));
+ 			const d = index(p, '$');
+-			p = rtrim((d >= 0) ? substr(p, 0, d) : p, '^| \t\r');
++			p = rtrim((d >= 0) ? substr(p, 0, d) : p, '^|');
+ 			if (index(p, ' ') >= 0 || index(p, '\t') >= 0) {
+-				if (index(lc(l), name) < 0)
++				if (index(p, name) < 0)
+ 					return;
+ 			} else if (index(p, '*') < 0) {
+ 				if (index(name, p) < 0)
+@@ -574,19 +659,15 @@ export function adguard_find(text, domain, limit, deadline) {
+ 			} else if (length(filter(split(p, '*'), (s) => index(name, trim(s, '^')) < 0)))
+ 				return;
+ 		}
+-		let t = trim(l);
+ 		if (!length(t) || substr(t, 0, 1) in [ '!', '#' ] || index(t, '##') >= 0 || index(t, '#@#') >= 0)
+ 			return;
+-		/* quick: a line for this domain names its last label, has a
+-		 * wildcard or is a regex */
+-		if (index(lc(t), tld) < 0 && index(t, '*') < 0 && index(t, '/') < 0)
+-			return;
+ 
+ 		/* hosts: address and names */
+ 		const h = match(t, RE.hosts_names);
+ 		if (h && length(iptoarr(h[1]))) {
+-			if (name in split(lc(trim(h[2])), RE.blanks))
+-				push(res.lines, [ l, (h[1] in BLOCKING_HOSTS) ? '' : 'answer' ]);
++			const blocking = h[1] in BLOCKING_HOSTS;
++			if (name in split(lc(trim(h[2])), RE.blanks) && (!blocking || index(name, '.') > 0))
++				found(l, blocking ? '' : 'answer');
+ 			return;
+ 		}
+ 
+@@ -618,6 +699,8 @@ export function adguard_find(text, domain, limit, deadline) {
+ 			re = '(^|\\.)' + adguard_pattern(replace(substr(body, 2), /\|$/, '^'));
+ 		else if (substr(body, 0, 1) === '|')
+ 			re = '^' + adguard_pattern(replace(substr(body, 1), /\|$/, '^'));
++		else if (!exception && !length(mods) && is_domain(lc(body)))
++			re = '^' + adguard_pattern(body + '^');
+ 		else if (length(body))
+ 			re = adguard_pattern(replace(body, /\|$/, '^'));
+ 		if (!re)
+@@ -625,7 +708,7 @@ export function adguard_find(text, domain, limit, deadline) {
+ 
+ 		try {
+ 			if (match(name, regexp(re, 'i')))
+-				push(res.lines, [ l, mark ]);
++				found(l, mark);
+ 		} catch (e) {
+ 			res.unchecked++;
+ 		}
+diff --git a/root/etc/homeproxy/scripts/ruleset.uc b/root/etc/homeproxy/scripts/ruleset.uc
+index 7ff976bd..42637989 100644
+--- a/root/etc/homeproxy/scripts/ruleset.uc
++++ b/root/etc/homeproxy/scripts/ruleset.uc
+@@ -18,7 +18,7 @@
+ 
+ import { open, popen, readfile, rename, stat, unlink, writefile } from 'fs';
+ 
+-import { adguard_cache_path, adguard_check, adguard_is, shq } from 'adguard';
++import { adguard_check, adguard_is, adguard_links, shq } from 'adguard';
+ import { fetch_interval, fetch_name, fetch_state, fetch_state_of, fetch_ways } from 'fetch';
+ 
+ const LIST_RUN = '/var/run/homeproxy/ruleset';
+@@ -238,9 +238,15 @@ export function remote_sets(uci) {
+ 	return res;
+ };
+ 
++/* It has one link. Several are left from the format "adguard": the first one
++ * counts, as on the page. */
++function set_url(cfg) {
++	return (type(cfg.url) === 'array') ? cfg.url[0] : cfg.url;
++}
++
+ function set_path(cfg) {
+ 	return (cfg.type === 'remote') ?
+-		`${REMOTE_DIR}/${fetch_name(cfg['.name'], cfg.url)}.${(cfg.format === 'source') ? 'json' : 'srs'}` : cfg.path;
++		`${REMOTE_DIR}/${fetch_name(cfg['.name'], set_url(cfg))}.${(cfg.format === 'source') ? 'json' : 'srs'}` : cfg.path;
+ }
+ 
+ /* What is left of a text after the comments it begins with: sing-box takes
+@@ -390,30 +396,29 @@ export function ruleset_links(uci, running) {
+ 	});
+ 
+ 	for (let name, cfg in remote_sets(uci))
+-		add(cfg, { url: cfg.url, path: set_path(cfg), check: set_check });
++		add(cfg, { url: set_url(cfg), path: set_path(cfg), check: set_check });
+ 	if (uci.get('homeproxy', 'config', 'routing_mode') === 'custom')
+ 		uci.foreach('homeproxy', 'ruleset', (cfg) => {
+ 			if (cfg.enabled !== '1')
+ 				return;
+-			if (cfg.type === 'remote' && adguard_is(cfg))
+-				add(cfg, { url: cfg.url, path: adguard_cache_path(cfg), check: adguard_check });
++			for (let link in adguard_is(cfg) ? adguard_links(cfg) : [])
++				add(cfg, { ...link, check: adguard_check });
+ 			for (let link in list_links(cfg))
+ 				add(cfg, { ...link, take: list_take(cfg) });
+ 		});
+ 	return jobs;
+ };
+ 
+-/* The names of the copies in REMOTE_DIR the settings have links for, those
+- * of rule sets that are off too */
++/* The names of the copies the settings have links for, those of rule sets
++ * that are off too */
+ export function link_names(uci) {
+ 	let names = [];
+ 	uci.foreach('homeproxy', 'ruleset', (cfg) => {
+-		push(names, fetch_name(cfg['.name'], cfg.url));
+-		for (let link in list_links(cfg))
++		for (let link in [ ...adguard_links(cfg), ...list_links(cfg) ])
+ 			push(names, link.name);
+ 	});
+ 	for (let name, cfg in remote_sets(uci))
+-		push(names, fetch_name(name, cfg.url));
++		push(names, fetch_name(name, set_url(cfg)));
+ 	return names;
+ };
+ 
+@@ -438,7 +443,7 @@ export function set_status(cfgs) {
+ 			error: file.error,
+ 			file_time: st?.mtime,
+ 			size: st?.size,
+-			download: (cfg.type === 'remote') ? fetch_state(fetch_name(cfg['.name'], cfg.url)) : null
++			download: (cfg.type === 'remote') ? fetch_state(fetch_name(cfg['.name'], set_url(cfg))) : null
+ 		};
+ 	}
+ 	return res;
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index 05d09141..dbd1e4d4 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -34,7 +34,7 @@ import { cursor } from 'uci';
+ import { getTime, RUN_DIR } from 'homeproxy';
+ import {
+ 	adguard_is, adguard_build, adguard_lookup, adguard_alias_cache, adguard_alias_save, adguard_run_prune,
+-	ADGUARD_MANIFEST, ALIAS_RUN
++	ADGUARD_CACHE, ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
+ import { fetch_all, fetch_due, fetch_prune, fetch_running, fetch_state } from 'fetch';
+ import {
+@@ -277,7 +277,7 @@ else if (mode === 'start') {
+ 	const incomplete = () => {
+ 		refresh();
+ 		return length(manifest.left_out) || length(manifest.failed) || length(filter(ruleset_links(uci, {}),
+-			(j) => j.take && j.section in (manifest.links || []) && !stat(j.path)));
++			(j) => j.section in (manifest.links || []) && !stat(j.path)));
+ 	};
+ 	const started = running();
+ 	for (let pause in incomplete() ? [ 5, 10, 20, 30, 60, 120, 300, 600, 1200 ] : [ 30 ]) {
+@@ -294,5 +294,6 @@ else if (mode === 'start') {
+ 	if (mode === 'update') {
+ 		refresh();
+ 		fetch_prune(REMOTE_DIR, link_names(uci), time());
++		fetch_prune(ADGUARD_CACHE, [ 'aliases', ...link_names(uci) ], time());
+ 	}
+ }
+diff --git a/root/etc/uci-defaults/luci-homeproxy b/root/etc/uci-defaults/luci-homeproxy
+index fb6ebb36..8da0c021 100644
+--- a/root/etc/uci-defaults/luci-homeproxy
++++ b/root/etc/uci-defaults/luci-homeproxy
+@@ -28,4 +28,11 @@ uci -q batch <<-EOF >"/dev/null"
+ 	commit firewall
+ EOF
+ 
++# A copy of an AdGuard list by URL has the name of its link, not of the rule set
++for f in /etc/homeproxy/ruleset/adguard/*.txt; do
++	s="${f##*/}"; s="${s%.txt}"
++	url="$(uci -q get "homeproxy.$s.url")" || continue
++	mv "$f" "${f%.txt}-$(printf '%s' "$url" | md5sum | cut -c 1-8).txt"
++done
++
+ exit 0

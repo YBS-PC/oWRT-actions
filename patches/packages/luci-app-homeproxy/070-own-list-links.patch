@@ -1,0 +1,703 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 21:23:43 +0000
+Subject: [PATCH] feat(ruleset): subnets by link in an own list
+Requires: 064-paste-lists 065-own-rule-set 067-rule-sets-local-copies
+
+A rule set of the type "list" has a new field, "Links with subnets"
+(ruleset.list_url, empty by default). Every subnet in the text or the JSON
+behind a link is added to the addresses of the list, whatever the format is:
+a table, a text of lines with comments, a page, JSON of any structure. From a
+text of lines a line with just an address counts too. Nothing else is taken
+from it. "Only records with" (ruleset.list_words) leaves only the records with
+all of these words: in JSON the objects, otherwise the lines.
+
+The links are downloaded like rule sets by URL (067), through the outbound of
+the list, once in its update interval. Only the subnets are kept, in
+/etc/homeproxy/ruleset/remote. An answer without a subnet does not replace the
+copy, and one with less than a half of the subnets it had does not either,
+unless "Update now" is pressed. A changed list is compiled again and sing-box
+takes it without a restart. As long as a link has no copy yet, the list has
+the rest, and an inverted rule with it is skipped. The page shows how many
+subnets the links gave and which link failed.
+
+Checked with 22 texts of different formats, on a virtual router (first
+download, a link that fails, a shrunk answer, words, a start without a
+connection), and with JSON of 2.8 MB: 11,625 subnets in 0.7 s.
+---
+ htdocs/luci-static/resources/homeproxy.js     |   4 +
+ .../resources/view/homeproxy/client.js        |  44 ++++-
+ po/ru/homeproxy.po                            |  48 +++++
+ root/etc/homeproxy/scripts/fetch.uc           |  27 ++-
+ root/etc/homeproxy/scripts/generate_client.uc |  22 ++-
+ root/etc/homeproxy/scripts/ruleset.uc         | 179 +++++++++++++++---
+ root/etc/homeproxy/scripts/update_rulesets.uc |  33 ++--
+ 7 files changed, 304 insertions(+), 53 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/homeproxy.js b/htdocs/luci-static/resources/homeproxy.js
+index 233fe1ce..cc26fb44 100644
+--- a/htdocs/luci-static/resources/homeproxy.js
++++ b/htdocs/luci-static/resources/homeproxy.js
+@@ -112,6 +112,10 @@ const VALUE_TYPES = {
+ 	domain_regex: {
+ 		separator: /\s+/,
+ 		error: regexError
++	},
++	url: {
++		separator: /\s+/,
++		error: (v) => (URL.canParse(v) && v.match(/^https?:\/\//)) ? null : _('valid URL')
+ 	}
+ };
+ 
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 88c39ca0..c137a3fe 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -77,6 +77,8 @@ function adguardMessage(msg) {
+ 			return _('answers left out: %d').format(+m[1]);
+ 		if ((m = p.match(/^no list yet: (.*)$/)))
+ 			return _('no list yet: %s').format(m[1]);
++		if ((m = p.match(/^(\d+) subnets instead of (\d+)$/)))
++			return _('%d subnets instead of %d').format(+m[1], +m[2]);
+ 		return {
+ 			'no supported rules': _('no supported rules'),
+ 			'matches nothing': _('matches nothing'),
+@@ -86,13 +88,15 @@ function adguardMessage(msg) {
+ 			'no http(s) URL': _('no http(s) URL'),
+ 			'not saved': _('not saved'),
+ 			'no space': _('no space left'),
+-			'not a rule set of sing-box': _('not a rule set of sing-box')
++			'not a rule set of sing-box': _('not a rule set of sing-box'),
++			'no subnets in it': _('no subnets in it'),
++			'the copy stays': _('the copy stays')
+ 		}[p] || p.replace(/^not a list in the AdGuard filter format/, _('not a list in the AdGuard filter format'));
+ 	}).join(', ');
+ }
+ 
+-/* The column "State" of rule sets with a file and of AdGuard ones, with
+- * "Update now" for one by URL */
++/* The column "State" of rule sets with a file, of AdGuard ones and of own
++ * lists with links, with "Update now" for those by URL */
+ function renderAdguardState(section_id, states) {
+ 	const st = states[section_id];
+ 	if (!st)
+@@ -115,7 +119,18 @@ function renderAdguardState(section_id, states) {
+ 	}
+ 	/* rule sets where this list is built alone */
+ 	(st.built || []).forEach((b) => lines.push(adguardMessage(b)));
+-	if (st.file) {
++	if (st.links) {
++		/* an own list: what its links gave, the oldest copy, the links that fail */
++		const times = st.links.map((l) => l.time).filter((t) => t);
++		const failed = st.links.filter((l) => !l.time || !['updated', 'unchanged', undefined].includes(l.download?.result));
++		lines.push(_('from links (%d): %d subnets').format(st.links.length, st.links.reduce((n, l) => n + l.subnets, 0)));
++		if (times.length)
++			lines.push(_('downloaded %s').format(date(Math.min(...times))));
++		failed.slice(0, 5).forEach((l) => lines.push(red('%s: %s'.format(l.url,
++			l.download ? _('last try %s: %s').format(date(l.download.time), adguardMessage(l.download.result)) : _('not downloaded yet')))));
++		if (failed.length > 5)
++			lines.push(red(_('and %d more links').format(failed.length - 5)));
++	} else if (st.file) {
+ 		/* a file of sing-box itself, without one the rule set is left out */
+ 		if (st.error)
+ 			lines.push(red((st.type === 'remote' && !st.file_time) ? _('not downloaded yet, left out of its rules') :
+@@ -136,7 +151,7 @@ function renderAdguardState(section_id, states) {
+ 	}
+ 
+ 	const node = E('div', {}, lines.reduce((a, l) => a.concat(a.length ? [ E('br'), l ] : [ l ]), []));
+-	if (st.type === 'remote')
++	if (st.type === 'remote' || st.links)
+ 		node.appendChild(E('div', {}, E('button', {
+ 			'class': 'btn cbi-button cbi-button-action',
+ 			'click': ui.createHandlerFn(this, () => {
+@@ -1941,6 +1956,17 @@ return view.extend({
+ 		so.depends('type', 'list');
+ 		so.modalonly = true;
+ 
++		so = ss.option(hp.CBIValueList, 'list_url', _('Links with subnets'),
++			_('Every subnet in the text or the JSON behind a link is added to the addresses of the list, from a text also a line with just an address. Nothing else is taken from it. Only the subnets are kept, on flash; when a link fails or has less than a half of what it had, its last good copy stays.'));
++		so.valuetype = 'url';
++		so.depends('type', 'list');
++		so.modalonly = true;
++
++		so = ss.option(form.DynamicList, 'list_words', _('Only records with'),
++			_('Only the records with all of these words count: an object of JSON or a line of another text is a record. Upper and lower case are the same.'));
++		so.depends({ 'type': 'list', 'list_url': /./ });
++		so.modalonly = true;
++
+ 		so = ss.option(form.Value, 'path', _('Path'));
+ 		so.datatype = 'file';
+ 		so.placeholder = '/etc/homeproxy/ruleset/example.json';
+@@ -1986,22 +2012,26 @@ return view.extend({
+ 			return this.super('load', section_id);
+ 		}
+ 		so.depends('type', 'remote');
++		so.depends({ 'type': 'list', 'list_url': /./ });
+ 
+ 		so = ss.option(form.Value, 'update_interval', _('Update interval'),
+ 			_('Update interval of rule set.'));
+ 		so.placeholder = '1d';
+ 		so.depends('type', 'remote');
++		so.depends({ 'type': 'list', 'list_url': /./ });
+ 
+ 		so = ss.option(form.DummyValue, '_adguard_state', _('State'),
+ 			_('The file or the list and what is wrong with it. The one by URL is downloaded at once with "Update now".'));
+ 		so.modalonly = false;
+ 		so.textvalue = (section_id) => {
++			const state = renderAdguardState(section_id, data[3] || {});
+ 			if (uci.get(data[0], section_id, 'type') !== 'list')
+-				return renderAdguardState(section_id, data[3] || {});
++				return state;
+ 
+ 			const count = (...options) => options.reduce((n, o) => n + L.toArray(uci.get(data[0], section_id, o)).length, 0);
+-			return _('domains: %d, addresses: %d').format(
++			const own = _('domains: %d, addresses: %d').format(
+ 				count('domain', 'domain_suffix', 'domain_keyword', 'domain_regex'), count('ip_cidr'));
++			return state ? E('div', {}, [ own, state ]) : own;
+ 		}
+ 		/* Rule set settings end */
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index d22a3590..72607b63 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4622,3 +4622,51 @@ msgstr ""
+ "есть. Если изменилось что-то ещё (контроль доступа, порты, сервер, журнал "
+ "DNS включён или выключен) или sing-box не поднялся с новыми настройками, "
+ "служба перезапускается как раньше."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Links with subnets"
++msgstr "Ссылки с подсетями"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"Every subnet in the text or the JSON behind a link is added to the addresses "
++"of the list, from a text also a line with just an address. Nothing else is "
++"taken from it. Only the subnets are kept, on flash; when a link fails or has "
++"less than a half of what it had, its last good copy stays."
++msgstr ""
++"Каждая подсеть из текста или JSON по ссылке добавляется к адресам списка, из "
++"текста — также строка с одним адресом. Больше ничего оттуда не берётся. Во "
++"флеш-памяти хранятся только подсети; если ссылка не скачалась или в ней "
++"стало меньше половины прежнего, остаётся последняя удачная копия."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Only records with"
++msgstr "Только записи со словами"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"Only the records with all of these words count: an object of JSON or a line "
++"of another text is a record. Upper and lower case are the same."
++msgstr ""
++"Берутся только записи, где есть все эти слова. Запись — объект JSON или "
++"строка другого текста. Большие и маленькие буквы не различаются."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "%d subnets instead of %d"
++msgstr "подсетей %d вместо %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "no subnets in it"
++msgstr "в ней нет подсетей"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "the copy stays"
++msgstr "осталась прежняя копия"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "from links (%d): %d subnets"
++msgstr "из ссылок (%d): подсетей %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "and %d more links"
++msgstr "и ещё ссылок: %d"
+diff --git a/root/etc/homeproxy/scripts/fetch.uc b/root/etc/homeproxy/scripts/fetch.uc
+index 70555a3c..7af65690 100644
+--- a/root/etc/homeproxy/scripts/fetch.uc
++++ b/root/etc/homeproxy/scripts/fetch.uc
+@@ -38,6 +38,19 @@ export function fetch_state(name) {
+ 	}
+ };
+ 
++/* The state of several links as one: the time when all of them have been
++ * tried, and the first error */
++export function fetch_state_of(names) {
++	const states = map(names, fetch_state), results = map(states, (s) => s?.result);
++	if (!length(filter(states, (s) => s)))
++		return null;
++	return {
++		time: min(...map(states, (s) => s?.time || 0)),
++		result: filter(results, (r) => r && !(r in [ 'updated', 'unchanged' ]))[0] ||
++			(('updated' in results) ? 'updated' : 'unchanged')
++	};
++};
++
+ /* As update_interval of sing-box: "1d", "12h", "1h30m", or a number of
+  * seconds; 1 day by default */
+ export function fetch_interval(str) {
+@@ -114,10 +127,11 @@ function install(file, path, suffix) {
+ 	return 'not saved, no space';
+ }
+ 
+-/* Downloads links: jobs are { name, url, path, ways, check }, check(file)
+- * returns what is wrong with a file or null. When a way brings no good file,
+- * the next one is tried. until: the time to end at. Returns { <name>:
+- * "updated", "unchanged" or an error }. */
++/* Downloads links: jobs are { name, url, path, ways, check, take }, check(file)
++ * returns what is wrong with a file or null. take(file, job), if there is one,
++ * first leaves in the file only what is kept of it, and returns the same.
++ * When a way brings no good file, the next one is tried. until: the time to
++ * end at. Returns { <name>: "updated", "unchanged" or an error }. */
+ export function fetch_all(jobs, until) {
+ 	const curl = !!access('/usr/bin/curl');
+ 	let res = {}, left = [];
+@@ -156,11 +170,12 @@ export function fetch_all(jobs, until) {
+ 				const l = r.l, job = l.job, got = r.fd?.close() === 0, size = stat(r.file)?.size || 0;
+ 				let result = null;
+ 				if (got && size > 0 && size <= MAX_SIZE) {
+-					if (system(`cmp -s ${shq(r.file)} ${shq(job.path)}`) === 0) {
++					let wrong = job.take?.(r.file, job);
++					if (!wrong && system(`cmp -s ${shq(r.file)} ${shq(job.path)}`) === 0) {
+ 						system(`touch ${shq(job.path)}`);
+ 						result = 'unchanged';
+ 					} else {
+-						const wrong = job.check(r.file);
++						wrong ??= job.check?.(r.file);
+ 						/* says more than a failure of the next way */
+ 						l.error ??= wrong;
+ 						if (!wrong)
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index b680839d..2188b49b 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -21,7 +21,7 @@ import {
+ 	ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
+ import { fetch_all, fetch_running, fetch_state } from 'fetch';
+-import { drop_damaged, list_build, remote_sets, ruleset_links, set_file } from 'ruleset';
++import { drop_damaged, list_addressed, list_build, remote_sets, ruleset_links, set_file } from 'ruleset';
+ import { core_check, core_refused, core_supports } from 'singbox';
+ 
+ const ubus = connect();
+@@ -559,11 +559,11 @@ function adguard_tag(sections, user) {
+ let own_lists = {};
+ function own_list(section, user, dns_rule) {
+ 	const cfg = uci.get_all(uciconfig, section), what = `rule set "${cfg.label || section}"`;
+-	const kind = !(dns_rule && length(cfg.ip_cidr)) ? null :
++	const kind = !(dns_rule && list_addressed(cfg)) ? null :
+ 		(dns_rule.rule_set_ip_cidr_match_source === '1') ? 'clients' : 'names';
+ 	const tag = `cfg-${section}${kind ? '-' + kind : ''}-rule`;
+ 	if (!(tag in own_lists)) {
+-		own_lists[tag] = list_build(cfg, kind);
++		own_lists[tag] = { ...list_build(cfg, kind), section: section, kind: kind };
+ 		if (own_lists[tag].ok && own_lists[tag].message)
+ 			foreign_warn(replace(what, /^r/, 'R'), own_lists[tag].message);
+ 	}
+@@ -646,6 +646,11 @@ function get_ruleset(cfg, kind) {
+ 				push(rules, tag);
+ 			else if (tag === null)
+ 				missing = true;
++			/* some of its links come later: homeproxy reloads then */
++			if (cfg.invert === '1' && own_lists[tag || '']?.incomplete) {
++				set_files[i] = { error: 'links not downloaded yet' };
++				missing = true;
++			}
+ 			continue;
+ 		}
+ 		if (!isEmpty(i) && !ruleset_file(uci.get_all(uciconfig, i))) {
+@@ -734,7 +739,7 @@ if (stat(RUN_DIR + '/running')) {
+ 	const res = fetch_all(missing, now + 20);
+ 	for (let j in missing)
+ 		if (res[j.name])
+-			warn(`${getTime()} [RULESET] "${uci.get(uciconfig, j.section, 'label') || j.section}": ${res[j.name]}\n`);
++			warn(`${getTime()} [RULESET] ${j.label}: ${res[j.name]}\n`);
+ }
+ 
+ const config = {};
+@@ -2515,7 +2520,13 @@ function switch_off(message) {
+  * configuration, the sections with links it uses, and the rule sets left out
+  * because of their files */
+ {
+-	let built = {}, links = keys(remote_sets(uci));
++	let built = {}, lists = {}, links = keys(remote_sets(uci));
++	for (let tag, list in own_lists)
++		if (list.kind !== 'names' && length(uci.get(uciconfig, list.section, 'list_url'))) {
++			lists[tag] = { section: list.section, kind: list.kind };
++			if (!(list.section in links))
++				push(links, list.section);
++		}
+ 	for (let tag, ag in adguard_tags)
+ 		built[tag] = ag.sections;
+ 	/* their answers are DNS rules: a change of them needs a reload */
+@@ -2529,6 +2540,7 @@ function switch_off(message) {
+ 		active: length(built) + length(adguard_failed) + length(links) + length(left_out) > 0,
+ 		remote: length(links) + length(left_out) > 0,
+ 		built: built,
++		lists: lists,
+ 		failed: adguard_failed,
+ 		links: links,
+ 		left_out: left_out,
+diff --git a/root/etc/homeproxy/scripts/ruleset.uc b/root/etc/homeproxy/scripts/ruleset.uc
+index df079a5c..15962515 100644
+--- a/root/etc/homeproxy/scripts/ruleset.uc
++++ b/root/etc/homeproxy/scripts/ruleset.uc
+@@ -4,7 +4,8 @@
+  * Own lists: rule sets of the type "list", the domains, suffixes, keywords,
+  * regular expressions and addresses of the settings. sing-box compiles them
+  * into a binary rule set (.srs). It is in RAM: made again after a reboot and
+- * when the list has changed.
++ * when the list has changed. A list may have links too (list_url): the
++ * subnets in the texts behind them are added to its addresses.
+  *
+  * Files: rule sets of the types "local" and "remote". sing-box refuses the
+  * whole configuration when the file of one is not there or not a rule set, so
+@@ -18,7 +19,7 @@
+ import { open, popen, readfile, rename, stat, unlink, writefile } from 'fs';
+ 
+ import { adguard_cache_path, adguard_check, adguard_is } from 'adguard';
+-import { fetch_interval, fetch_name, fetch_state, fetch_ways } from 'fetch';
++import { fetch_interval, fetch_name, fetch_state, fetch_state_of, fetch_ways } from 'fetch';
+ 
+ const LIST_RUN = '/var/run/homeproxy/ruleset';
+ const SING_BOX = '/usr/bin/sing-box';
+@@ -47,6 +48,91 @@ function is_address(v) {
+ 	return bytes != null && (m[3] == null || int(m[3]) <= bytes * 8);
+ }
+ 
++/* The subnets of a text, "<address>/<bits>". It may be JSON, a table, a page:
++ * a subnet is found by its slash. In a text of lines the comments do not
++ * count, and a line with just an address does. words: only the records with
++ * all of them, in JSON the objects, otherwise the lines. */
++function subnets(text, words) {
++	text = ltrim(text, '\xef\xbb\xbf \t\r\n');
++	const objects = !!match(replace(substr(text, 0, 64), /[ \t\r\n]+/g, ''), /^(\{|\[["{[])/);
++	let records = split(text, objects ? '}' : '\n'), found = {};
++
++	const add = (address, bits) => {
++		const all = (length(iptoarr(address)) || 0) * 8;
++		bits ??= all;
++		if (bits > 0 && bits <= all)
++			found[`${address}/${bits}`] = true;
++	};
++
++	if (length(words)) {
++		words = map(words, (w) => lc(w));
++		records = filter(records, (r) => {
++			r = lc(r);
++			for (let w in words)
++				if (index(r, w) < 0)
++					return false;
++			return true;
++		});
++	}
++	if (!objects)
++		records = map(records, (line) => {
++			const comment = match(line, /(^|[ \t])[#;]|^[ \t]*(\/\/|!)/);
++			if (comment)
++				line = substr(line, 0, index(line, comment[0]));
++			const m = (index(line, '/') < 0) ? match(line, /^[ \t]*([0-9A-Fa-f:.]+)[ \t\r]*(,.*)?$/) : null;
++			if (m)
++				add(m[1]);
++			return line;
++		});
++
++	/* Between two slashes: the bits of a subnet, ..., the address of the next.
++	 * JSON may have "\/" for a slash. No line breaks: versions of ucode differ
++	 * in what "^" and "$" match around them. */
++	const parts = split(join(' ', objects ? split(join('}', records), '\n') : records), '/');
++	for (let i = 1; i < length(parts); i++) {
++		const bits = match(substr(parts[i], 0, 4), /^([0-9]{1,3})([^0-9A-Za-z.:]|$)/),
++		      m = bits ? match(substr(parts[i - 1], -48), /(^|[^0-9A-Za-z.:])([0-9A-Fa-f:.]+)\\?$/) : null;
++		/* right after a slash it is a part of an address of the web */
++		if (m && (length(m[1]) || i === 1))
++			add(m[2], int(bits[1]));
++	}
++	return sort(keys(found));
++}
++
++/* The links of an own list. The copies have only the subnets taken from the
++ * texts, so with other words it is another copy. */
++function list_links(cfg) {
++	const words = values(cfg.list_words), urls = (cfg.type === 'list') ? values(cfg.list_url) : [];
++	return map(urls, (url, i) => {
++		const name = fetch_name(cfg['.name'], join('\n', [ url, ...words ]));
++		return { url: url, name: name, path: `${REMOTE_DIR}/${name}.txt`, nth: (length(urls) > 1) ? i + 1 : null };
++	});
++}
++
++/* Whole lines only: of a copy cut short the last one is another subnet */
++function list_copy(link) {
++	return slice(split(readfile(link.path) || '', '\n'), 0, -1);
++}
++
++/* For fetch_all(): leaves in the downloaded file the subnets, one a line. A
++ * list with less than a half of those it had may be a part of it: the copy
++ * stays, till "Update now" (job.force). */
++function list_take(cfg) {
++	return (file, job) => {
++		const found = subnets(readfile(file) || '', values(cfg.list_words)), had = length(list_copy(job));
++		if (!length(found))
++			return 'no subnets in it';
++		if (!job.force && length(found) * 2 < had)
++			return `${length(found)} subnets instead of ${had}, the copy stays`;
++		return writefile(file, join('\n', found) + '\n') ? null : 'not saved, no space';
++	};
++}
++
++/* Whether a list has addresses, or gets them from its links */
++export function list_addressed(cfg) {
++	return length(cfg.ip_cidr) + length(cfg.list_url) > 0;
++};
++
+ const NO_ANSWER = 'sing-box does not work';
+ /* sing-box rule-set <args>: null, or the error */
+ function rule_set(args) {
+@@ -61,18 +147,24 @@ function rule_set(args) {
+ 
+ /* Builds "<section>.srs", for a DNS rule "<section>-<kind>.srs": of the kind
+  * "names" without the addresses, "clients" with them as addresses of clients.
+- * Returns { ok, path, names, message }: how many names it has; message: the
+- * entries sing-box cannot take (left out, the others work), or the error. */
++ * Returns { ok, path, names, incomplete, message }: how many names it has;
++ * whether links are not downloaded yet; message: these and the entries sing-box
++ * cannot take (left out, the others work), or the error. */
+ export function list_build(cfg, kind) {
+ 	const base = `${LIST_RUN}/${cfg['.name']}${kind ? '-' + kind : ''}`, srs = base + '.srs', source = base + '.json';
+ 	const addresses = (kind === 'names') ? [] : values(cfg.ip_cidr);
+-	let wrong = filter(addresses, (v) => !is_address(v)), rule = {};
++	let wrong = filter(addresses, (v) => !is_address(v)), rule = {}, linked = [], no_copy = 0;
++	for (let link in (kind === 'names') ? [] : list_links(cfg)) {
++		const copy = list_copy(link);
++		linked = [ ...linked, ...copy ];
++		no_copy += length(copy) ? 0 : 1;
++	}
+ 	for (let k in [ 'domain', 'domain_suffix' ])
+ 		rule[k] = names(cfg[k]);
+ 	/* a part of a name, "ads." for one: with its dots */
+ 	rule.domain_keyword = uniq(map(values(cfg.domain_keyword), (v) => lc(v)));
+ 	rule.domain_regex = values(cfg.domain_regex);
+-	rule[(kind === 'clients') ? 'source_ip_cidr' : 'ip_cidr'] = filter(addresses, is_address);
++	rule[(kind === 'clients') ? 'source_ip_cidr' : 'ip_cidr'] = uniq([ ...filter(addresses, is_address), ...linked ]);
+ 
+ 	const text = () => {
+ 		const r = {};
+@@ -81,9 +173,12 @@ export function list_build(cfg, kind) {
+ 				r[k] = v;
+ 		return sprintf('%J\n', { version: 2, rules: length(r) ? [ r ] : [] });
+ 	};
++	/* a reload and update_rulesets.uc may build it at the same time */
++	system(`mkdir -p ${LIST_RUN}`);
++	const lock = open(base + '.lock', 'we');
++	lock?.lock('x');
+ 	let err = null;
+ 	if (!stat(srs) || readfile(source) !== text()) {
+-		system(`mkdir -p ${LIST_RUN}`);
+ 		unlink(source);
+ 		while (true) {
+ 			const now = text();
+@@ -103,6 +198,7 @@ export function list_build(cfg, kind) {
+ 		if (err) {
+ 			unlink(srs + '.new');
+ 			unlink(source + '.new');
++			lock?.close();
+ 			return { ok: false, message: err };
+ 		}
+ 		rename(srs + '.new', srs);
+@@ -110,12 +206,18 @@ export function list_build(cfg, kind) {
+ 		 * out it is another one, and the next start says so again */
+ 		rename(source + '.new', source);
+ 	}
++	lock?.close();
+ 
++	const messages = [
++		length(wrong) ? `left out as wrong: ${join(', ', wrong)}` : null,
++		no_copy ? `links not downloaded yet: ${no_copy}` : null
++	];
+ 	return {
+ 		ok: true,
+ 		path: srs,
+ 		names: length(rule.domain) + length(rule.domain_suffix) + length(rule.domain_keyword) + length(rule.domain_regex),
+-		message: length(wrong) ? `left out as wrong: ${join(', ', wrong)}` : null
++		incomplete: no_copy > 0,
++		message: join('; ', filter(messages, length)) || null
+ 	};
+ };
+ 
+@@ -174,11 +276,16 @@ export function set_file(cfg) {
+ 	return format ? { path: path, format: format } : { error: `${path} is not a rule set of sing-box` };
+ };
+ 
+-/* The file of a rule set as it is now, a text that changes with it. null: it
+- * has none sing-box could use. */
++/* The file of a rule set as it is now, for an own list the copies of its links:
++ * a text that changes with them. null: it has none sing-box could use, or a
++ * link has no copy. */
+ export function set_sign(cfg) {
+-	const path = set_file(cfg).path, st = path ? stat(path) : null;
+-	return st ? `${path} ${st.mtime} ${st.size}` : null;
++	const links = list_links(cfg), paths = (cfg?.type === 'list') ?
++		map(links, (l) => length(list_copy(l)) ? l.path : null) : [ set_file(cfg).path ];
++	return length(filter(paths, (p) => !p)) ? null : join('\n', map(paths, (p) => {
++		const st = stat(p);
++		return `${p} ${st?.mtime} ${st?.size}`;
++	}));
+ };
+ 
+ /* What is wrong with a downloaded file (null: nothing). sing-box loads it:
+@@ -205,34 +312,60 @@ export function drop_damaged(uci) {
+ 	return res;
+ };
+ 
+-/* The links of the settings as jobs of fetch_all(), with the section and the
+- * interval of each. running: see fetch_running(). */
++/* The links of the settings as jobs of fetch_all(), with the section, the
++ * interval and the label for the log (nth: which link of several). running:
++ * see fetch_running(). */
+ export function ruleset_links(uci, running) {
+ 	let jobs = [];
+-	const add = (cfg, url, path, check) => push(jobs, {
++	const add = (cfg, link) => push(jobs, {
++		name: fetch_name(cfg['.name'], link.url),
++		...link,
+ 		section: cfg['.name'],
+-		name: fetch_name(cfg['.name'], url),
+-		url: url,
+-		path: path,
+-		check: check,
++		label: `"${cfg.label || cfg['.name']}"${link.nth ? `, link ${link.nth}` : ''}`,
+ 		interval: fetch_interval(cfg.update_interval),
+ 		ways: fetch_ways(running, cfg.outbound, uci.get('homeproxy', cfg.outbound || '', 'node'))
+ 	});
+ 
+ 	for (let name, cfg in remote_sets(uci))
+-		add(cfg, cfg.url, set_path(cfg), set_check);
++		add(cfg, { url: cfg.url, path: set_path(cfg), check: set_check });
+ 	if (uci.get('homeproxy', 'config', 'routing_mode') === 'custom')
+ 		uci.foreach('homeproxy', 'ruleset', (cfg) => {
+-			if (cfg.enabled === '1' && cfg.type === 'remote' && adguard_is(cfg))
+-				add(cfg, cfg.url, adguard_cache_path(cfg), adguard_check);
++			if (cfg.enabled !== '1')
++				return;
++			if (cfg.type === 'remote' && adguard_is(cfg))
++				add(cfg, { url: cfg.url, path: adguard_cache_path(cfg), check: adguard_check });
++			for (let link in list_links(cfg))
++				add(cfg, { ...link, take: list_take(cfg) });
+ 		});
+ 	return jobs;
+ };
+ 
+-/* The state of the rule sets with a file, for LuCI */
++/* The names of the copies in REMOTE_DIR the settings have links for, those
++ * of rule sets that are off too */
++export function link_names(uci) {
++	let names = [];
++	uci.foreach('homeproxy', 'ruleset', (cfg) => {
++		push(names, fetch_name(cfg['.name'], cfg.url));
++		for (let link in list_links(cfg))
++			push(names, link.name);
++	});
++	for (let name, cfg in remote_sets(uci))
++		push(names, fetch_name(name, cfg.url));
++	return names;
++};
++
++/* The state of the rule sets with a file and of the lists with links, for
++ * LuCI */
+ export function set_status(cfgs) {
+ 	let res = {};
+ 	for (let cfg in cfgs) {
++		const links = (cfg.enabled === '1') ? list_links(cfg) : [];
++		if (length(links))
++			res[cfg['.name']] = {
++				type: cfg.type,
++				links: map(links, (l) => ({ url: l.url, subnets: length(list_copy(l)), time: stat(l.path)?.mtime, download: fetch_state(l.name) })),
++				download: fetch_state_of(map(links, (l) => l.name))
++			};
+ 		if (cfg.enabled !== '1' || adguard_is(cfg) || !(cfg.type in [ 'local', 'remote' ]))
+ 			continue;
+ 		const file = set_file(cfg), st = file.path ? stat(file.path) : null;
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index 033f0164..192cac99 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -5,9 +5,9 @@
+  * Rule sets with files (ruleset.uc) and in the AdGuard filter format
+  * (adguard.uc):
+  * - without an argument (cron): downloads the rule sets and lists by URL
+- *   whose update interval has passed, then rebuilds the AdGuard rule sets of
+- *   the running configuration whose text changed. sing-box takes a changed
+- *   file by itself;
++ *   whose update interval has passed, then rebuilds the AdGuard rule sets and
++ *   the own lists of the running configuration whose text changed. sing-box
++ *   takes a changed file by itself;
+  * - "start" (the init script, after a start): the same after 30 s. When
+  *   something is left out of the running configuration, after 5 s and then
+  *   again and again for 40 minutes, with growing pauses, until it is there;
+@@ -33,8 +33,8 @@ import {
+ 	adguard_is, adguard_build, adguard_lookup, adguard_alias_cache, adguard_alias_save, adguard_run_prune,
+ 	ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
+-import { fetch_all, fetch_due, fetch_name, fetch_prune, fetch_running, fetch_state } from 'fetch';
+-import { remote_sets, ruleset_links, set_sign, REMOTE_DIR } from 'ruleset';
++import { fetch_all, fetch_due, fetch_prune, fetch_running, fetch_state } from 'fetch';
++import { link_names, list_build, remote_sets, ruleset_links, set_sign, REMOTE_DIR } from 'ruleset';
+ 
+ const mode = ARGV[0] || 'update', only = ARGV[1];
+ const lock = RUN_DIR + '/adguard.lock', pending = RUN_DIR + '/adguard.pending';
+@@ -73,11 +73,13 @@ const label = (s) => `"${uci.get('homeproxy', s, 'label') || s}"`;
+ function download(section) {
+ 	const now = time(), jobs = filter(ruleset_links(uci, fetch_running(RUN_DIR + '/sing-box-c.json')),
+ 		(j) => section ? j.section === section : (j.section in (manifest.links || []) && fetch_due(j, now)));
++	for (let j in jobs)
++		j.force = !!section;
+ 	/* a list that cannot be downloaded for days is one line in the log */
+ 	const before = map(jobs, (j) => fetch_state(j.name)?.result), res = fetch_all(jobs);
+ 	for (let i, j in jobs)
+ 		if (res[j.name] && (section || (res[j.name] !== 'unchanged' && (res[j.name] === 'updated' || res[j.name] !== before[i]))))
+-			log(`${label(j.section)}: ${res[j.name]}`);
++			log(`${j.label}: ${res[j.name]}`);
+ }
+ 
+ /* The rule sets left out because of their files: one can be used now. When it
+@@ -122,6 +124,16 @@ function cfgs_of(sections) {
+ 
+ function build_all() {
+ 	let reload = false;
++	/* the own lists with links (ruleset.uc) */
++	for (let tag, list in (manifest.lists || {})) {
++		const cfg = uci.get_all('homeproxy', list.section);
++		if (cfg?.type !== 'list' || cfg.enabled !== '1')
++			continue;
++		const res = list_build(cfg, list.kind);
++		if (!res.ok)
++			log(`${label(list.section)}: ${res.message}, the previous rule set stays`);
++	}
++
+ 	for (let tag, sections in (manifest.built || {})) {
+ 		const cfgs = cfgs_of(sections);
+ 		if (!cfgs)
+@@ -224,7 +236,8 @@ if (mode === 'start') {
+ 	};
+ 	const incomplete = () => {
+ 		refresh();
+-		return length(manifest.left_out) || length(manifest.failed);
++		return length(manifest.left_out) || length(manifest.failed) || length(filter(ruleset_links(uci, {}),
++			(j) => j.section in map(values(manifest.lists || {}), (l) => l.section) && !stat(j.path)));
+ 	};
+ 	const started = running();
+ 	for (let pause in incomplete() ? [ 5, 10, 20, 30, 60, 120, 300, 600, 1200 ] : [ 30 ]) {
+@@ -239,11 +252,7 @@ if (mode === 'start') {
+ } else {
+ 	run(mode);
+ 	if (mode === 'update') {
+-		let names = [];
+ 		refresh();
+-		uci.foreach('homeproxy', 'ruleset', (cfg) => push(names, fetch_name(cfg['.name'], cfg.url)));
+-		for (let name, cfg in remote_sets(uci))
+-			push(names, fetch_name(name, cfg.url));
+-		fetch_prune(REMOTE_DIR, names, time());
++		fetch_prune(REMOTE_DIR, link_names(uci), time());
+ 	}
+ }

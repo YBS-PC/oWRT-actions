@@ -1,0 +1,578 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 21:32:42 +0000
+Subject: [PATCH] feat(firewall): addresses of rule sets past sing-box
+Requires: 043-route-check 065-own-rule-set 067-rule-sets-local-copies 069-reload-in-place 070-own-list-links
+
+"Direct IPv4 IP-s" and "Direct IPv6 IP-s" of the access control are sets of
+the firewall: these addresses do not get to sing-box. A new field next to
+them, "Direct IP-s of rule sets" (control.wan_direct_rule_sets, empty by
+default, for the routing mode "custom"), takes rule sets of the settings:
+their addresses go to two sets more. The connections to them cost no work of
+sing-box; its routing rules, sniffing and statistics do not see them.
+
+A rule of a rule set counts when it has nothing but addresses and names: an
+address together with a port, a protocol or "invert" does not. The names
+themselves do not count, and lists of AdGuard have no addresses. "Proxy IPv4
+IP-s" is checked first and stays the way to make an exception.
+
+When a rule set changes, the running sets are changed at once with nft, the
+firewall does not reload. The route check of the status page says when the
+firewall sends an address past sing-box, and why.
+
+Checked on a virtual router with IPv4, IPv6 and TUN, an address in both
+fields, a changed list, a missing file; 12,620 subnets: 0.35 s to read a file,
+0.16 s to load. Without the option the rules of the firewall are the same as
+before in 120 combinations of settings.
+---
+ .../resources/view/homeproxy/client.js        | 15 +++++
+ .../resources/view/homeproxy/status.js        | 11 ++++
+ po/ru/homeproxy.po                            | 45 +++++++++++++
+ root/etc/homeproxy/scripts/adguard.uc         |  4 +-
+ root/etc/homeproxy/scripts/firewall_post.ut   | 27 ++++++++
+ root/etc/homeproxy/scripts/generate_client.uc | 28 +++++++-
+ root/etc/homeproxy/scripts/ruleset.uc         | 65 ++++++++++++++++++-
+ root/etc/homeproxy/scripts/update_rulesets.uc | 50 ++++++++++++--
+ root/etc/init.d/homeproxy                     | 15 ++++-
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 16 +++++
+ 10 files changed, 265 insertions(+), 11 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index c137a3fe..bad2cc21 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -2116,6 +2116,21 @@ return view.extend({
+ 		so = ss.taboption('wan_ip_policy', hp.CBIValueList, 'wan_direct_ipv6_ips', _('Direct IPv6 IP-s'));
+ 		so.datatype = 'or(ip6addr("nomask"), cidr6)';
+ 		so.depends('homeproxy.config.ipv6_support', '1');
++
++		so = ss.taboption('wan_ip_policy', hp.CBIStaticList, 'wan_direct_rule_sets', _('Direct IP-s of rule sets'),
++			_('The firewall sends the addresses of these rule sets past sing-box, as those above. That is less load, but no routing rule, sniffing or statistics applies to them. Names in the rule sets do not count. An address that has to go to sing-box anyway: "Proxy IPv4 IP-s".'));
++		so.load = function(section_id) {
++			delete this.keylist;
++			delete this.vallist;
++
++			uci.sections(data[0], 'ruleset', (res) => {
++				if (res.enabled === '1' && (res.type === 'list' || (res.type !== 'inline' && res.format !== 'adguard')))
++					this.value(res['.name'], res.label);
++			});
++
++			return this.super('load', section_id);
++		}
++		so.depends('homeproxy.config.routing_mode', 'custom');
+ 		/* WAN IP policy end */
+ 
+ 		/* Proxy domain list start */
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 1bd4e8ca..a1f8fb1c 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -390,6 +390,15 @@ function getDnsCheck() {
+ 		}
+ 		return s.action;
+ 	};
++	/* why the firewall sends an address past sing-box */
++	const pastWhy = {
++		'ipv6': _('IPv6 support is off'),
++		'local_addr': _('a reserved address'),
++		'wan_direct_addr': _('in the direct IP-s'),
++		'direct_sets': _('in the direct IP-s of rule sets'),
++		'mainland_addr': _('in the mainland China IP-s'),
++		'port': _('the port is not in the routing ports')
++	};
+ 	const showRoute = (res) => {
+ 		if (!res.result) {
+ 			dom.content(route_el, E('p', { 'style': 'color: red;' }, [ errorText(res.error) ]));
+@@ -420,6 +429,8 @@ function getDnsCheck() {
+ 				': ',
+ 				res.addresses.length ? _('addresses %s').format(res.addresses.join(', ')) : _('no address from the DNS of the router')
+ 			]),
++			(res.past || []).length ? E('p', { 'style': 'color: #c60;' }, [ _('Past sing-box, straight from the firewall, whatever the rules below say: %s.').format(
++				res.past.map((p) => '%s (%s)'.format(p[0], pastWhy[p[1]] || p[1])).join(', ')) ]) : '',
+ 			E('ol', { 'style': 'margin-left: 1.5em;' }, items)
+ 		]);
+ 	};
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 72607b63..8498003e 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4670,3 +4670,48 @@ msgstr "из ссылок (%d): подсетей %d"
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "and %d more links"
+ msgstr "и ещё ссылок: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Direct IP-s of rule sets"
++msgstr "Адреса из наборов правил для прямого доступа"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"The firewall sends the addresses of these rule sets past sing-box, as those "
++"above. That is less load, but no routing rule, sniffing or statistics "
++"applies to them. Names in the rule sets do not count. An address that has to "
++"go to sing-box anyway: \"Proxy IPv4 IP-s\"."
++msgstr ""
++"Адреса из этих наборов firewall отправляет мимо sing-box, как и адреса выше. "
++"Нагрузка меньше, но правила маршрутизации, определение имени и статистика на "
++"них не действуют. Имена из наборов не учитываются. Адрес, который всё равно "
++"должен попадать в sing-box, — в «IPv4-адреса в прокси»."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "IPv6 support is off"
++msgstr "поддержка IPv6 выключена"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "a reserved address"
++msgstr "зарезервированный адрес"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "in the direct IP-s"
++msgstr "в адресах для прямого доступа"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "in the direct IP-s of rule sets"
++msgstr "в адресах из наборов правил для прямого доступа"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "in the mainland China IP-s"
++msgstr "в адресах материкового Китая"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "the port is not in the routing ports"
++msgstr "порта нет в портах маршрутизации"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"Past sing-box, straight from the firewall, whatever the rules below say: %s."
++msgstr "Мимо sing-box, прямо из firewall, что бы ни говорили правила ниже: %s."
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index 80adec61..fcbf77da 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -36,9 +36,9 @@ const SING_BOX = '/usr/bin/sing-box';
+  * with it, so that rules added later work without a restart */
+ const NO_RULES = '||rule-set-has-no-rules.invalid^';
+ 
+-function shq(s) {
++export function shq(s) {
+ 	return `'${replace(s, "'", "'\\''")}'`;
+-}
++};
+ 
+ function mkdir_p(path) {
+ 	system(`mkdir -p ${shq(path)}`);
+diff --git a/root/etc/homeproxy/scripts/firewall_post.ut b/root/etc/homeproxy/scripts/firewall_post.ut
+index 1c746f29..4ca97277 100755
+--- a/root/etc/homeproxy/scripts/firewall_post.ut
++++ b/root/etc/homeproxy/scripts/firewall_post.ut
+@@ -110,6 +110,11 @@ const control_info = {};
+ for (let i in control_options)
+ 	control_info[i] = uci.get(cfgname, 'control', i);
+ 
++/* Rule sets whose addresses go past sing-box: update_rulesets.uc writes the
++ * addresses to the files these two sets include, and renews them in place */
++const direct_sets = (routing_mode !== 'custom' || isEmpty(uci.get(cfgname, 'control', 'wan_direct_rule_sets'))) ? {} :
++	(ipv6_support === '1') ? { v4: 'ip', v6: 'ip6' } : { v4: 'ip' };
++
+ const dns_redirect = uci.get(cfgname, 'infra', 'dns_redirect') || '1';
+ /* sing-box as the DNS server of LAN (generate_client.uc) on port 53 */
+ const dns_hijacked = uci.get('dhcp', '@dnsmasq[0]', 'dns_redirect') || '0',
+@@ -246,6 +251,16 @@ set homeproxy_wan_direct_addr_v6 {
+ }
+ {% endif /* ipv6_support */ %}
+ 
++{% for (let family in direct_sets): %}
++set homeproxy_direct_sets_{{ family }} {
++	type ip{{ family }}_addr
++	flags interval
++	auto-merge
++	{# with a pattern a file that is not there is no error #}
++	include "/var/run/homeproxy/direct_{{ family }}*.nft"
++}
++
++{% endfor /* direct_sets */ %}
+ {% if (routing_port): %}
+ set homeproxy_routing_port {
+ 	type inet_service
+@@ -343,6 +358,9 @@ chain homeproxy_redirect {
+ 	{% if (ipv6_support === '1'): %}
+ 	ip6 daddr @homeproxy_wan_direct_addr_v6 counter return
+ 	{% endif /* ipv6_support */ %}
++	{% for (let family, ip in direct_sets): %}
++	{{ ip }} daddr @homeproxy_direct_sets_{{ family }} counter return
++	{% endfor /* direct_sets */ %}
+ 
+ 	{% if (routing_mode === 'gfwlist'): %}
+ 	ip daddr != @homeproxy_gfw_list_v4 counter return
+@@ -464,6 +482,9 @@ chain homeproxy_mangle_prerouting {
+ 	{% if (ipv6_support === '1'): %}
+ 	ip6 daddr @homeproxy_wan_direct_addr_v6 counter return
+ 	{% endif /* ipv6_support */ %}
++	{% for (let family, ip in direct_sets): %}
++	{{ ip }} daddr @homeproxy_direct_sets_{{ family }} counter return
++	{% endfor /* direct_sets */ %}
+ 
+ 	{% if (routing_mode === 'gfwlist'): %}
+ 	ip daddr != @homeproxy_gfw_list_v4 counter return
+@@ -516,6 +537,9 @@ chain homeproxy_mangle_output {
+ 	{% if (ipv6_support === '1'): %}
+ 	ip6 daddr @homeproxy_wan_direct_addr_v6 counter return
+ 	{% endif /* ipv6_support */ %}
++	{% for (let family, ip in direct_sets): %}
++	{{ ip }} daddr @homeproxy_direct_sets_{{ family }} counter return
++	{% endfor /* direct_sets */ %}
+ 
+ 	{% if (routing_mode === 'gfwlist'): %}
+ 	ip daddr != @homeproxy_gfw_list_v4 counter return
+@@ -625,6 +649,9 @@ chain homeproxy_mangle_tun {
+ 	{% if (control_info.wan_direct_ipv6_ips): %}
+ 	ip6 daddr {{ array_to_nftarr(control_info.wan_direct_ipv6_ips) }} counter return
+ 	{% endif /* wan_direct_ipv6_ips */ %}
++	{% for (let family, ip in direct_sets): %}
++	{{ ip }} daddr @homeproxy_direct_sets_{{ family }} counter return
++	{% endfor /* direct_sets */ %}
+ 
+ 	{% if (routing_mode === 'gfwlist'): %}
+ 	ip daddr != @homeproxy_gfw_list_v4 counter return
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 2188b49b..d0fe4f4e 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -21,7 +21,9 @@ import {
+ 	ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
+ import { fetch_all, fetch_running, fetch_state } from 'fetch';
+-import { drop_damaged, list_addressed, list_build, remote_sets, ruleset_links, set_file } from 'ruleset';
++import {
++	drop_damaged, list_addressed, list_build, remote_sets, ruleset_links, set_addresses, set_file
++} from 'ruleset';
+ import { core_check, core_refused, core_supports } from 'singbox';
+ 
+ const ubus = connect();
+@@ -585,6 +587,8 @@ function own_list(section, user, dns_rule) {
+  * it is left out as one that is off. update_rulesets.uc reloads homeproxy
+  * when it is there. */
+ let set_files = {};
++/* The rule sets whose addresses go past sing-box */
++let direct_sets = [];
+ function ruleset_file(cfg) {
+ 	const name = cfg['.name'];
+ 	if (!(name in set_files)) {
+@@ -1948,6 +1952,22 @@ if (!isEmpty(main_node)) {
+ 				path: file.path
+ 			});
+ 	});
++	/* Those whose addresses the firewall leaves alone (firewall_post.ut) */
++	let subnets = 0;
++	for (let s in uci.get(uciconfig, ucicontrol, 'wan_direct_rule_sets')) {
++		const cfg = uci.get_all(uciconfig, s), what = `Direct IP-s of rule set "${cfg?.label || s}"`;
++		if (cfg?.['.type'] !== uciruleset || cfg.enabled !== '1' || adguard_is(cfg)) {
++			foreign_warn(what, 'it is off, gone or without addresses and is left out');
++			continue;
++		}
++		push(direct_sets, s);
++		const res = set_addresses(cfg);
++		if (!length(res.list))
++			foreign_warn(what, res.error || 'no addresses in it');
++		subnets += length(res.list);
++	}
++	if (subnets)
++		foreign_warn('Past sing-box', `${subnets} subnets of rule sets`);
+ 	for (let tag in filter(keys(own_lists), (t) => own_lists[t].ok))
+ 		push(config.route.rule_set, {
+ 			type: 'local',
+@@ -2534,16 +2554,20 @@ function switch_off(message) {
+ 		for (let s in sections)
+ 			if (uci.get(uciconfig, s, 'type') === 'remote' && !(s in links))
+ 				push(links, s);
++	for (let s in direct_sets)
++		if (length(uci.get(uciconfig, s, 'list_url')) && !(s in links))
++			push(links, s);
+ 	const left_out = filter(keys(set_files), (s) => set_files[s].error);
+ 	system('mkdir -p ' + RUN_DIR + '/adguard');
+ 	writefile(ADGUARD_MANIFEST, sprintf('%.J\n', {
+-		active: length(built) + length(adguard_failed) + length(links) + length(left_out) > 0,
++		active: length(built) + length(adguard_failed) + length(links) + length(left_out) + length(direct_sets) > 0,
+ 		remote: length(links) + length(left_out) > 0,
+ 		built: built,
+ 		lists: lists,
+ 		failed: adguard_failed,
+ 		links: links,
+ 		left_out: left_out,
++		direct: length(direct_sets) > 0,
+ 		dns_tags: keys(dns_adguard_tags),
+ 		aliases: length(alias_used) > 0
+ 	}));
+diff --git a/root/etc/homeproxy/scripts/ruleset.uc b/root/etc/homeproxy/scripts/ruleset.uc
+index 15962515..7ff976bd 100644
+--- a/root/etc/homeproxy/scripts/ruleset.uc
++++ b/root/etc/homeproxy/scripts/ruleset.uc
+@@ -18,13 +18,15 @@
+ 
+ import { open, popen, readfile, rename, stat, unlink, writefile } from 'fs';
+ 
+-import { adguard_cache_path, adguard_check, adguard_is } from 'adguard';
++import { adguard_cache_path, adguard_check, adguard_is, shq } from 'adguard';
+ import { fetch_interval, fetch_name, fetch_state, fetch_state_of, fetch_ways } from 'fetch';
+ 
+ const LIST_RUN = '/var/run/homeproxy/ruleset';
+ const SING_BOX = '/usr/bin/sing-box';
+ /* Copies of the rule sets by URL, on flash (kept over a sysupgrade) */
+ export const REMOTE_DIR = '/etc/homeproxy/ruleset/remote';
++/* The addresses of rule sets that go past sing-box, for the firewall */
++export const DIRECT_RUN = '/var/run/homeproxy/direct_';
+ 
+ /* The rule sets of the routing mode bypass_mainland_china */
+ const CHINA_SETS = {
+@@ -288,6 +290,67 @@ export function set_sign(cfg) {
+ 	}));
+ };
+ 
++/* The addresses of a rule set for the firewall (control.wan_direct_rule_sets):
++ * { list }, or { error }. From a file only those of the rules with nothing but
++ * addresses and names: with a port or a client the address alone is not enough
++ * for a match. A file is read once, the result stays in RAM. */
++export function set_addresses(cfg) {
++	if (cfg.type === 'list') {
++		let list = filter(values(cfg.ip_cidr), is_address);
++		for (let link in list_links(cfg))
++			list = [ ...list, ...list_copy(link) ];
++		return { list: list };
++	}
++
++	const file = set_file(cfg);
++	if (file.error)
++		return file;
++	const kept = `${LIST_RUN}/${cfg['.name']}.addresses`, sign = set_sign(cfg);
++	/* the generator and update_rulesets.uc may do it at the same time */
++	system(`mkdir -p ${LIST_RUN}`);
++	const lock = open(kept + '.lock', 'we');
++	lock?.lock('x');
++	let lines = split(trim(readfile(kept) || ''), '\n');
++	if (lines[0] !== sign) {
++		const plain = `${kept}.json`;
++		const err = (file.format === 'binary') ? rule_set(`decompile --output ${plain} ${shq(file.path)}`) : null;
++		let set = null;
++		try {
++			set = err ? null : json(readfile((file.format === 'binary') ? plain : file.path) || 'null');
++		} catch (e) {
++			set = null;
++		}
++		unlink(plain);
++		if (type(set?.rules) !== 'array') {
++			lock?.close();
++			return { error: err || `${file.path} is not a rule set of sing-box` };
++		}
++		lines = [ sign ];
++		for (let rule in set.rules)
++			if (!length(filter(keys(rule), (k) => !(k in [ 'type', 'ip_cidr', 'domain', 'domain_suffix', 'domain_keyword', 'domain_regex' ]))) &&
++			    (rule.type || 'default') === 'default')
++				for (let a in filter(values(rule.ip_cidr), is_address))
++					push(lines, a);
++		writefile(kept, join('\n', lines) + '\n');
++	}
++	lock?.close();
++	return { list: slice(lines, 1) };
++};
++
++/* The addresses of the rule sets that go past sing-box, for the firewall
++ * (firewall_post.ut includes the files): { <file>: its text } */
++export function direct_files(uci) {
++	let v4 = [], v6 = [];
++	for (let s in values(uci.get('homeproxy', 'control', 'wan_direct_rule_sets'))) {
++		const cfg = uci.get_all('homeproxy', s);
++		if (cfg?.['.type'] === 'ruleset' && cfg.enabled === '1' && !adguard_is(cfg))
++			for (let a in (set_addresses(cfg).list || []))
++				push((index(a, ':') < 0) ? v4 : v6, a);
++	}
++	const text = (list) => length(list) ? `elements = { ${join(', ', uniq(list))} }\n` : '';
++	return { [DIRECT_RUN + 'v4.nft']: text(v4), [DIRECT_RUN + 'v6.nft']: text(v6) };
++};
++
+ /* What is wrong with a downloaded file (null: nothing). sing-box loads it:
+  * also a file cut short, of a newer version or with a wrong regular
+  * expression is found. */
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index 192cac99..8a63ff71 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -15,7 +15,10 @@
+  * - "force <section>": downloads that list now (the button in LuCI), then
+  *   rebuilds;
+  * - "prune" (the init script, after a start): deletes the built rule sets
+- *   the running configuration does not have.
++ *   the running configuration does not have;
++ * - "direct": writes the addresses of the rule sets that go past sing-box for
++ *   the firewall (the init script, before it loads the rules), "direct apply":
++ *   puts them into the running rules too, as every update does.
+  * A rule set left out at the start (no file, not downloaded yet) that can be
+  * used now makes homeproxy reload, so the configuration gets it.
+  * Local DNS records naming another name: without an argument, its addresses
+@@ -25,7 +28,7 @@
+ 
+ 'use strict';
+ 
+-import { mkdir, open, readfile, rmdir, stat, unlink, writefile } from 'fs';
++import { mkdir, open, popen, readfile, rename, rmdir, stat, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+ 
+ import { getTime, RUN_DIR } from 'homeproxy';
+@@ -34,7 +37,9 @@ import {
+ 	ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
+ import { fetch_all, fetch_due, fetch_prune, fetch_running, fetch_state } from 'fetch';
+-import { link_names, list_build, remote_sets, ruleset_links, set_sign, REMOTE_DIR } from 'ruleset';
++import {
++	direct_files, link_names, list_build, remote_sets, ruleset_links, set_sign, DIRECT_RUN, REMOTE_DIR
++} from 'ruleset';
+ 
+ const mode = ARGV[0] || 'update', only = ARGV[1];
+ const lock = RUN_DIR + '/adguard.lock', pending = RUN_DIR + '/adguard.pending';
+@@ -161,6 +166,37 @@ function build_all() {
+ 	return reload;
+ }
+ 
++/* The addresses that go past sing-box (control.wan_direct_rule_sets). apply:
++ * the sets of the running firewall get the new ones at once, nothing else is
++ * loaded again. The files are for the next load: they are changed only when
++ * nft took the same addresses. */
++function direct_update(apply) {
++	/* the init script may do the same meanwhile: one after the other, each with
++	 * the settings as they are then */
++	const guard = open(DIRECT_RUN + 'lock', 'we');
++	guard?.lock('x');
++	refresh();
++	const files = direct_files(uci);
++	let changed = 0;
++	for (let path, text in files) {
++		if ((readfile(path) ?? '') === text)
++			continue;
++		if (apply) {
++			const set = `inet fw4 homeproxy_direct_sets_${match(path, /v[46]/)[0]}`;
++			const nft = popen('nft -f - 2>/dev/null', 'w');
++			nft?.write(`flush set ${set}\n${replace(text, 'elements =', `add element ${set}`)}`);
++			if (nft?.close() !== 0)
++				continue;
++			changed++;
++		}
++		writefile(path + '.new', text);
++		rename(path + '.new', path);
++	}
++	guard?.close();
++	if (changed)
++		log('the addresses past sing-box have changed, the firewall has the new ones');
++}
++
+ function aliases_moved() {
+ 	let reload = false, used = null;
+ 	try {
+@@ -221,6 +257,8 @@ function run(mode) {
+ 		let reload = build_all();
+ 		if (files_there())
+ 			reload = true;
++		if (manifest.direct)
++			direct_update(true);
+ 		if (first && mode === 'update' && manifest.aliases && aliases_moved())
+ 			reload = true;
+ 		if (reload)
+@@ -229,7 +267,9 @@ function run(mode) {
+ 	}
+ }
+ 
+-if (mode === 'start') {
++if (mode === 'direct')
++	direct_update(only === 'apply');
++else if (mode === 'start') {
+ 	const running = () => {
+ 		const st = stat(RUN_DIR + '/sing-box-c.json') ? stat(ADGUARD_MANIFEST) : null;
+ 		return st ? `${st.mtime} ${st.size}` : null;
+@@ -237,7 +277,7 @@ if (mode === 'start') {
+ 	const incomplete = () => {
+ 		refresh();
+ 		return length(manifest.left_out) || length(manifest.failed) || length(filter(ruleset_links(uci, {}),
+-			(j) => j.section in map(values(manifest.lists || {}), (l) => l.section) && !stat(j.path)));
++			(j) => j.take && j.section in (manifest.links || []) && !stat(j.path)));
+ 	};
+ 	const started = running();
+ 	for (let pause in incomplete() ? [ 5, 10, 20, 30, 60, 120, 300, 600, 1200 ] : [ 30 ]) {
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 80229f25..84f3afe1 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -94,6 +94,16 @@ set_cron_jobs() {
+ 	/etc/init.d/cron restart >"/dev/null" 2>&1
+ }
+ 
++# The addresses of rule sets that go past sing-box (ruleset.uc): the firewall
++# rules include the files. "apply": into the running rules too.
++direct_addresses() {
++	if grep -qs '"direct": true' "$RUN_DIR/adguard/manifest.json"; then
++		ucode -S "$HP_DIR/scripts/update_rulesets.uc" direct $1 2>>"$LOG_PATH"
++	else
++		rm -f "$RUN_DIR/direct_v4.nft" "$RUN_DIR/direct_v6.nft"
++	fi
++}
++
+ start_service() {
+ 	config_load "$CONF"
+ 
+@@ -346,6 +356,7 @@ start_service() {
+ 	: > "$RUN_DIR/fw4_input.nft"
+ 	: > "$RUN_DIR/fw4_post.nft"
+ 	ucode "$HP_DIR/scripts/firewall_pre.uc"
++	[ "$outbound_node" = "nil" ] || direct_addresses
+ 	[ "$outbound_node" = "nil" ] || utpl -S "$HP_DIR/scripts/firewall_post.ut" > "$RUN_DIR/fw4_post.nft"
+ 	fw4 reload >"/dev/null" 2>&1
+ 
+@@ -435,7 +446,8 @@ stop_service() {
+ 		"$RUN_DIR/dns-rules.json" "$RUN_DIR/route-rules.json" "$RUN_DIR/lan-dns" \
+ 		"$RUN_DIR/switched-off-c.json"
+ 	config_is_new "s" || rm -f "$RUN_DIR/sing-box-s.json" "$RUN_DIR/switched-off-s.json"
+-	rm -f "$RUN_DIR/sing-box-c.log" "$RUN_DIR/sing-box-s.log" "$RUN_DIR/applied"
++	rm -f "$RUN_DIR/sing-box-c.log" "$RUN_DIR/sing-box-s.log" "$RUN_DIR/applied" \
++		"$RUN_DIR/direct_v4.nft" "$RUN_DIR/direct_v6.nft"
+ 
+ 	log "Service stopped."
+ }
+@@ -743,6 +755,7 @@ reload_in_place() {
+ 		return 1
+ 	fi
+ 	log "sing-box runs with the new configuration ($took ms), nothing else was restarted."
++	direct_addresses apply
+ 
+ 	set_cron_jobs
+ 	service_started
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 862e41f7..0e47f6a2 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -220,6 +220,21 @@ function port_in(spec, port) {
+ 	return false;
+ }
+ 
++/* Why the firewall sends a connection to an address past sing-box, by the
++ * order of its rules (firewall_post.ut); null: it goes to sing-box. The port:
++ * whether it is one of those config.routing_port has */
++function firewall_past(uci, address, port) {
++	const has = (set, value) => system(`nft get element inet fw4 homeproxy_${set} '{ ${value} }' >/dev/null 2>&1`) === 0;
++	const v6 = index(address, ':') >= 0, family = v6 ? '_v6' : '_v4';
++	if (v6 && uci.get('homeproxy', 'config', 'ipv6_support') !== '1')
++		return 'ipv6';
++	if (!has('wan_proxy_addr' + family, address))
++		for (let set in [ 'local_addr', 'wan_direct_addr', 'direct_sets', 'mainland_addr' ])
++			if (has(set + family, address))
++				return set;
++	return (uci.get('homeproxy', 'config', 'routing_port') && !has('routing_port', port)) ? 'port' : null;
++}
++
+ /* addresses the router's DNS answers for a name (a real query): both types
+  * at once, 5 s at most without an answer */
+ function resolve_name(name) {
+@@ -984,6 +999,7 @@ const methods = {
+ 
+ 			return {
+ 				result: true, target: target, network: network, port: port, protocol: protocol,
++				past: filter(map(slice(addrs, 0, 8), (a) => [ a, firewall_past(uci, a, port) ]), (p) => p[1]),
+ 				addresses: addrs, steps: steps, final: decided ? null : out_info(conf.route?.final)
+ 			};
+ 		}

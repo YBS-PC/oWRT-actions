@@ -1,0 +1,727 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 20:58:31 +0000
+Subject: [PATCH] feat: switch off only the entry that sing-box refuses
+Requires: 026-dns-rule-backup-servers 030-adguard-state-journal-view 031-local-dns-records 047-backup-node 054-restart-once 056-core-probe 057-journal-and-checks-faster 060-dns-rules-new-mode 067-rule-sets-local-copies
+
+One wrong entry (a node with an unknown cipher, a rule with a wrong regular
+expression, a DNS server without an address) makes sing-box refuse the whole
+configuration: the changed settings are not applied, and after a reboot
+homeproxy does not start at all.
+
+A new option config.skip_broken, off by default: "Switch off only a wrong
+entry". The generator takes the entry sing-box names in its message out of the
+configuration and checks again, until sing-box takes the rest (40 s at most):
+ - the traffic of a node or a routing node is blocked, it does not go
+   directly;
+ - default-dns stands in for a DNS server;
+ - a rule is left out, and a rule set as if its file were missing (067).
+The entry and the message of sing-box are in the log and at the top of the
+settings page. A server that sing-box refuses is switched off the same way,
+the others work.
+
+A routing node without a node blocks its traffic now, with or without the
+option: before, the generator stopped with an error because of it.
+
+Checked on a virtual router with each kind of entry, several at once, the
+main node, a node of a group, a server, and with the option off: the same
+configuration as before in 108 test settings with each of two cores.
+---
+ .../resources/view/homeproxy/client.js        |  38 ++-
+ po/ru/homeproxy.po                            |  29 ++
+ root/etc/homeproxy/scripts/generate_client.uc | 317 +++++++++++++-----
+ root/etc/homeproxy/scripts/generate_server.uc |  35 +-
+ root/etc/homeproxy/scripts/singbox.uc         |  35 +-
+ root/etc/init.d/homeproxy                     |   7 +-
+ root/usr/share/rpcd/ucode/luci.homeproxy      |  15 +
+ 7 files changed, 390 insertions(+), 86 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 64e76489..acf75a4b 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -40,6 +40,12 @@ const callWriteDomainList = rpc.declare({
+ 	expect: { '': {} }
+ });
+ 
++const callSwitchedOff = rpc.declare({
++	object: 'luci.homeproxy',
++	method: 'switched_off',
++	expect: { list: [] }
++});
++
+ const callAdguardStatus = rpc.declare({
+ 	object: 'luci.homeproxy',
+ 	method: 'adguard_status',
+@@ -176,6 +182,26 @@ function renderStatus(isRunning, version) {
+ 	return renderHTML;
+ }
+ 
++/* config.skip_broken: the entries sing-box refuses, switched off, and why */
++function renderSwitchedOff(list) {
++	const kinds = {
++		'Node': _('Node'),
++		'Routing node': _('Routing node'),
++		'DNS server': _('DNS server'),
++		'DNS rule': _('DNS rule'),
++		'Local DNS record': _('Local DNS record'),
++		'Routing rule': _('Routing rule'),
++		'Rule set': _('Rule set'),
++		'Server': _('Server')
++	};
++
++	return list.length ? [
++		E('strong', { style: 'color:red' }, _('Switched off, sing-box refuses it:')),
++		E('ul', { style: 'margin:0' }, list.map((e) =>
++			E('li', {}, [ '%s «%s»: '.format(kinds[e.kind] || e.kind, e.label), E('em', {}, [ e.error ]) ])))
++	] : [];
++}
++
+ let stubValidator = {
+ 	factory: validation,
+ 	apply(type, value, args) {
+@@ -263,9 +289,15 @@ return view.extend({
+ 					view.innerHTML = renderStatus(res, features.version);
+ 				});
+ 			});
++			poll.add(function () {
++				return L.resolveDefault(callSwitchedOff(), []).then((list) => {
++					dom.content(document.getElementById('switched_off'), renderSwitchedOff(list));
++				});
++			});
+ 
+ 			return E('div', { class: 'cbi-section', id: 'status_bar' }, [
+-					E('p', { id: 'service_status' }, _('Collecting data...'))
++					E('p', { id: 'service_status' }, _('Collecting data...')),
++					E('div', { id: 'switched_off' })
+ 			]);
+ 		}
+ 
+@@ -545,6 +577,10 @@ return view.extend({
+ 		o = s.taboption('routing', form.Flag, 'restart_guard', _('Hold new connections while restarting'),
+ 			_('A reload or restart of HomeProxy takes its firewall rules down for some seconds, and a new connection of LAN meanwhile goes straight to WAN. With this option new connections to WAN are dropped until the rules are back (the clients send them again), at most 60 s. Open connections and the router\'s own traffic are not affected; a stop of the service is not covered.'));
+ 
++		o = s.taboption('routing', form.Flag, 'skip_broken', _('Switch off only a wrong entry'),
++			_('One wrong entry (a node, a rule, a rule set, a DNS server) makes sing-box refuse all the settings: they are not applied, and after a reboot HomeProxy does not start. With this option only that entry is switched off and the rest works: the traffic of a node is blocked, not sent directly; default-dns takes the place of a DNS server; a rule or a rule set is left out. The entry and the reason are shown at the top of this page and in the log.'));
++		o.rmempty = false;
++
+ 		/* Custom routing settings start */
+ 		/* Routing settings start */
+ 		o = s.taboption('routing', form.SectionValue, '_routing', form.NamedSection, 'routing', 'homeproxy');
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 7b730458..bcd79ffc 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4571,3 +4571,32 @@ msgid ""
+ msgstr ""
+ "Файл или список и что с ним не так. Набор по ссылке скачивает сразу кнопка "
+ "«Обновить сейчас»."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Local DNS record"
++msgstr "Локальная DNS-запись"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Switched off, sing-box refuses it:"
++msgstr "Отключено, sing-box это не принимает:"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Switch off only a wrong entry"
++msgstr "Отключать только неверную запись"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"One wrong entry (a node, a rule, a rule set, a DNS server) makes sing-box "
++"refuse all the settings: they are not applied, and after a reboot HomeProxy "
++"does not start. With this option only that entry is switched off and the "
++"rest works: the traffic of a node is blocked, not sent directly; default-dns "
++"takes the place of a DNS server; a rule or a rule set is left out. The entry "
++"and the reason are shown at the top of this page and in the log."
++msgstr ""
++"Из-за одной неверной записи (узла, правила, набора правил, DNS-сервера) "
++"sing-box не принимает все настройки: они не применяются, а после "
++"перезагрузки HomeProxy не запускается. С этой опцией отключается только эта "
++"запись, остальное работает: трафик узла блокируется, а не идёт напрямую; "
++"вместо DNS-сервера работает DNS по умолчанию (default-dns); правило или "
++"набор правил пропускается. Запись и причина видны вверху этой страницы и в "
++"журнале."
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index e84c6e26..b680839d 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -22,7 +22,7 @@ import {
+ } from 'adguard';
+ import { fetch_all, fetch_running, fetch_state } from 'fetch';
+ import { drop_damaged, list_build, remote_sets, ruleset_links, set_file } from 'ruleset';
+-import { core_supports } from 'singbox';
++import { core_check, core_refused, core_supports } from 'singbox';
+ 
+ const ubus = connect();
+ 
+@@ -491,9 +491,10 @@ function get_outbound(cfg) {
+ 			}
+ 
+ 			const node = uci.get(uciconfig, cfg, 'node');
+-			if (isEmpty(node))
+-				die(sprintf("%s's node is missing, please check your configuration.", cfg));
+-			else if (node === 'urltest' || node === 'fallback' || backup_of(cfg, node))
++			if (isEmpty(node)) {
++				foreign_warn(`Outbound "${cfg}"`, 'its routing node has no node, its traffic is blocked');
++				return 'block-out';
++			} else if (node === 'urltest' || node === 'fallback' || backup_of(cfg, node))
+ 				return 'cfg-' + cfg + '-out';
+ 			else
+ 				return 'cfg-' + node + '-out';
+@@ -943,7 +944,7 @@ function dns_rule_with_backup(cfg, rule) {
+ 	if (!by_answer)
+ 		push(rules, { ...cond, action: 'route', server: (mode === 'fallback') ? tags[length(tags) - 1] : tags[0], ...opts });
+ 
+-	push(dns_rule_backup_messages, `${user}: ${join(', ', tags)}, ${mode}, ${timeout} each`);
++	push(dns_rule_backup_messages, [ cfg['.name'], `${user}: ${join(', ', tags)}, ${mode}, ${timeout} each` ]);
+ 	return rules;
+ }
+ 
+@@ -1497,7 +1498,8 @@ function missing_outbound(tag, node, user) {
+ }
+ 
+ function existing_nodes(nodes, user) {
+-	return filter(nodes || [], (k) => {
++	/* one node may be an option of UCI and not a list */
++	return filter((type(nodes) === 'array') ? nodes : (nodes ? [ nodes ] : []), (k) => {
+ 		if (uci.get(uciconfig, k) === 'node')
+ 			return true;
+ 
+@@ -1681,7 +1683,7 @@ if (!isEmpty(main_node)) {
+ 	    routing_nodes = [];
+ 
+ 	uci.foreach(uciconfig, uciroutingnode, (cfg) => {
+-		if (cfg.enabled !== '1')
++		if (cfg.enabled !== '1' || isEmpty(cfg.node))
+ 			return;
+ 
+ 		if (cfg.node === 'urltest') {
+@@ -2043,17 +2045,26 @@ for (let i, o in config.outbounds) {
+ /* A URLTest or Fallback group leaves such outbounds out, as removed nodes:
+  * before its first test it could pick one and drop the traffic. So are the
+  * block outbounds of removed nodes (a routing node in a Fallback group).
+- * With none left the group itself blocks. */
+-blocked_tags = [...blocked_tags, ...missing_tags];
+-if (length(blocked_tags))
+-	for (let i, o in config.outbounds)
+-		if (o?.type in [ 'urltest', 'fallback' ]) {
+-			o.outbounds = filter(o.outbounds, (t) => !(t in blocked_tags));
++ * With none left the group itself blocks, and the groups it is in leave it
++ * out too. */
++function groups_without(tags) {
++	tags = [ ...tags ];
++	for (let again = length(tags) > 0; again; ) {
++		again = false;
++		for (let i, o in config.outbounds) {
++			if (!(o?.type in [ 'urltest', 'fallback' ]) || !length(filter(o.outbounds, (t) => t in tags)))
++				continue;
++			o.outbounds = filter(o.outbounds, (t) => !(t in tags));
+ 			if (!length(o.outbounds)) {
+ 				foreign_warn(`Outbound ${o.tag}`, 'no supported nodes left in the group, its traffic is blocked');
+ 				config.outbounds[i] = { type: 'block', tag: o.tag };
++				push(tags, o.tag);
++				again = true;
+ 			}
+ 		}
++	}
++}
++groups_without([...blocked_tags, ...missing_tags]);
+ 
+ /* Inbound for checks of single outbounds (internet-detector): mixed on
+  * 127.0.0.1, one user per outbound, the user name is its tag. A
+@@ -2225,53 +2236,66 @@ function dns_rules_for_core(rules, force) {
+ 
+ system('mkdir -p ' + RUN_DIR);
+ 
+-/* sing-box may still refuse the evaluate and respond rules together with
+- * other settings: a DNS rule with a rule set of addresses only, for one. So
+- * it is asked: if it refuses the configuration with the backup DNS servers
+- * (of the DNS server and of DNS rules) but not one with fewer of them, those
+- * are left out and the log says why. */
++/* What sing-box says about the configuration as it is now, null when it takes
++ * it */
+ let checked_text = null;
+ function sing_box_check() {
+-	const bin = '/usr/bin/sing-box', file = RUN_DIR + '/sing-box-c.check.json';
+-	const text = sprintf('%.J\n', removeBlankAttrs(config));
+-	writefile(file, text);
+-	const fd = popen(`${bin} check -c ${file} 2>&1`);
+-	const out = fd ? fd.read('all') : '';
+-	const code = fd ? fd.close() : 1;
+-	unlink(file);
+-	if (code === 0) {
++	const text = sprintf('%.J\n', removeBlankAttrs(config)),
++	      err = core_check(text, RUN_DIR + '/sing-box-c.check.json');
++	if (err === null)
+ 		checked_text = text;
+-		return null;
+-	}
++	return err;
++}
+ 
+-	const lines = filter(split(replace(out || '', /\x1b\[[0-9;]*m/g, ''), '\n'), (l) => length(trim(l)));
+-	return replace(trim(lines[-1] || 'unknown error'), /^FATAL\[[0-9]+\] */, '');
++/* config.skip_broken: only the entry sing-box refuses is switched off, see
++ * switch_off below */
++const skip_broken = (uci.get(uciconfig, ucimain, 'skip_broken') === '1');
++/* an error of another entry than a DNS rule: with other DNS rules it stays */
++function not_dns_rules(err) {
++	const kind = core_refused(err)?.kind;
++	return skip_broken && kind && kind !== 'dns_rule';
+ }
+ 
+-if (!dns_pool && !length(dns_rule_backup_messages)) {
+-	const rules = config.dns.rules, some = (f) => length(filter(rules || [], f)) > 0;
+-	config.dns.rules = dns_rules_for_core(rules);
+-	/* the rules are left as they were, but a rule set may have query types
+-	 * inside: only sing-box itself sees them */
+-	if (modern_dns_cache && config.dns.rules === rules && some((r) => length(r.rule_set)) &&
+-	    some((r) => r.strategy || length(r.ip_cidr) || r.ip_is_private) && sing_box_check() !== null) {
+-		config.dns.rules = dns_rules_for_core(rules, true);
+-		if (sing_box_check() !== null)
++/* Rule sets by URL are used, copies of them (see below) */
++const linked_sets = length(filter(keys(remote_sets(uci)), (s) => set_files[s]?.path)) > 0;
++
++/* The DNS part of the configuration without the backup servers of the DNS
++ * server; dns_rules_backup takes the place of its rules (custom routing,
++ * where the DNS rules are all of config.dns.rules before the pool). */
++const dns_plain = dns_pool || { servers: config.dns.servers, rules: config.dns.rules, final: config.dns.final },
++      dns_with_pool = { servers: config.dns.servers, final: config.dns.final },
++      dns_pool_rules = dns_pool ? slice(config.dns.rules, length(dns_pool.rules || [])) : [];
++
++/* sing-box may still refuse the evaluate and respond rules together with
++ * other settings: a DNS rule with a rule set of addresses only, for one. So
++ * it is asked: if it refuses the configuration with the backup DNS servers
++ * (of the DNS server and of DNS rules) but not one with fewer of them, those
++ * are left out and the log says why. Returns what it says about the
++ * configuration left, null when it takes it or was not asked. */
++function fit_dns_rules() {
++	if (!dns_pool && !length(dns_rule_backup_messages)) {
++		const rules = dns_plain.rules, some = (f) => length(filter(rules || [], f)) > 0;
++		config.dns.rules = dns_rules_for_core(rules);
++		/* the rules are left as they were, but a rule set may have query
++		 * types inside: only sing-box itself sees them */
++		const unsure = modern_dns_cache && config.dns.rules === rules && some((r) => length(r.rule_set)) &&
++			some((r) => r.strategy || length(r.ip_cidr) || r.ip_is_private);
++		const err = (unsure || skip_broken || linked_sets) ? sing_box_check() : null;
++		if (unsure && err !== null && !not_dns_rules(err)) {
++			config.dns.rules = dns_rules_for_core(rules, true);
++			if (sing_box_check() === null)
++				return null;
+ 			config.dns.rules = rules;
++		}
++		return err;
+ 	}
+-} else {
+-	/* Without the backup servers of the DNS server, config.dns is dns_pool;
+-	 * dns_rules_backup takes the place of the DNS rules (custom routing,
+-	 * where the DNS rules are all of config.dns.rules before the pool). */
+-	const plain = dns_pool || config.dns,
+-	      pool_rules = dns_pool ? slice(config.dns.rules, length(dns_pool.rules || [])) : [],
+-	      with_pool = { servers: config.dns.servers, final: config.dns.final };
++
+ 	const variant = (backup, pool) => {
+-		const rules = dns_rules_for_core([ ...((backup ? dns_rules_backup : plain.rules) || []), ...(pool ? pool_rules : []) ]);
++		const rules = dns_rules_for_core([ ...((backup ? dns_rules_backup : dns_plain.rules) || []), ...(pool ? dns_pool_rules : []) ]);
+ 		return {
+-			servers: pool ? with_pool.servers : plain.servers,
++			servers: pool ? dns_with_pool.servers : dns_plain.servers,
+ 			rules: length(rules) ? rules : null,
+-			final: pool ? with_pool.final : plain.final,
++			final: pool ? dns_with_pool.final : dns_plain.final,
+ 			backup: backup,
+ 			pool: pool
+ 		};
+@@ -2294,13 +2318,18 @@ if (!dns_pool && !length(dns_rule_backup_messages)) {
+ 			break;
+ 		}
+ 		err ??= e;
++		if (not_dns_rules(err))
++			break;
+ 	}
+-	if (!chosen) {
++	const refused = !chosen;
++	if (refused) {
+ 		/* refused anyway: the full configuration, the init script reports */
+ 		chosen = variants[0];
+ 		config.dns.servers = chosen.servers;
+ 		config.dns.rules = chosen.rules;
+ 		config.dns.final = chosen.final;
++		if (skip_broken)
++			return err;
+ 	}
+ 
+ 	if (dns_pool && !chosen.pool) {
+@@ -2314,21 +2343,172 @@ if (!dns_pool && !length(dns_rule_backup_messages)) {
+ 	if (dns_pool)
+ 		warn(`${getTime()} [DAEMON] Backup DNS servers: ${dns_pool.message}\n`);
+ 	for (let m in dns_rule_backup_messages)
+-		warn(`${getTime()} [DAEMON] Backup DNS servers of ${m}\n`);
++		warn(`${getTime()} [DAEMON] Backup DNS servers of ${m[1]}\n`);
++	return refused ? err : null;
++}
++
++/* The section of a rule from the list of the rules and their origins
++ * ([ rule, origin ]). Both are mostly in the same order: the search goes on
++ * after the last one found. From the start each time it took minutes with
++ * lists that have thousands of answers. */
++function origin_finder(origins) {
++	const n = length(origins);
++	let next = 0;
++	return (r) => {
++		for (let i = 0; i < n; i++) {
++			const o = origins[(next + i) % n];
++			if (o[0] === r) {
++				next = (next + i + 1) % n;
++				return o[1];
++			}
++		}
++		return null;
++	};
+ }
+ 
+-/* sing-box refuses the whole configuration when it cannot read a rule set. A
+- * copy of one by URL may be damaged (the power was lost while it was written)
+- * or of a version this sing-box does not know: such copies are deleted, and
+- * the configuration is made once more, without them. update_rulesets.uc
+- * downloads them again. */
+-if (length(filter(keys(remote_sets(uci)), (s) => set_files[s]?.path)) &&
+-    sprintf('%.J\n', removeBlankAttrs(config)) !== checked_text && sing_box_check() !== null) {
+-	const damaged = drop_damaged(uci);
++/* config.skip_broken: one wrong entry does not keep all the rest from
++ * working. sing-box names the entry it refuses; that one is switched off, and
++ * sing-box is asked again:
++ * - a node or a group becomes a block outbound, as a removed node: its
++ *   traffic is dropped, not sent direct; the groups leave it out;
++ * - default-dns takes the place of a DNS server, as of one that is gone;
++ * - a rule is left out, and so is a rule set, with the rules that cannot stay
++ *   without it (see skip_reason).
++ * Only the entries of the settings: with a mistake in the general options or
++ * in what homeproxy adds itself the configuration stays refused. The log and
++ * the page (switched-off-c.json) say what is off and why. */
++let switched_off = [];
++function switch_off(message) {
++	const entry = core_refused(message);
++	const list = ({
++		outbound: config.outbounds, endpoint: config.endpoints, dns_server: config.dns.servers,
++		dns_rule: config.dns.rules, route_rule: config.route.rules, rule_set: config.route.rule_set
++	})[entry?.kind || ''];
++	/* by the index in the JSON text: removeBlankAttrs has no blank ones there */
++	const found = filter(list || [], (e) => e !== null && e !== '')[entry?.index ?? 0];
++	if (!found)
++		return false;
++
++	const label_of = (s) => (s && uci.get(uciconfig, s, 'label')) || s;
++	const named = match(found.tag || '', /^cfg-(.+)-(out|dns|rule)$/);
++	const off = (kind, label, effect) => {
++		push(switched_off, { kind: kind, label: label, error: message });
++		foreign_warn(`${kind} "${label}"`, `sing-box refuses it, ${effect} (${message})`);
++	};
++
++	/* rules are found by where they come from: a DNS rule of the settings can
++	 * be several ones here. null and '': rules homeproxy adds itself */
++	const section_of = (o) => (type(o) === 'object') ? o.section : o;
++	const same = (a, b) => section_of(a) ? section_of(a) === section_of(b) : (type(a) === 'object' && a === b);
++	const without_rules = (rules, origins, gone) => {
++		const find = origin_finder(origins);
++		rules = filter(rules || [], (r) => {
++			const o = find(r);
++			return !length(filter(gone, (g) => same(g, o)));
++		});
++		return length(rules) ? rules : null;
++	};
++	const drop_dns_rules = (gone) => {
++		dns_plain.rules = without_rules(dns_plain.rules, dns_rule_origin, gone);
++		dns_rules_backup = without_rules(dns_rules_backup, dns_rule_origin, gone);
++		dns_rule_backup_messages = filter(dns_rule_backup_messages, (m) => !length(filter(gone, (g) => same(g, m[0]))));
++	};
++	const drop_route_rules = (gone) => {
++		config.route.rules = without_rules(config.route.rules, route_rule_origin, gone);
++	};
++
++	if (entry.kind in [ 'outbound', 'endpoint' ]) {
++		if (found.type === 'block' || found.tag === 'direct-out')
++			return false;
++		const node = named ? named[1] : ({
++			'main-out': main_node, 'main-primary-out': main_node, 'main-udp-out': main_udp_node
++		})[found.tag];
++		const is_node = (uci.get(uciconfig, node || '-') === ucinode);
++		off(is_node ? 'Node' : 'Routing node', (is_node || named) ? label_of(node) : found.tag, 'its traffic is blocked');
++
++		const blocked = { type: 'block', tag: found.tag };
++		if (entry.kind === 'endpoint') {
++			config.endpoints = filter(config.endpoints, (o) => o !== found);
++			if (!length(config.endpoints))
++				config.endpoints = null;
++			push(config.outbounds, blocked);
++		} else
++			config.outbounds = map(config.outbounds, (o) => (o === found) ? blocked : o);
++		groups_without([ found.tag ]);
++	} else if (entry.kind === 'dns_server') {
++		const other = filter(config.dns.servers, (d) => d?.tag === 'default-dns')[0];
++		if (!other || found === other || found.tag === 'system-dns')
++			return false;
++		off('DNS server', named ? label_of(named[1]) : found.tag, 'default-dns is used instead');
++
++		for (let k in keys(found))
++			if (k !== 'tag')
++				delete found[k];
++		for (let k, v in other)
++			if (k !== 'tag')
++				found[k] = v;
++	} else if (entry.kind in [ 'dns_rule', 'route_rule' ]) {
++		const dns = (entry.kind === 'dns_rule'),
++		      origin = origin_finder(dns ? dns_rule_origin : route_rule_origin)(found);
++		if (!same(origin, origin))
++			return false;
++		off(section_of(origin) ? (dns ? 'DNS rule' : 'Routing rule') : 'Local DNS record',
++			label_of(section_of(origin)) || origin.label || (found.domain || found.domain_suffix)?.[0] || '', 'it is left out');
++
++		(dns ? drop_dns_rules : drop_route_rules)([ origin ]);
++	} else if (entry.kind === 'rule_set' && named) {
++		off('Rule set', join(', ', map(split(replace(named[1], /-(names|clients)$/, ''), '+'), label_of)), 'it is left out');
++
++		config.route.rule_set = filter(config.route.rule_set, (d) => d !== found);
++		if (!length(config.route.rule_set))
++			config.route.rule_set = null;
++		/* the origins of the rules that cannot stay without it */
++		const emptied = (rules, origins, dns_rule) => {
++			const find = origin_finder(origins);
++			let gone = [];
++			for (let r in rules)
++				if (type(r.rule_set) === 'array' && (found.tag in r.rule_set)) {
++					const left = filter(r.rule_set, (t) => t !== found.tag), skipped = skip_reason(r, left, true, dns_rule);
++					r.rule_set = length(left) ? left : null;
++					const o = skipped ? find(r) : null;
++					if (o && !length(filter(gone, (g) => same(g, o)))) {
++						push(gone, o);
++						foreign_warn(`${dns_rule ? 'DNS rule' : 'Routing rule'} "${label_of(section_of(o))}"`, skipped);
++					}
++				}
++			return gone;
++		};
++		drop_dns_rules(emptied([ ...(dns_plain.rules || []), ...(dns_rules_backup || []) ], dns_rule_origin, true));
++		drop_route_rules(emptied(config.route.rules, route_rule_origin, false));
++	} else
++		return false;
++
++	return true;
++}
++
++{
++	let refused = fit_dns_rules();
++	/* sing-box refuses the whole configuration when it cannot read a rule set.
++	 * A copy of one by URL may be damaged (the power was lost while it was
++	 * written) or of a version this sing-box does not know: such copies are
++	 * deleted, and the configuration is made once more, without them.
++	 * update_rulesets.uc downloads them again. */
++	const damaged = (refused !== null && linked_sets) ? drop_damaged(uci) : {};
+ 	for (let s, wrong in damaged)
+ 		foreign_warn(`Rule set "${uci.get(uciconfig, s, 'label') || s}"`, `its copy cannot be used and is deleted (${wrong})`);
+ 	if (length(damaged))
+ 		exit(system(`ucode -S ${HP_DIR}/scripts/generate_client.uc`));
++
++	/* each time takes a check (some tenths of a second), the running service
++	 * works meanwhile */
++	const until = time() + 40;
++	while (skip_broken && refused !== null && time() < until && switch_off(refused))
++		refused = fit_dns_rules();
++
++	if (length(switched_off) && refused === null)
++		writefile(RUN_DIR + '/switched-off-c.json', sprintf('%.J\n', switched_off));
++	else
++		unlink(RUN_DIR + '/switched-off-c.json');
+ }
+ 
+ /* For update_rulesets.uc and the init script: the AdGuard rule sets of this
+@@ -2364,25 +2544,6 @@ if (length(filter(keys(remote_sets(uci)), (s) => set_files[s]?.path)) &&
+ 		adguard_persist_prune(built);
+ }
+ 
+-/* The section of a rule from the list of the rules and their origins
+- * ([ rule, origin ]). Both are mostly in the same order: the search goes on
+- * after the last one found. From the start each time it took minutes with
+- * lists that have thousands of answers. */
+-function origin_finder(origins) {
+-	const n = length(origins);
+-	let next = 0;
+-	return (r) => {
+-		for (let i = 0; i < n; i++) {
+-			const o = origins[(next + i) % n];
+-			if (o[0] === r) {
+-				next = (next + i + 1) % n;
+-				return o[1];
+-			}
+-		}
+-		return null;
+-	};
+-}
+-
+ /* The DNS rules of sing-box by index (the "match[N]" of its log) and the
+  * sections they come from: for dns_journal.uc (the init script runs the
+  * journal when its file is there) and for "Check a domain" (rpcd dns_check) */
+diff --git a/root/etc/homeproxy/scripts/generate_server.uc b/root/etc/homeproxy/scripts/generate_server.uc
+index 385d1d70..2b5bdbb4 100755
+--- a/root/etc/homeproxy/scripts/generate_server.uc
++++ b/root/etc/homeproxy/scripts/generate_server.uc
+@@ -7,13 +7,14 @@
+ 
+ 'use strict';
+ 
+-import { writefile } from 'fs';
++import { unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+ 
+ import {
+ 	getTime, isEmpty, strToBool, strToInt, strToTime,
+ 	removeBlankAttrs, tlsCipherSuites, HP_DIR, RUN_DIR
+ } from 'homeproxy';
++import { core_check, core_refused } from 'singbox';
+ 
+ /* UCI config start */
+ const uci = cursor();
+@@ -190,4 +191,34 @@ if (length(config.inbounds) === 0)
+ 	exit(1);
+ 
+ system('mkdir -p ' + RUN_DIR);
+-writefile(RUN_DIR + '/sing-box-s.json', sprintf('%.J\n', removeBlankAttrs(config)));
++
++/* config.skip_broken (see generate_client.uc): a server sing-box refuses is
++ * left out, the others and the client work. Without any left sing-box runs
++ * with nothing to listen on. */
++let text = sprintf('%.J\n', removeBlankAttrs(config)), switched_off = [];
++if (uci.get(uciconfig, 'config', 'skip_broken') === '1') {
++	const until = time() + 40;
++	let err;
++	while ((err = core_check(text, RUN_DIR + '/sing-box-s.check.json')) !== null && time() < until) {
++		const entry = core_refused(err), found = (entry?.kind === 'inbound') ? config.inbounds[entry.index] : null;
++		if (!found)
++			break;
++
++		const section = replace(found.tag, /^cfg-(.+)-in$/, '$1'),
++		      label = uci.get(uciconfig, section, 'label') || section;
++		config.inbounds = filter(config.inbounds, (i) => i !== found);
++		push(switched_off, { kind: 'Server', label: label, error: err });
++		warn(`${getTime()} [DAEMON] Server "${label}": sing-box refuses it, it is left out (${err})\n`);
++		text = sprintf('%.J\n', removeBlankAttrs(config));
++	}
++	if (err === null)
++		writefile(RUN_DIR + '/sing-box-s.json.checked', text);
++	else
++		switched_off = [];
++}
++if (length(switched_off))
++	writefile(RUN_DIR + '/switched-off-s.json', sprintf('%.J\n', switched_off));
++else
++	unlink(RUN_DIR + '/switched-off-s.json');
++
++writefile(RUN_DIR + '/sing-box-s.json', text);
+diff --git a/root/etc/homeproxy/scripts/singbox.uc b/root/etc/homeproxy/scripts/singbox.uc
+index ad0ce625..ef283a15 100644
+--- a/root/etc/homeproxy/scripts/singbox.uc
++++ b/root/etc/homeproxy/scripts/singbox.uc
+@@ -4,12 +4,12 @@
+  * What the installed sing-box can do: the builds differ (the official one,
+  * sing-box-extended, podkop-engine) and their build tags do not tell.
+  *
+- * Used by generate_client.uc and the rpcd plugin.
++ * Used by the generators and the rpcd plugin.
+  */
+ 
+ 'use strict';
+ 
+-import { popen, readfile, stat, writefile } from 'fs';
++import { popen, readfile, stat, unlink, writefile } from 'fs';
+ 
+ const SING_BOX = '/usr/bin/sing-box';
+ 
+@@ -37,3 +37,34 @@ export function core_supports(name, conf) {
+ 
+ 	return supported;
+ };
++
++/* "sing-box check" of a configuration (JSON text), written to this file for
++ * it: null when sing-box takes it, else what it says (its last line) */
++export function core_check(text, file) {
++	writefile(file, text);
++	const fd = popen(`${SING_BOX} check -c ${file} 2>&1`);
++	const out = fd ? fd.read('all') : '';
++	const code = fd ? fd.close() : 1;
++	unlink(file);
++	if (code === 0)
++		return null;
++
++	const lines = filter(split(replace(out || '', /\x1b\[[0-9;]*m/g, ''), '\n'), (l) => length(trim(l)));
++	return replace(replace(trim(lines[-1] || 'unknown error'), /^FATAL\[[0-9]+\] */, ''),
++		/^decode config at [^ ]+: /, '');
++};
++
++/* The entry of the configuration such a message is about, by its index:
++ * { kind, index }, null when it names none. The outermost one comes first:
++ * "outbounds[5].uuid: ..." while sing-box reads the text, "parse dns
++ * rule[3]: sub rule[0]: ..." after that. */
++const CHECK_KINDS = {
++	outbound: 'outbound', outbounds: 'outbound', endpoint: 'endpoint', endpoints: 'endpoint',
++	inbound: 'inbound', inbounds: 'inbound', 'dns.servers': 'dns_server', 'DNS server': 'dns_server',
++	'dns.rules': 'dns_rule', 'dns rule': 'dns_rule', 'DNS rule': 'dns_rule',
++	'route.rules': 'route_rule', rule: 'route_rule', 'route.rule_set': 'rule_set', 'rule-set': 'rule_set'
++};
++export function core_refused(message) {
++	const m = match(message, /(dns\.servers|DNS server|dns\.rules|dns rule|DNS rule|route\.rule_set|rule-set|route\.rules|rule|outbounds?|endpoints?|inbounds?)\[([0-9]+)\]/);
++	return m ? { kind: CHECK_KINDS[m[1]], index: int(m[2]) } : null;
++};
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index bc9ae160..d826ef3d 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -433,8 +433,9 @@ stop_service() {
+ 	# Within a reload or restart the files of the new configuration are
+ 	# there already, start_service takes them.
+ 	config_is_new "c" || rm -f "$RUN_DIR/sing-box-c.json" "$RUN_DIR/dns-journal.json" \
+-		"$RUN_DIR/dns-rules.json" "$RUN_DIR/route-rules.json" "$RUN_DIR/lan-dns"
+-	config_is_new "s" || rm -f "$RUN_DIR/sing-box-s.json"
++		"$RUN_DIR/dns-rules.json" "$RUN_DIR/route-rules.json" "$RUN_DIR/lan-dns" \
++		"$RUN_DIR/switched-off-c.json"
++	config_is_new "s" || rm -f "$RUN_DIR/sing-box-s.json" "$RUN_DIR/switched-off-s.json"
+ 	rm -f "$RUN_DIR/sing-box-c.log" "$RUN_DIR/sing-box-s.log"
+ 
+ 	log "Service stopped."
+@@ -471,7 +472,7 @@ service_stopped() {
+ # A configuration that passed is the one start_service takes: it is not
+ # generated again while the firewall rules are down.
+ CONFIG_FILES="sing-box-c.json dns-journal.json dns-rules.json route-rules.json lan-dns wan-dns \
+-	adguard/manifest.json adguard/aliases.json sing-box-s.json"
++	switched-off-c.json adguard/manifest.json adguard/aliases.json sing-box-s.json switched-off-s.json"
+ # "c", "s": generated and checked in this run of the script
+ HP_NEW_CONFIG=""
+ 
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index b9c2614d..862e41f7 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -1315,6 +1315,21 @@ const methods = {
+ 	/* State of the rule sets with files and of the AdGuard ones, and the
+ 	 * button "Update now": the download runs in the background, LuCI asks for
+ 	 * the state again */
++	/* config.skip_broken: the entries of the running configuration that are
++	 * switched off because sing-box refuses them (the generators) */
++	switched_off: {
++		call: function() {
++			let list = [];
++			for (let name in [ 'c', 's' ]) {
++				const text = readfile(`${RUN_DIR}/switched-off-${name}.json`);
++				try {
++					list = [ ...list, ...json(text || '[]') ];
++				} catch (e) { }
++			}
++			return { list: list };
++		}
++	},
++
+ 	adguard_status: {
+ 		call: function() {
+ 			const uci = cursor();

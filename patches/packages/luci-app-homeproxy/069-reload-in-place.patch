@@ -1,0 +1,579 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 21:12:47 +0000
+Subject: [PATCH] feat(init): apply settings without stopping the service
+Requires: 028-dns-journal 045-dns-journal-options 048-restart-guard 054-restart-once 057-journal-and-checks-faster 060-dns-rules-new-mode 067-rule-sets-local-copies
+
+A reload stops homeproxy and starts it again: for some seconds the firewall
+rules are gone, dnsmasq restarts, the DNS journal is broken off.
+
+A new option config.reload_in_place, off by default: "Apply settings without
+stopping the service", for the routing mode "custom" with redirect or
+redirect + tproxy. The new configuration is generated and checked as before,
+then sing-box gets SIGHUP and takes it in the same process: DNS is silent for
+about 0.1 s, connections through sing-box open anew, the firewall rules, the
+routes and dnsmasq stay. The script waits until sing-box listens with the new
+configuration and writes the time to the log.
+
+The service restarts as before when something else has changed (the firewall
+rules, the ports, the mode, the server, the DNS journal switched on or off),
+when a part of what the start had set up is not there any more (the routes,
+the chains, the file of dnsmasq), and when sing-box does not take the new
+configuration while running.
+
+Subscriptions that brought other nodes and rule sets that have become ready
+are applied by a reload, so in place as well. The rules of the DNS journal
+are read anew after each change.
+
+Checked on a virtual router: changed nodes, rules, DNS servers and rule sets
+in place; access control, the port, the server and a wrong configuration with
+a restart; requests of a client all the while: the longest pause of DNS was
+0.12 s. After six of them in a row sing-box took 3 to 4 MB of memory more.
+---
+ .../resources/view/homeproxy/client.js        |   4 +
+ po/ru/homeproxy.po                            |  22 +++
+ root/etc/homeproxy/scripts/dns_journal.uc     |  85 +++++----
+ root/etc/homeproxy/scripts/firewall_pre.uc    |   7 +-
+ root/etc/homeproxy/scripts/reload_client.uc   |  91 ++++++++++
+ .../homeproxy/scripts/update_subscriptions.uc |   4 +-
+ root/etc/init.d/homeproxy                     | 167 +++++++++++++-----
+ 7 files changed, 302 insertions(+), 78 deletions(-)
+ create mode 100755 root/etc/homeproxy/scripts/reload_client.uc
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index acf75a4b..88c39ca0 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -577,6 +577,10 @@ return view.extend({
+ 		o = s.taboption('routing', form.Flag, 'restart_guard', _('Hold new connections while restarting'),
+ 			_('A reload or restart of HomeProxy takes its firewall rules down for some seconds, and a new connection of LAN meanwhile goes straight to WAN. With this option new connections to WAN are dropped until the rules are back (the clients send them again), at most 60 s. Open connections and the router\'s own traffic are not affected; a stop of the service is not covered.'));
+ 
++		o = s.taboption('routing', form.Flag, 'reload_in_place', _('Apply settings without stopping the service'),
++			_('Applying changed settings stops HomeProxy and starts it again: its firewall rules are gone for some seconds. With this option sing-box takes the new settings while it runs: DNS is silent for a moment and the connections through sing-box are opened anew, the firewall rules and dnsmasq stay as they are. When the change concerns more than that (access control, ports, the server, the DNS journal switched on or off), or sing-box does not come back, the service restarts as before.'));
++		o.depends('routing_mode', 'custom');
++
+ 		o = s.taboption('routing', form.Flag, 'skip_broken', _('Switch off only a wrong entry'),
+ 			_('One wrong entry (a node, a rule, a rule set, a DNS server) makes sing-box refuse all the settings: they are not applied, and after a reboot HomeProxy does not start. With this option only that entry is switched off and the rest works: the traffic of a node is blocked, not sent directly; default-dns takes the place of a DNS server; a rule or a rule set is left out. The entry and the reason are shown at the top of this page and in the log.'));
+ 		o.rmempty = false;
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index bcd79ffc..d22a3590 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4600,3 +4600,25 @@ msgstr ""
+ "вместо DNS-сервера работает DNS по умолчанию (default-dns); правило или "
+ "набор правил пропускается. Запись и причина видны вверху этой страницы и в "
+ "журнале."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Apply settings without stopping the service"
++msgstr "Применять настройки без остановки службы"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"Applying changed settings stops HomeProxy and starts it again: its firewall "
++"rules are gone for some seconds. With this option sing-box takes the new "
++"settings while it runs: DNS is silent for a moment and the connections "
++"through sing-box are opened anew, the firewall rules and dnsmasq stay as "
++"they are. When the change concerns more than that (access control, ports, "
++"the server, the DNS journal switched on or off), or sing-box does not come "
++"back, the service restarts as before."
++msgstr ""
++"При применении изменённых настроек HomeProxy останавливается и запускается "
++"снова: на несколько секунд его правила firewall пропадают. С этой опцией "
++"sing-box берёт новые настройки на ходу: DNS молчит доли секунды, соединения "
++"через sing-box открываются заново, а правила firewall и dnsmasq остаются как "
++"есть. Если изменилось что-то ещё (контроль доступа, порты, сервер, журнал "
++"DNS включён или выключен) или sing-box не поднялся с новыми настройками, "
++"служба перезапускается как раньше."
+diff --git a/root/etc/homeproxy/scripts/dns_journal.uc b/root/etc/homeproxy/scripts/dns_journal.uc
+index 42e285ec..9e037a35 100755
+--- a/root/etc/homeproxy/scripts/dns_journal.uc
++++ b/root/etc/homeproxy/scripts/dns_journal.uc
+@@ -35,27 +35,11 @@ import { access, open, popen, readfile, rename } from 'fs';
+ 
+ const RUN_DIR = '/var/run/homeproxy';
+ const JOURNAL = RUN_DIR + '/dns-journal.log';
+-const map = json(readfile(RUN_DIR + '/dns-journal.json') || 'null');
+-if (!map?.controller)
+-	exit(1);
+-
+-/* dns.journal_size (generate_client.uc checks it) */
+-const JOURNAL_KEEP = (int(map.keep) >= 100 && int(map.keep) <= 10000) ? int(map.keep) : 1000;
+-/* dns.journal_exclude: clients left out */
+-let excluded = {};
+-for (let a in (map.exclude || []))
+-	excluded[a] = true;
+ 
+ function shq(s) {
+ 	return `'${replace(s, "'", "'\\''")}'`;
+ }
+ 
+-const url = `http://${map.controller}/logs?level=debug`;
+-const auth = map.secret ? `Authorization: Bearer ${map.secret}` : null;
+-const cmd = access('/usr/bin/curl') ?
+-	`/usr/bin/curl -sN --noproxy '*' ${auth ? '-H ' + shq(auth) : ''} ${shq(url)}` :
+-	`/usr/bin/wget -q -O - ${auth ? '--header=' + shq(auth) : ''} ${shq(url)}`;
+-
+ /* Used for each line: ucode compiles a regular expression written in place
+  * every time it gets there */
+ const RE = {
+@@ -73,13 +57,51 @@ const RE = {
+ 	record: /^dns: [a-z]+ ([A-Z0-9]+) (.+)\. [0-9]+ IN [A-Z0-9]+ (.*)$/
+ };
+ 
+-/* The log has all sing-box does: a line without one of "wanted" is not about
+- * a DNS query, it is left out before it is parsed */
+-let dns_inbound = {}, wanted = [ 'dns: ' ];
+-for (let tag in (map.inbounds || [ 'dns-in' ])) {
+-	dns_inbound[tag] = true;
+-	push(wanted, `[${tag}]: inbound `);
++/* dns-journal.json of the running configuration. Read again for each stream:
++ * sing-box may have taken a new one (config.reload_in_place) */
++let map, JOURNAL_KEEP, excluded, dns_inbound, wanted, by_address, cmd;
++function load_map() {
++	let m = null;
++	try {
++		m = json(readfile(RUN_DIR + '/dns-journal.json') || 'null');
++	} catch (e) {
++		m = null;
++	}
++	if (!m?.controller)
++		return false;
++	map = m;
++
++	/* dns.journal_size (generate_client.uc checks it) */
++	JOURNAL_KEEP = (int(map.keep) >= 100 && int(map.keep) <= 10000) ? int(map.keep) : 1000;
++	/* dns.journal_exclude: clients left out */
++	excluded = {};
++	for (let a in (map.exclude || []))
++		excluded[a] = true;
++
++	/* The log has all sing-box does: a line without one of "wanted" is not
++	 * about a DNS query, it is left out before it is parsed */
++	dns_inbound = {};
++	wanted = [ 'dns: ' ];
++	for (let tag in (map.inbounds || [ 'dns-in' ])) {
++		dns_inbound[tag] = true;
++		push(wanted, `[${tag}]: inbound `);
++	}
++
++	/* DNS rules that look at the addresses of the answer before they decide */
++	by_address = {};
++	for (let r in map.rules)
++		if (r?.by_answer)
++			by_address[r.section] = true;
++
++	const url = `http://${map.controller}/logs?level=debug`;
++	const auth = map.secret ? `Authorization: Bearer ${map.secret}` : null;
++	cmd = access('/usr/bin/curl') ?
++		`/usr/bin/curl -sN --noproxy '*' ${auth ? '-H ' + shq(auth) : ''} ${shq(url)}` :
++		`/usr/bin/wget -q -O - ${auth ? '--header=' + shq(auth) : ''} ${shq(url)}`;
++	return true;
+ }
++if (!load_map())
++	exit(1);
+ 
+ let kept = 0;	/* answers in conn.answers of all connections: see records() */
+ 
+@@ -92,12 +114,6 @@ function is_wanted(line) {
+ 	return false;
+ }
+ 
+-/* DNS rules that look at the addresses of the answer before they decide */
+-let by_address = {};
+-for (let r in map.rules)
+-	if (r?.by_answer)
+-		by_address[r.section] = true;
+-
+ /* id -> { client, seen, pending: [ question ], last: the question of the line
+  * before, answers: see records() }. A question: { time, domain, type, at: the
+  * last rule named for it, rule: the one that decides so far, before: the one
+@@ -375,13 +391,16 @@ function prune() {
+ 	}
+ }
+ 
+-/* sing-box restarts with homeproxy, and so does this script; the stream
+- * also ends when sing-box is busy starting: try again */
++/* sing-box restarts with homeproxy, and so does this script. The stream also
++ * ends when sing-box takes a new configuration: it is back in a moment, with
++ * other rules maybe; what was open then gets no answer any more. */
+ while (true) {
++	let streamed = false;
+ 	const fd = popen(cmd, 'r');
+ 	if (fd) {
+ 		let line;
+ 		while ((line = fd.read('line')) != null && length(line)) {
++			streamed = true;
+ 			if (++lines % 500 === 0 || (overdue && time() > overdue))
+ 				prune();
+ 			if (!is_wanted(line))
+@@ -397,5 +416,9 @@ while (true) {
+ 		}
+ 		fd.close();
+ 	}
+-	system('sleep 2');
++	for (let id, conn in conns)
++		conn.seen = 0;
++	prune();
++	sleep(streamed ? 300 : 2000);
++	load_map();
+ }
+diff --git a/root/etc/homeproxy/scripts/firewall_pre.uc b/root/etc/homeproxy/scripts/firewall_pre.uc
+index 378df2be..2c99712b 100755
+--- a/root/etc/homeproxy/scripts/firewall_pre.uc
++++ b/root/etc/homeproxy/scripts/firewall_pre.uc
+@@ -6,6 +6,9 @@ import { writefile } from 'fs';
+ import { cursor } from 'uci';
+ import { isEmpty, RUN_DIR } from 'homeproxy';
+ 
++/* The directory for the files: another one to compare them (init script) */
++const dir = ARGV[0] || RUN_DIR;
++
+ const cfgname = 'homeproxy';
+ const uci = cursor();
+ uci.load(cfgname);
+@@ -45,7 +48,7 @@ if (server_enabled === '1') {
+ }
+ 
+ if (!isEmpty(forward))
+-	writefile(RUN_DIR + '/fw4_forward.nft', join('\n', forward) + '\n');
++	writefile(dir + '/fw4_forward.nft', join('\n', forward) + '\n');
+ 
+ if (!isEmpty(input))
+-	writefile(RUN_DIR + '/fw4_input.nft', join('\n', input) + '\n');
++	writefile(dir + '/fw4_input.nft', join('\n', input) + '\n');
+diff --git a/root/etc/homeproxy/scripts/reload_client.uc b/root/etc/homeproxy/scripts/reload_client.uc
+new file mode 100755
+index 00000000..c3c13b5d
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/reload_client.uc
+@@ -0,0 +1,91 @@
++#!/usr/bin/ucode
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Makes the running sing-box client take a new sing-box-c.json: sends SIGHUP
++ * and waits until it is there. sing-box checks the file, closes the old
++ * configuration and starts the new one; what "sing-box check" does not see (a
++ * port in use, a rule set that cannot be read) ends the process then. So the
++ * result is taken from the process and from its TCP socket on the DNS port
++ * (dns-in, always there): another socket than before and the same process.
++ *
++ * reload_client.uc <DNS port>: prints the time it took in ms; exit code 1:
++ * sing-box is not running, has ended or keeps the old configuration (20 s).
++ */
++
++'use strict';
++
++import { access, readfile } from 'fs';
++import { connect } from 'ubus';
++
++const port = sprintf(':%04X', int(ARGV[0]) || 5333), ubus = connect();
++
++function client() {
++	const res = ubus?.call('service', 'list', { name: 'homeproxy' });
++	return res?.homeproxy?.instances?.['sing-box-c'];
++}
++
++/* The listening sockets on the DNS port: { inode: true } */
++function listening() {
++	let res = {};
++	for (let file in [ '/proc/net/tcp', '/proc/net/tcp6' ])
++		for (let line in split(readfile(file) || '', '\n')) {
++			if (index(line, port + ' ') < 0)
++				continue;
++			/* sl local remote st queues timer retransmits uid timeout inode */
++			const c = split(trim(line), /[ \t]+/);
++			if (substr(c[1], -5) === port && c[3] === '0A')
++				res[c[9]] = true;
++		}
++	return res;
++}
++
++const elapsed = (since) => {
++	const now = clock(true);
++	return (now[0] - since[0]) * 1000 + (now[1] - since[1]) / 1000000;
++};
++
++/* The seconds the process runs, from /proc: field 22 of stat, 1/100 s */
++const age = (pid) => {
++	const start = split(replace(readfile(`/proc/${pid}/stat`) || '', /^.*\) /, ''), ' ')[19];
++	return +split(readfile('/proc/uptime') || '0', ' ')[0] - (+start || 0) / 100;
++};
++
++/* SIGHUP would end a sing-box that is still starting: wait for its port, up
++ * to 10 s, and a little more for the rest of the start */
++let old = {}, pid = null;
++for (let i = 0; i < 100 && !length(old); i++) {
++	if (i)
++		sleep(100);
++	const c = client();
++	pid = c?.running ? c.pid : null;
++	if (pid)
++		old = listening();
++}
++if (!pid || !length(old))
++	exit(1);
++if (age(pid) < 5)
++	sleep(1000);
++
++const start = clock(true);
++ubus.call('service', 'signal', { name: 'homeproxy', instance: 'sing-box-c', signal: 1 });
++
++const taken = () => {
++	const now = keys(listening());
++	return length(now) && !length(filter(now, (inode) => old[inode]));
++};
++while (elapsed(start) < 20000 && access(`/proc/${pid}/stat`)) {
++	sleep(50);
++	if (!taken())
++		continue;
++	const took = int(elapsed(start));
++	/* the ports are opened one after another: one in use ends the process */
++	sleep(300);
++	const c = client();
++	if (c?.running && c.pid === pid && taken()) {
++		print(took, '\n');
++		exit(0);
++	}
++	break;
++}
++exit(1);
+diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
+index 5e99ea66..9e7a3ea6 100755
+--- a/root/etc/homeproxy/scripts/update_subscriptions.uc
++++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
+@@ -120,8 +120,8 @@ function apply_update() {
+ 		log('Starting service...');
+ 		service_action('start');
+ 	} else {
+-		log('Restarting service...');
+-		service_action('restart');
++		log('Applying the updated nodes...');
++		service_action('reload');
+ 	}
+ 	return true;
+ }
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index d826ef3d..80229f25 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -65,6 +65,35 @@ restart_dnsmasq_if_changed() {
+ 	fi
+ }
+ 
++# The cron jobs of the settings, cron restarts only when they changed.
++set_cron_jobs() {
++	local jobs="" auto_update auto_update_time
++
++	# Auto update
++	config_get_bool auto_update "subscription" "auto_update" "0"
++	if [ "$auto_update" = "1" ]; then
++		config_get auto_update_time "subscription" "auto_update_time" "2"
++		jobs="0 $auto_update_time * * * $HP_DIR/scripts/update_crond.sh #${CONF}_autosetup"
++	fi
++
++	# Rule sets and lists by URL: update_rulesets.uc downloads them and
++	# rebuilds the AdGuard rule sets whose text changed; hourly, and after
++	# the start, sooner when something is left out of the configuration.
++	# The same for local DNS records naming another name: their addresses.
++	if grep -qsE '"(active|aliases)": true' "$RUN_DIR/adguard/manifest.json"; then
++		jobs="${jobs:+$jobs\n}17 * * * * ucode -S $HP_DIR/scripts/update_rulesets.uc #${CONF}_rulesets"
++		if grep -qsE '"(remote|aliases)": true' "$RUN_DIR/adguard/manifest.json"; then
++			ucode -S "$HP_DIR/scripts/update_rulesets.uc" start 1000>&- >"/dev/null" 2>&1 &
++		fi
++	fi
++
++	jobs="$(echo -e "$jobs")"
++	[ "$jobs" != "$(grep -sE "#${CONF}_(autosetup|rulesets)" "/etc/crontabs/root")" ] || return 0
++	sed -i -e "/#${CONF}_autosetup/d" -e "/#${CONF}_rulesets/d" "/etc/crontabs/root" 2>"/dev/null"
++	[ -z "$jobs" ] || echo "$jobs" >> "/etc/crontabs/root"
++	/etc/init.d/cron restart >"/dev/null" 2>&1
++}
++
+ start_service() {
+ 	config_load "$CONF"
+ 
+@@ -102,28 +131,7 @@ start_service() {
+ 			return 1
+ 		fi
+ 
+-		# Auto update
+-		local auto_update auto_update_time
+-		config_get_bool auto_update "subscription" "auto_update" "0"
+-		if [ "$auto_update" = "1" ]; then
+-			config_get auto_update_time "subscription" "auto_update_time" "2"
+-			sed -i "/#${CONF}_autosetup/d" "/etc/crontabs/root" 2>"/dev/null"
+-			echo -e "0 $auto_update_time * * * $HP_DIR/scripts/update_crond.sh #${CONF}_autosetup" >> "/etc/crontabs/root"
+-			/etc/init.d/cron restart
+-		fi
+-
+-		# Rule sets and lists by URL: update_rulesets.uc downloads them and
+-		# rebuilds the AdGuard rule sets whose text changed; hourly, and after
+-		# the start, sooner when something is left out of the configuration.
+-		# The same for local DNS records naming another name: their addresses.
+-		if grep -qsE '"(active|aliases)": true' "$RUN_DIR/adguard/manifest.json"; then
+-			sed -i "/#${CONF}_rulesets/d" "/etc/crontabs/root" 2>"/dev/null"
+-			echo -e "17 * * * * ucode -S $HP_DIR/scripts/update_rulesets.uc #${CONF}_rulesets" >> "/etc/crontabs/root"
+-			/etc/init.d/cron restart
+-			if grep -qsE '"(remote|aliases)": true' "$RUN_DIR/adguard/manifest.json"; then
+-				ucode -S "$HP_DIR/scripts/update_rulesets.uc" start 1000>&- >"/dev/null" 2>&1 &
+-			fi
+-		fi
++		set_cron_jobs
+ 
+ 		# DNSMasq rules
+ 		local ipv6_support dns_port
+@@ -370,6 +378,7 @@ start_service() {
+ 	fi
+ 
+ 	log "sing-box $(sing-box version -n) started."
++	applied_state > "$RUN_DIR/applied"
+ 
+ 	# The configuration sing-box has just taken: a snapshot of the settings
+ 	snapshot_take "auto"
+@@ -401,30 +410,20 @@ stop_service() {
+ 	ip -6 route del default dev "$tun_name" table "$table_mark" 2>"/dev/null"
+ 	ip -6 rule del fwmark "$tun_mark" table "$table_mark" 2>"/dev/null"
+ 
+-	# Nftables rules
+-	for i in "homeproxy_dstnat_redir" "homeproxy_output_redir" \
+-		 "homeproxy_redirect" "homeproxy_redirect_proxy" \
+-		 "homeproxy_redirect_proxy_port" "homeproxy_redirect_lanac" \
+-		 "homeproxy_mangle_prerouting" "homeproxy_mangle_output" \
+-		 "homeproxy_mangle_tproxy" "homeproxy_mangle_tproxy_port" \
+-		 "homeproxy_mangle_tproxy_lanac" "homeproxy_mangle_mark" \
+-		 "homeproxy_mangle_tun" "homeproxy_mangle_tun_mark"; do
+-		nft flush chain inet fw4 "$i"
+-		nft delete chain inet fw4 "$i"
+-	done 2>"/dev/null"
+-	for i in "homeproxy_local_addr_v4" "homeproxy_local_addr_v6" \
+-		 "homeproxy_gfw_list_v4" "homeproxy_gfw_list_v6" \
+-		 "homeproxy_mainland_addr_v4" "homeproxy_mainland_addr_v6" \
+-		 "homeproxy_wan_proxy_addr_v4" "homeproxy_wan_proxy_addr_v6" \
+-		 "homeproxy_wan_direct_addr_v4" "homeproxy_wan_direct_addr_v6" \
+-		 "homeproxy_routing_port"; do
+-		nft flush set inet fw4 "$i"
+-		nft delete set inet fw4 "$i"
+-	done 2>"/dev/null"
++	# Nftables rules: the reload takes all of them away at once. The chains,
++	# empty then, and the sets stay in the table until they are deleted. One
++	# run of nft for all: a run for each of them took more than a second.
+ 	echo 2>"/dev/null" > "$RUN_DIR/fw4_forward.nft"
+ 	echo 2>"/dev/null" > "$RUN_DIR/fw4_input.nft"
+ 	echo 2>"/dev/null" > "$RUN_DIR/fw4_post.nft"
+ 	fw4 reload >"/dev/null" 2>&1
++	local leftover
++	leftover="$(nft -t list table inet fw4 2>"/dev/null" | \
++		awk '($1 == "chain" || $1 == "set") && $2 ~ /^homeproxy_/ { print $1, "inet fw4", $2 }')"
++	if [ -n "$leftover" ]; then
++		echo "$leftover" | sed -n "s/^chain/flush chain/p" | nft -f -
++		echo "$leftover" | sed "s/^/delete /" | nft -f -
++	fi 2>"/dev/null"
+ 
+ 	# Remove DNS hijack
+ 	rm -rf "$DNSMASQ_DIR/../dnsmasq-homeproxy.conf" "$DNSMASQ_DIR"
+@@ -436,7 +435,7 @@ stop_service() {
+ 		"$RUN_DIR/dns-rules.json" "$RUN_DIR/route-rules.json" "$RUN_DIR/lan-dns" \
+ 		"$RUN_DIR/switched-off-c.json"
+ 	config_is_new "s" || rm -f "$RUN_DIR/sing-box-s.json" "$RUN_DIR/switched-off-s.json"
+-	rm -f "$RUN_DIR/sing-box-c.log" "$RUN_DIR/sing-box-s.log"
++	rm -f "$RUN_DIR/sing-box-c.log" "$RUN_DIR/sing-box-s.log" "$RUN_DIR/applied"
+ 
+ 	log "Service stopped."
+ }
+@@ -670,12 +669,94 @@ guard_clear() {
+ 	log "New connections of LAN to WAN go on."
+ }
+ 
++# config.reload_in_place: a reload gives sing-box its new configuration by
++# SIGHUP instead of a stop and a start, when nothing else changes. sing-box
++# closes the old configuration first: DNS is silent for a moment and the open
++# connections through it end, as with a restart, but the firewall rules, the
++# routing and dnsmasq stay as they are, so no traffic goes past them. For the
++# routing mode custom only: in the others sing-box runs in a jail that sees
++# just the file it was started with. When anything differs, or sing-box does
++# not come back with the new configuration, the service restarts as before.
++
++# What start_service sets up from the settings besides the client and the
++# firewall rules: routing, the ports of dnsmasq, the server, the DNS journal.
++applied_state() {
++	local name value
++
++	config_load "$CONF"
++	{
++		for name in config.routing_mode config.proxy_mode config.ipv6_support infra.dns_port \
++			infra.table_mark infra.tproxy_mark server.enabled; do
++			config_get value "${name%.*}" "${name#*.}"
++			echo "$name=$value"
++		done
++		cat "$RUN_DIR/lan-dns" "$RUN_DIR/sing-box-s.json" 2>"/dev/null"
++		[ ! -s "$RUN_DIR/dns-journal.json" ] || echo "journal"
++	} | md5sum
++}
++
++reload_in_place() {
++	local enabled routing_mode proxy_mode outbound_node ipv6_support dns_port table_mark took file
++	local new="$RUN_DIR/firewall"
++
++	config_load "$CONF"
++	config_get_bool enabled "config" "reload_in_place" "0"
++	config_get routing_mode "config" "routing_mode" "bypass_mainland_china"
++	config_get proxy_mode "config" "proxy_mode" "redirect_tproxy"
++	config_get outbound_node "routing" "default_outbound" "nil"
++	[ "$enabled" = "1" ] && [ "$routing_mode" = "custom" ] && [ "$outbound_node" != "nil" ] || return 1
++	case "$proxy_mode" in
++	*tun*) return 1 ;;
++	esac
++	[ "$(applied_state)" = "$(cat "$RUN_DIR/applied" 2>"/dev/null")" ] || return 1
++
++	# What the start set up must be there still: a restart of the network
++	# takes the route away, a stop of the firewall the rules.
++	[ -e "$DNSMASQ_DIR/redirect-dns.conf" ] || return 1
++	nft list chain inet fw4 "homeproxy_redirect_lanac" 2>"/dev/null" | grep -q "homeproxy_redirect" || return 1
++	config_get table_mark "infra" "table_mark" "100"
++	config_get_bool ipv6_support "config" "ipv6_support" "0"
++	if [ "$proxy_mode" = "redirect_tproxy" ]; then
++		ip rule show 2>"/dev/null" | grep -q "lookup $table_mark" && \
++			ip route show table "$table_mark" 2>"/dev/null" | grep -q "dev lo" || return 1
++		[ "$ipv6_support" = "0" ] || [ ! -e "/proc/net/if_inet6" ] || \
++			ip -6 route show table "$table_mark" 2>"/dev/null" | grep -q "dev lo" || return 1
++	fi
++
++	# The firewall rules of the new settings
++	rm -rf "$new"
++	mkdir -p "$new"
++	: > "$new/fw4_forward.nft"
++	: > "$new/fw4_input.nft"
++	ucode "$HP_DIR/scripts/firewall_pre.uc" "$new"
++	utpl -S "$HP_DIR/scripts/firewall_post.ut" > "$new/fw4_post.nft"
++	for file in forward input post; do
++		cmp -s "$new/fw4_$file.nft" "$RUN_DIR/fw4_$file.nft" || enabled="0"
++	done
++	rm -rf "$new"
++	[ "$enabled" = "1" ] || return 1
++
++	chown -R sing-box:sing-box "$RUN_DIR"
++	config_get dns_port "infra" "dns_port" "5333"
++	if ! took="$(ucode -S "$HP_DIR/scripts/reload_client.uc" "$dns_port" 2>>"$LOG_PATH")"; then
++		log "sing-box did not take the new configuration while running, the service restarts."
++		return 1
++	fi
++	log "sing-box runs with the new configuration ($took ms), nothing else was restarted."
++
++	set_cron_jobs
++	service_started
++	snapshot_take "auto"
++	return 0
++}
++
+ # "bg": a reload of a background job; a service stopped meanwhile stays so
+ reload_service() {
+ 	[ "$1" != "bg" ] || [ -e "$RUN_DIR/sing-box-c.json" ] || return 0
+ 	log "Reloading service..."
+ 
+ 	check_new_config || return 1
++	reload_in_place && return 0
+ 	local dnsmasq_digest="$(dnsmasq_files_digest)"
+ 	HP_DNSMASQ_DEFER=1
+ 	guard_set

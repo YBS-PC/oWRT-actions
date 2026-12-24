@@ -1,0 +1,1300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 00:07:47 +0000
+Subject: [PATCH] feat(status): check everything with one button
+Requires: 027-adguard-rule-sets 032-dns-check-journal-stats 034-local-dns-alias 038-adguard-build-cache 044-config-snapshots 046-node-delay-test 047-backup-node 049-dns-speed-test 067-rule-sets-local-copies 068-skip-broken-entries 070-own-list-links 072-auto-rollback 073-node-history
+
+The status page has a new block, "Self-check". One button checks what is
+looked at one after another when something does not open: whether sing-box
+runs, with the last settings, and since when; entries switched off (068) and
+settings taken back (072); the errors of the last hour, the most frequent ones
+first; WAN, the firewall rules and routes, public IPv6 addresses in LAN while
+IPv6 support is off; DNS of the router, of sing-box, of WAN past sing-box and
+every DNS server of the settings; the direct connection and every node; rule
+sets without a good file and downloads that failed; the clock, memory, flash
+and the table of connections. Nothing is changed. It takes about a second
+when everything answers and up to half a minute when much does not.
+
+"Report for sending" has the same as a text, with the settings, the errors and
+the last lines of the log, and without names, passwords, keys, links, domains
+and addresses: "node 3" is the third node of the settings, "<address 2>" the
+same address everywhere. The names of network interfaces stay. Values of
+options are shown from a list of harmless ones only, everything else is
+"<hidden>". It can be copied or downloaded and is sent nowhere. The messages
+with a name in them have it in quotes now, so that the names of deleted
+entries are found too.
+
+Checked on a virtual router (everything in order, a failed node, a silent DNS
+server, no WAN, removed rules and routes, a wrong clock, missing rule sets),
+with settings of dozens of DNS servers, rules and rule sets, and with eleven
+configurations whose names, keys and addresses were searched for in the
+report.
+---
+ .../resources/view/homeproxy/status.js        | 206 +++++++++++
+ po/ru/homeproxy.po                            | 279 +++++++++++++++
+ root/etc/homeproxy/scripts/adguard.uc         |   4 +-
+ root/etc/homeproxy/scripts/generate_client.uc |   5 +-
+ root/etc/homeproxy/scripts/report.uc          | 274 +++++++++++++++
+ root/etc/homeproxy/scripts/self_check.uc      | 331 ++++++++++++++++++
+ root/etc/homeproxy/scripts/update_rulesets.uc |   2 +-
+ root/etc/init.d/homeproxy                     |   5 +-
+ root/usr/share/rpcd/ucode/luci.homeproxy      |  26 +-
+ 9 files changed, 1125 insertions(+), 7 deletions(-)
+ create mode 100644 root/etc/homeproxy/scripts/report.uc
+ create mode 100755 root/etc/homeproxy/scripts/self_check.uc
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 5e5d5898..3b707008 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -866,6 +866,209 @@ function getSnapshots() {
+ 	return map_el;
+ }
+ 
++/* Self-check (rpcd self_check, self_check.uc): the findings as they come and
++ * the report, which has other names for the sections and no addresses */
++function getSelfCheck() {
++	const callSelfCheck = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'self_check',
++		params: ['start'],
++		expect: { '': {} }
++	});
++
++	const own = { 'Direct': _('Direct'), 'Main node': _('Main node'), 'Main UDP node': _('Main UDP node'), 'URLTest': _('URLTest'),
++		'default-dns': _('Default DNS (issued by WAN)'), 'system-dns': _('System DNS') };
++	/* what homeproxy says itself is translated, the errors of sing-box are not */
++	const error = (text) => String(text).split(', ').map((p) => {
++		const file = p.match(/^no file (.*)$/), wrong = p.match(/^(.*) is (not a rule set of sing-box)$/),
++			less = p.match(/^(\d+) subnets instead of (\d+)$/);
++		return file ? _('no file %s').format(file[1]) : wrong ? '%s: %s'.format(wrong[1], _(wrong[2])) : less ? _('%d subnets instead of %d').format(+less[1], +less[2]) :
++			(p === 'no space') ? _('no space left') : _(p);
++	}).join(', ');
++	const value = (a, masked) => {
++		if (Array.isArray(a))
++			return a.map((x) => value(x, masked)).join(', ');
++		if (a === null || typeof a !== 'object')
++			return String(a ?? '?');
++		const time = (a.ms == null) ? null : (a.ms < 10) ? _('less than 10 ms') : _('%d ms').format(a.ms);
++		if (a.name != null)
++			return (masked ? a.masked : (own[a.name] || a.name)) + (time ? ' (' + time + ')' : '') + (a.error ? ' (' + error(masked ? a.error.masked : a.error.name) + ')' : '');
++		return time ?? ((a.seconds != null) ? '%t'.format(a.seconds) : (a.bytes != null) ? '%1024.1mB'.format(a.bytes) : '?');
++	};
++
++	const texts = {
++		client: {
++			ok: _('sing-box %s works, time since its start: %s'),
++			bad: _('sing-box does not run.'),
++			info: _('The client is switched off in the settings.')
++		},
++		server: {
++			ok: _('The sing-box server works (%s), time since its start: %s'),
++			bad: _('The sing-box server does not run.')
++		},
++		applied: { bad: _('The last settings are not applied, sing-box works with the ones before. The reason is in the HomeProxy log.') },
++		switched_off: { warn: _('Switched off because of a mistake in them: %s') },
++		rolled_back: { warn: _('The last settings were taken back: DNS did not answer with them.') },
++		errors: {
++			ok: _('No errors in the log of the sing-box client in the last hour.'),
++			info: _('Errors in the log of the sing-box client in the last hour: %d. The most frequent ones:')
++		},
++		wan: {
++			ok: _('WAN is up: there is a default route.'),
++			bad: _('WAN is down: there is no default route.')
++		},
++		rules: {
++			ok: _('The firewall rules and routes are in place.'),
++			bad: _('The traffic of LAN does not get to sing-box, there is no %s. Restart HomeProxy.')
++		},
++		interfaces: { warn: _('There is no such network interface, though it is chosen in the settings: %s') },
++		ipv6: { warn: _('LAN has public IPv6 addresses, but IPv6 support is off in the settings: IPv6 goes past sing-box.') },
++		dns_router: {
++			ok: _('DNS of the router answers: %s'),
++			bad: _('DNS of the router does not answer: devices of LAN open nothing by name.')
++		},
++		dns_client: {
++			ok: _('DNS of sing-box answers: %s'),
++			bad: _('DNS of sing-box does not answer. Look at the DNS servers and their outbounds.')
++		},
++		dns_wan: {
++			ok: _('The DNS servers of WAN answer past sing-box: %s'),
++			bad: _('The DNS servers of WAN do not answer past sing-box: perhaps the provider has a failure.')
++		},
++		dns_servers: {
++			ok: _('All DNS servers of the settings answer: %d'),
++			warn: _('Some of the %d DNS servers of the settings do not answer: %s'),
++			bad: _('None of the %d DNS servers of the settings answers: %s')
++		},
++		direct: {
++			ok: _('The direct connection works: %s'),
++			warn: _('The direct connection does not work: %s')
++		},
++		nodes: {
++			ok: _('Nodes that work: %s'),
++			warn: _('Nodes that do not work: %s'),
++			bad: _('No node works: %s'),
++			info: _('The nodes are not checked: %s')
++		},
++		sets: { ok: _('Rule sets, all in place: %d') },
++		sets_missing: { bad: _('Rule sets that are not used, there is no good file: %s') },
++		sets_download: { warn: _('The last download failed, the copy before it is used: %s') },
++		clock: {
++			ok: _('The clock is right.'),
++			bad: _('The clock is wrong by %s: encrypted connections fail.')
++		},
++		memory: {
++			ok: _('Free memory: %s, sing-box takes %s'),
++			warn: _('Little free memory: %s, sing-box takes %s')
++		},
++		flash: {
++			ok: _('Free flash: %s'),
++			warn: _('Little free flash: %s')
++		},
++		conntrack: { warn: _('The table of connections is nearly full: %d of %d') }
++	};
++	const groups = [
++		[ _('Service'), [ 'client', 'server', 'applied', 'switched_off', 'rolled_back', 'errors' ] ],
++		[ _('Network'), [ 'wan', 'rules', 'interfaces', 'ipv6' ] ],
++		[ _('DNS'), [ 'dns_router', 'dns_client', 'dns_wan', 'dns_servers' ] ],
++		[ _('Nodes'), [ 'direct', 'nodes' ] ],
++		[ _('Rule sets'), [ 'sets', 'sets_missing', 'sets_download' ] ],
++		[ _('Router'), [ 'clock', 'memory', 'flash', 'conntrack' ] ]
++	];
++	/* the text of a finding and the lines below it */
++	const describe = (i, masked) => {
++		const lines = i.args.find((a) => a?.lines)?.lines || [];
++		return [
++			(texts[i.id]?.[i.status] || i.id + ': ' + i.status).format(...i.args.map((a) => (typeof a === 'number') ? a : value(a, masked))),
++			lines.map((l) => (l.count ? '%d × '.format(l.count) : '') + (masked ? l.masked : l.name))
++		];
++	};
++	const in_order = (items) => groups.map(([ title, ids ]) => [ title, items.filter((i) => ids.includes(i.id))
++		.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id)) ]).filter((g) => g[1].length);
++	const marks = { ok: [ '✔', 'green', '[+]' ], info: [ 'ℹ', 'gray', '[i]' ], warn: [ '⚠', '#c60', '[!]' ], bad: [ '✖', 'red', '[x]' ] };
++
++	const result_el = E('div', { 'style': 'margin-top: 8px;' });
++	const show = (res, state) => {
++		const items = (res.items || []).filter((i) => i.id !== 'report');
++		const count = (s) => items.filter((i) => i.status === s).length;
++		const report = (res.items || []).find((i) => i.id === 'report');
++		dom.content(result_el, [
++			E('p', {}, (state === 'running') ? E('em', { 'class': 'spinning' }, [ _('Checking...') ]) :
++				(state === 'broken') ? E('strong', { 'style': 'color: red;' }, [ _('The check has not come to its end.') ]) :
++				E('strong', { 'style': 'color: ' + (count('bad') ? 'red' : count('warn') ? '#c60' : 'green') + ';' }, [
++					(count('bad') || count('warn')) ? _('Problems: %d, warnings: %d').format(count('bad'), count('warn')) : _('No problems found.') ])),
++			E('table', { 'class': 'table', 'style': 'overflow-wrap: anywhere;' }, in_order(items).map(([ title, list ]) => E('tr', { 'class': 'tr' }, [
++				E('td', { 'class': 'td', 'style': 'width: 9em; vertical-align: top;' }, [ E('strong', {}, [ title ]) ]),
++				E('td', { 'class': 'td' }, list.map((i) => {
++					const [ text, lines ] = describe(i, false), mark = marks[i.status] || marks.info;
++					return E('div', {}, [
++						E('span', { 'style': 'color: ' + mark[1] + ';' }, [ mark[0] ]), ' ', text,
++						...lines.map((l) => E('div', { 'style': 'margin-left: 1.5em; font-size: smaller;' }, [ l ]))
++					]);
++				}))
++			]))),
++			report ? render_report(items, report) : ''
++		]);
++	};
++
++	const render_report = (items, report) => {
++		const text = [
++			_('Self-check of HomeProxy, %s').format(new Date(report.time * 1000).toLocaleString()), ...report.router, '',
++			...in_order(items).flatMap(([ title, list ]) => list.flatMap((i) => {
++				const [ line, lines ] = describe(i, true);
++				return [ '%s %s: %s'.format((marks[i.status] || marks.info)[2], title, line), ...lines.map((l) => '    ' + l) ];
++			})), '',
++			'== ' + _('Settings') + ' ==', ...report.settings, '',
++			'== ' + _('Errors in the log of the sing-box client') + ' ==', ...report.errors, '',
++			'== ' + _('Last lines of the HomeProxy log') + ' ==', ...report.log, ''
++		].join('\n');
++		const area = E('textarea', { 'readonly': '', 'wrap': 'off', 'rows': 20, 'style': 'width: 100%; font-family: monospace; font-size: 12px;' }, [ text ]);
++		const button = (title, click) => E('button', { 'class': 'btn cbi-button cbi-button-action', 'style': 'margin-right: 4px;',
++			'click': (ev) => { ev.preventDefault(); click(ev.currentTarget); } }, [ title ]);
++		return E('details', {}, [
++			E('summary', { 'style': 'cursor: pointer;' }, [ _('Report for sending') ]),
++			E('p', {}, _('Without names, passwords, keys, links, domains and addresses, only the names of network interfaces stay. "node 3" is the third node of the settings, "&lt;address 2&gt;" is the same address everywhere. Look it through all the same before you send it.')),
++			E('p', {}, [
++				/* navigator.clipboard needs https, which a router seldom has */
++				button(_('Copy'), (b) => {
++					area.select();
++					b.textContent = document.execCommand('copy') ? _('Copied') : _('Copy');
++				}),
++				button(_('Download'), () => E('a', { 'download': 'homeproxy-self-check.txt',
++					'href': URL.createObjectURL(new Blob([ text ], { type: 'text/plain' })) }).click())
++			]),
++			area
++		]);
++	};
++
++	const run = () => {
++		let polls = 0;
++		const next = (res) => {
++			const done = res.items?.some((i) => i.id === 'report');
++			/* a slow router takes a moment to begin */
++			const going = !done && (res.running || (polls < 5 && !res.items?.length)) && polls < 180;
++			show(res, done ? 'done' : going ? 'running' : 'broken');
++			polls++;
++			return going ? new Promise((resolve) => window.setTimeout(resolve, 1000))
++				.then(() => L.resolveDefault(callSelfCheck(false), { running: true, items: res.items })).then(next) : null;
++		};
++		return L.resolveDefault(callSelfCheck(true), {}).then(() => next({ running: true, items: [] }));
++	};
++
++	return E('div', { 'class': 'cbi-map' }, [
++		E('h3', { 'name': 'content' }, _('Self-check')),
++		E('div', { 'class': 'cbi-section' }, [
++			E('button', {
++				'class': 'btn cbi-button cbi-button-action',
++				'click': ui.createHandlerFn(this, run)
++			}, [ _('Check everything') ]),
++			' ',
++			E('small', {}, _('The service, WAN and the firewall rules, DNS, the nodes, the rule sets and the router itself. It changes nothing and takes up to half a minute.')),
++			result_el
++		])
++	]);
++}
++
+ /* config.node_history: switches of the URLTest and Fallback groups (rpcd
+  * node_history) */
+ function getNodeHistory() {
+@@ -1076,6 +1279,9 @@ return view.extend({
+ 		s = m.section(form.NamedSection, 'config', 'homeproxy');
+ 		s.anonymous = true;
+ 
++		o = s.option(form.DummyValue, '_self_check');
++		o.render = L.bind(getSelfCheck, this);
++
+ 		o = s.option(form.DummyValue, '_dns_check');
+ 		o.render = L.bind(getDnsCheck, this);
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 05ee4028..b04e9d02 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4838,3 +4838,282 @@ msgid ""
+ msgstr ""
+ "У группы Fallback показан узел последнего соединения. Показаны последние 100 "
+ "переключений."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "less than 10 ms"
++msgstr "меньше 10 мс"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%d ms"
++msgstr "%d мс"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "sing-box %s works, time since its start: %s"
++msgstr "sing-box %s работает, с запуска прошло %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The client is switched off in the settings."
++msgstr "Клиент выключен в настройках."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The sing-box server works (%s), time since its start: %s"
++msgstr "Сервер sing-box работает (%s), с запуска прошло %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"The last settings are not applied, sing-box works with the ones before. The "
++"reason is in the HomeProxy log."
++msgstr ""
++"Последние настройки не применены, sing-box работает с прежними. Причина — в "
++"журнале HomeProxy."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Switched off because of a mistake in them: %s"
++msgstr "Отключено из-за ошибки в записи: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The last settings were taken back: DNS did not answer with them."
++msgstr "Последние настройки отменены: с ними не отвечал DNS."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No errors in the log of the sing-box client in the last hour."
++msgstr "За последний час в журнале клиента sing-box нет ошибок."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"Errors in the log of the sing-box client in the last hour: %d. The most "
++"frequent ones:"
++msgstr "Ошибок в журнале клиента sing-box за последний час: %d. Самые частые:"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "WAN is up: there is a default route."
++msgstr "WAN работает: маршрут по умолчанию есть."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "WAN is down: there is no default route."
++msgstr "WAN не работает: нет маршрута по умолчанию."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The firewall rules and routes are in place."
++msgstr "Правила firewall и маршруты на месте."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"The traffic of LAN does not get to sing-box, there is no %s. Restart "
++"HomeProxy."
++msgstr ""
++"Трафик LAN не попадает в sing-box, не хватает: %s. Перезапустите HomeProxy."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"There is no such network interface, though it is chosen in the settings: %s"
++msgstr "В настройках выбран сетевой интерфейс, которого нет: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"LAN has public IPv6 addresses, but IPv6 support is off in the settings: IPv6 "
++"goes past sing-box."
++msgstr ""
++"У LAN есть публичные адреса IPv6, а поддержка IPv6 в настройках выключена: "
++"трафик IPv6 идёт мимо sing-box."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "DNS of the router answers: %s"
++msgstr "DNS роутера отвечает: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "DNS of the router does not answer: devices of LAN open nothing by name."
++msgstr "DNS роутера не отвечает: устройства LAN ничего не открывают по имени."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "DNS of sing-box answers: %s"
++msgstr "DNS sing-box отвечает: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"DNS of sing-box does not answer. Look at the DNS servers and their outbounds."
++msgstr "DNS sing-box не отвечает. Проверьте DNS-серверы и их исходящие узлы."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The DNS servers of WAN answer past sing-box: %s"
++msgstr "DNS-серверы WAN отвечают мимо sing-box: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"The DNS servers of WAN do not answer past sing-box: perhaps the provider has "
++"a failure."
++msgstr ""
++"DNS-серверы WAN не отвечают и мимо sing-box: возможно, сбой у провайдера."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "All DNS servers of the settings answer: %d"
++msgstr "Все DNS-серверы из настроек отвечают: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Some of the %d DNS servers of the settings do not answer: %s"
++msgstr "Из %d DNS-серверов в настройках не отвечают: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "None of the %d DNS servers of the settings answers: %s"
++msgstr "Не отвечает ни один из %d DNS-серверов в настройках: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The direct connection works: %s"
++msgstr "Прямое соединение работает: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The direct connection does not work: %s"
++msgstr "Прямое соединение не работает: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Nodes that work: %s"
++msgstr "Узлы работают: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Nodes that do not work: %s"
++msgstr "Узлы не работают: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No node works: %s"
++msgstr "Не работает ни один узел: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The nodes are not checked: %s"
++msgstr "Узлы не проверены: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Rule sets, all in place: %d"
++msgstr "Наборы правил, все на месте: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Rule sets that are not used, there is no good file: %s"
++msgstr "Наборы правил не используются, нет исправного файла: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The last download failed, the copy before it is used: %s"
++msgstr "Последняя загрузка не удалась, используется прежняя копия: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The clock is right."
++msgstr "Часы идут верно."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The clock is wrong by %s: encrypted connections fail."
++msgstr ""
++"Часы расходятся с верным временем на %s: шифрованные соединения не "
++"устанавливаются."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Free memory: %s, sing-box takes %s"
++msgstr "Свободно памяти: %s, sing-box занимает %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Little free memory: %s, sing-box takes %s"
++msgstr "Мало свободной памяти: %s, sing-box занимает %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Free flash: %s"
++msgstr "Свободно флеш-памяти: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Little free flash: %s"
++msgstr "Мало свободной флеш-памяти: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The table of connections is nearly full: %d of %d"
++msgstr "Таблица соединений почти заполнена: %d из %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Service"
++msgstr "Служба"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Rule sets"
++msgstr "Наборы правил"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Router"
++msgstr "Роутер"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The check has not come to its end."
++msgstr "Проверка не дошла до конца."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Problems: %d, warnings: %d"
++msgstr "Проблем: %d, предупреждений: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No problems found."
++msgstr "Проблем не найдено."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Self-check of HomeProxy, %s"
++msgstr "Самопроверка HomeProxy, %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Settings"
++msgstr "Настройки"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Errors in the log of the sing-box client"
++msgstr "Ошибки в журнале клиента sing-box"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Last lines of the HomeProxy log"
++msgstr "Последние строки журнала HomeProxy"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Report for sending"
++msgstr "Отчёт для отправки"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"Without names, passwords, keys, links, domains and addresses, only the names "
++"of network interfaces stay. \"node 3\" is the third node of the settings, "
++"\"&lt;address 2&gt;\" is the same address everywhere. Look it through all the "
++"same before you send it."
++msgstr ""
++"Без имён, паролей, ключей, ссылок, доменов и адресов, остаются только имена "
++"сетевых интерфейсов. «node 3» — третий узел в настройках, «&lt;address "
++"2&gt;» — везде один и тот же адрес. Перед отправкой всё же просмотрите его."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Copy"
++msgstr "Копировать"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Copied"
++msgstr "Скопировано"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Download"
++msgstr "Скачать"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Self-check"
++msgstr "Самопроверка"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Check everything"
++msgstr "Проверить всё"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"The service, WAN and the firewall rules, DNS, the nodes, the rule sets and "
++"the router itself. It changes nothing and takes up to half a minute."
++msgstr ""
++"Служба, WAN и правила firewall, DNS, узлы, наборы правил и сам роутер. "
++"Ничего не меняет, занимает до полуминуты."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "sing-box does not run."
++msgstr "sing-box не работает."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The sing-box server does not run."
++msgstr "Сервер sing-box не работает."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "no file %s"
++msgstr "нет файла %s"
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index fcbf77da..550a43c6 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -386,7 +386,7 @@ function build(tag, cfgs) {
+ 			let missing = [];
+ 			for (let cfg in cfgs)
+ 				if (cfg.type !== 'inline' && index(sig, file_of(cfg) + ':none\n') >= 0)
+-					push(missing, cfg.label || cfg['.name']);
++					push(missing, `"${cfg.label || cfg['.name']}"`);
+ 			return { ok: true, path: srs, message: trim(message) + (length(missing) ? `, no list yet: ${join(', ', missing)}` : ''),
+ 				changed: false, answers: answers, answers_changed: false };
+ 		}
+@@ -397,7 +397,7 @@ function build(tag, cfgs) {
+ 	for (let cfg in cfgs) {
+ 		const t = adguard_text(cfg);
+ 		if (t == null)
+-			push(missing, cfg.label || cfg['.name']);
++			push(missing, `"${cfg.label || cfg['.name']}"`);
+ 		else
+ 			text += t + ((substr(t, -1) === '\n') ? '' : '\n');
+ 	}
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 840400ed..b6ff6d43 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -462,7 +462,8 @@ function backup_of(section, node) {
+ 		return b;
+ 	if (!backup_warned[section]) {
+ 		backup_warned[section] = true;
+-		foreign_warn(`Backup node "${b}" of ${section}`, 'no such node, left out');
++		foreign_warn(`Backup node "${b}" of ${(section === ucimain) ? 'the main node' : `"${uci.get(uciconfig, section, 'label') || section}"`}`,
++			'no such node, left out');
+ 	}
+ 	return null;
+ }
+@@ -1268,7 +1269,7 @@ if (!isEmpty(main_node)) {
+ 			const addrs = alias_cache[target];
+ 			alias_used[target] = addrs || { a: [], aaaa: [] };
+ 			if (!addrs) {
+-				foreign_warn(`Local DNS record "${rec}"`, `no addresses of ${target} yet, left out until they are known`);
++				foreign_warn(`Local DNS record "${rec}"`, `no addresses of "${target}" yet, left out until they are known`);
+ 				continue;
+ 			}
+ 			put_answer(name, { apex: !wild, sub: wild, rcode: null, a: addrs.a || [], aaaa: addrs.aaaa || [], cname: target }, null);
+diff --git a/root/etc/homeproxy/scripts/report.uc b/root/etc/homeproxy/scripts/report.uc
+new file mode 100644
+index 00000000..68206fde
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/report.uc
+@@ -0,0 +1,274 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Settings and lines of the logs without what must not leave the router
++ * (self_check.uc). Sections and their names become "node 3" or "DNS rule 2",
++ * addresses, domains, links, ports, keys and passwords "<address 1>",
++ * "<domain 4>", "<link>"...: the same one has the same number everywhere.
++ * An option that SHOWN does not have is hidden, so a new one is hidden too
++ * until somebody has thought about it.
++ */
++
++'use strict';
++
++const KINDS = { node: 'node', server: 'server', routing_node: 'routing node', routing_rule: 'routing rule',
++	dns_server: 'DNS server', dns_rule: 'DNS rule', ruleset: 'rule set' };
++
++/* Values that are no section but say what is used */
++const WORDS = [ 'nil', 'same', 'urltest', 'fallback', 'direct-out', 'block-out', 'default-dns', 'system-dns',
++	'block-dns', 'common', 'all', 'any', 'auto' ];
++/* What the messages of homeproxy itself have in quotes besides names */
++const SAID = [ 'Name: value', 'name address', 'name RCODE', 'Disable DNS cache', 'Disable cache expire' ];
++
++const SHOWN = ` enabled type mode action invert network protocol ip_version ip_is_private source_ip_is_private
++	query_type format log_level update_interval bind_interface udp_timeout tcpip_stack endpoint_independent_nat
++	routing_mode proxy_mode ipv6_support routing_port bypass_cn_traffic listen_interfaces lan_proxy_mode
++	restart_guard skip_broken reload_in_place auto_rollback auto_rollback_time node_history snapshots snapshots_keep
++	main_urltest_interval main_urltest_tolerance main_udp_urltest_interval main_udp_urltest_tolerance
++	main_fallback_blacklist_timeout fallback_blacklist_timeout urltest_interval urltest_tolerance
++	urltest_idle_timeout urltest_interrupt_exist_connections
++	default_strategy domain_strategy address_strategy resolve_strategy strategy disable_cache disable_cache_expire
++	dns_disable_cache cache_capacity optimistic_cache optimistic_timeout rewrite_ttl resolve_disable_cache
++	resolve_rewrite_ttl cache_file_store_rdrc cache_file_rdrc_timeout dns_sd_local lan_dns lan_dns_port
++	lan_dns_dnsmasq_port journal journal_size fallback_mode fallback_timeout dns_fallback_mode
++	dns_fallback_timeout dns_fallback_direct predefined_rcode reject_method reject_no_drop
++	rule_set_ip_cidr_match_source rule_set_ip_cidr_accept_empty timeout
++	port_range source_port source_port_range tls_fragment tls_fragment_fallback_delay tls_record_fragment
++	udp_connect udp_disable_domain_unmapping
++	auto_update auto_update_time update_via_proxy filter_nodes allow_insecure packet_encoding
++	transport tls tls_alpn tls_min_version tls_max_version tls_cipher_suites tls_ech tls_insecure tls_reality
++	tls_reality_x25519mlkem768 tls_utls tls_acme tls_self_sign xhttp_mode vless_flow vmess_alterid vmess_encrypt
++	vmess_authenticated_length vmess_global_padding shadowsocks_encrypt_method shadowsocks_plugin
++	shadowtls_version socks_version tcp_fast_open tcp_multi_path udp_fragment udp_over_tcp udp_over_tcp_version
++	multiplex multiplex_protocol multiplex_padding multiplex_max_connections multiplex_min_streams
++	multiplex_max_streams multiplex_brutal multiplex_brutal_up multiplex_brutal_down
++	hysteria_protocol hysteria_hop_interval hysteria_auth_type hysteria_obfs_type hysteria_up_mbps
++	hysteria_down_mbps hysteria_recv_window_conn hysteria_revc_window hysteria_recv_window_client
++	hysteria_max_conn_client hysteria_disable_mtu_discovery hysteria_ignore_client_bandwidth
++	tuic_congestion_control tuic_udp_relay_mode tuic_udp_over_stream tuic_enable_zero_rtt tuic_heartbeat
++	tuic_auth_timeout anytls_idle_session_check_interval anytls_idle_session_timeout anytls_min_idle_session
++	grpc_permit_without_stream http_method http_idle_timeout http_ping_timeout websocket_early_data
++	wireguard_mtu wireguard_persistent_keepalive_interval reuse_addr firewall crontab
++	mixed_port redirect_port tproxy_port dns_port check_port journal_port dns_redirect tun_name tun_mtu table_mark self_mark
++	tproxy_mark tun_mark common_port `;
++const PORTS = [ 'port', 'server_port', 'override_port' ];
++/* Ports everybody uses; another one may tell something about a server */
++const COMMON = [ '53', '80', '123', '443', '853', '5353', '8080', '8443' ];
++
++const TAG = /cfg-[A-Za-z0-9_+]+(-names|-clients)?-(out|dns|rule|in|server)/g;
++
++function as_list(v) {
++	return (type(v) === 'array') ? v : [ v ];
++}
++
++/* The words of SHOWN are separated by spaces, tabs and line breaks */
++const shown_words = {};
++for (let w in split(trim(SHOWN), /[ \t\n]+/))
++	shown_words[w] = true;
++
++export function masker(uci) {
++	let alias = {}, label = {}, quoted = {}, numbered = {}, bare = [], secrets = {}, links = {}, files = {}, count = {}, seen = {};
++	const longest_first = (list) => sort(list, (a, b) => length(b) - length(a));
++
++	uci.foreach('homeproxy', null, (s) => {
++		const kind = KINDS[s['.type']], name = s['.name'];
++		if (kind) {
++			count[kind] = (count[kind] || 0) + 1;
++			alias[name] = `${kind} ${count[kind]}`;
++			label[name] = s.label || name;
++			numbered[alias[name]] = true;
++			/* a rule and its rule set may have the same name: the words before
++			 * it in a message tell which one it is */
++			for (let before in [ '', substr(kind, 1) + ' ', ...((kind === 'rule set') ? [ '[RULESET] ' ] : []) ])
++				quoted[`${before}"${label[name]}"`] = `${before}"${alias[name]}"`;
++			/* outside of quotes only names that are no plain words */
++			if (length(s.label) >= 4 && match(s.label, /[^A-Za-z]/))
++				push(bare, [ s.label, alias[name] ]);
++			if (length(name) >= 4 && match(name, /[^a-z]/))
++				push(bare, [ name, alias[name] ]);
++		} else {
++			alias[name] ??= s['.anonymous'] ? s['.type'] : name;
++			label[name] ??= alias[name];
++		}
++	});
++	sort(bare, (a, b) => length(b[0]) - length(a[0]));
++
++	const is_name = (v) => exists(alias, v) || (v in WORDS);
++	const number = (kind, v) => {
++		seen[kind] ??= {};
++		seen[kind][v] ??= length(seen[kind]) + 1;
++		return `<${kind} ${seen[kind][v]}>`;
++	};
++	const port = (p) => (`${p}` in COMMON) ? p : '<port>';
++
++	/* What is hidden in the settings is looked for in the logs too. Domains
++	 * and addresses are found there by what they look like. */
++	uci.foreach('homeproxy', null, (s) => {
++		for (let o, v in s) {
++			if (substr(o, 0, 1) === '.' || shown_words[o] || o === 'label' || (o in PORTS))
++				continue;
++			for (let x in as_list(v))
++				if (index(x, '://') >= 0)
++					links[x] = true;
++				else if (match(x, /^\/[^\/]+\/./))
++					files[x] = true;
++				else if (length(x) >= 4 && !is_name(x) && !match(x, /^[0-9]{1,5}$/) && !iptoarr(x) &&
++				    !match(x, /^[a-z0-9_-]+(\.[a-z0-9_-]+)*\.[a-z]+$/))
++					secrets[x] = true;
++		}
++	});
++	const hidden = longest_first(keys(secrets)), urls = longest_first(keys(links)), names = longest_first(keys(quoted)),
++	      paths = longest_first(keys(files));
++
++	const address = (a) => (match(a, /^127\./) || (a in [ '0.0.0.0', '::', '::1' ])) ? a : number('address', a);
++	const domain = (d, query) => {
++		const m = match(d, /^(.*[^.])(\.*)$/), name = lc(m?.[1] || d);
++		if (name === 'localhost' || substr(name, 0, 1) === '<')
++			return d;
++		if (match(name, /(^|\.)example\.(com|org|net)$/) || match(name, /^\.?in-addr\.arpa$/) ||
++		    (!query && match(name, /\.(json|uc|nft|srs|log|txt|db|pem|crt|conf)$/)))
++			return d;
++		return number('domain', name) + (m?.[2] || '');
++	};
++
++	/* A word in quotes: what stands for an entry of the settings here, the
++	 * section of one, a word of homeproxy or a field of sing-box, else a name:
++	 * an entry that was deleted has one too */
++	const word = (w, field) => (numbered[w] || shown_words[w] || (w in WORDS) || (w in SAID) ||
++		match(w, /^<(hidden|name|file|(link|address|domain) [0-9]+)>$/) || match(w, field ? /^[a-z0-9_]+$/ : /^[0-9]+(ms|[smhd])?$/)) ?
++		w : (alias[w] || '<name>');
++
++	/* A name without quotes, of a node of the settings or of another one */
++	const node_name = (n) => {
++		const m = match(n, /^(.*[^.])(\.?)$/), name = m?.[1] || n;
++		return (match(name, /^<[a-z]+ [0-9]+>$/) ? name :
++			replace(quoted[`ode "${name}"`] || alias[name] || '<name>', /^ode |"/g, '')) + (m?.[2] || '');
++	};
++
++	/* A file: of those homeproxy makes the name has the section of a rule set
++	 * in it, the others may have any name */
++	const file = (path) => {
++		const m = match(path, /^(\/(etc|var\/run)\/homeproxy\/(ruleset|adguard)\/((remote|adguard|built)\/)*)(.*)$/);
++		if (m) {
++			const n = match(m[6], /^([A-Za-z0-9_]+)(-[0-9a-f]+|-names|-clients)?((\.[A-Za-z0-9]+)*)$/);
++			return (m[6] in [ '', 'remote', 'adguard' ] || match(m[6], /^(cfg-|rule-set-[0-9])/)) ? path :
++				m[1] + (exists(alias, n?.[1] || '') ? replace(alias[n[1]], / /g, '-') + n[3] : '<name>');
++		}
++		return match(path, /^\/(etc\/homeproxy\/(scripts|resources|snapshots)|etc\/init\.d|var\/run|usr\/s?bin|dev|proc|sys)\//) ? path : '<file>';
++	};
++
++	let self;
++	self = {
++		alias: (section) => alias[section] || section,
++		label: (section) => label[section] || section,
++
++		/* The name of a section by its label, kind: "Node", "Rule set"... */
++		by_label: (l, kind) => match(self.text(`${kind} "${l}"`), /"(.*)"/)?.[1] || '<name>',
++
++		/* A tag of sing-box: cfg-<section>[+<section>...]-<out, dns, rule> */
++		tag: (tag, names) => {
++			const m = match(tag, /^cfg-(.+)-(out|dns|rule|in|server)$/);
++			if (!m)
++				return tag;
++			return join(' + ', map(split(replace(m[1], /-(names|clients)$/, ''), '+'),
++				(s) => names ? (label[s] || s) : (alias[s] || '<name>')));
++		},
++
++		/* A line of a log with the names of the settings, for the page */
++		names: (line) => replace(replace(line, /\x1b\[[0-9;]*m/g, ''), TAG, (t) => self.tag(t, true)),
++
++		/* The same without anything of the settings, for the report */
++		text: (line) => {
++			line = replace(line, /\x1b\[[0-9;]*m/g, '');
++			/* where sing-box finds a mistake: the dots of fields and functions
++			 * are no dots of domains, they are back at the end */
++			line = replace(line, /(decode config at [^ ]+: |struct field )([A-Za-z0-9_.[]|\])+/g, (all, m) =>
++				m + replace(substr(all, length(m)), /\./g, '\x01'));
++			line = replace(line, /([a-z]+)\.([A-Z][A-Za-z]+\()/g, (all, a, b) => `${a}\x01${b}`);
++			for (let l in urls)
++				if (index(line, l) >= 0)
++					line = replace(line, l, number('link', l));
++			line = replace(line, /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^ \t"<>]+/g, (l) => number('link', replace(l, /[]:.,;')}\\]+$/, '')));
++			/* the messages of update_subscriptions.uc have no quotes */
++			if (index(line, '[SUBSCRIBE]') >= 0) {
++				line = replace(line, /( node: )(.+)$/, (all, m, n) => m + node_name(n));
++				line = replace(line, /Node (.+) is gone/, (all, n) => `Node ${node_name(n)} is gone`);
++			}
++			for (let p in paths)
++				if (index(line, p) >= 0)
++					line = replace(line, p, file(p));
++			/* a name of a file may have spaces */
++			line = replace(line, /(open|stat|read|no file) (\/[^:,()"'<>]+)/g, (all, m, path) => `${m} ${file(path)}`);
++			line = replace(line, /(\/[^:,()"'<>]+)( is not a rule set)/g, (all, path, m) => file(path) + m);
++			line = replace(line, /(^|[ ("'`=,])(\/[^ :,;()"'`<>]+)/g, (all, m, path) => m + file(path));
++			line = replace(line, TAG, (t) => self.tag(t));
++			line = replace(line, /dns-rule-([A-Za-z0-9_]+)-([0-9]+)/g, (all, s, n) => `${alias[s] || '<name>'} server ${n}`);
++			/* what is wrong in the settings, as it is there */
++			line = replace(line, /(regexp: [^`]*)`.*`/, (all, m) => `${m}\`<hidden>\``);
++			line = replace(line, /left out as wrong: .+$/, (all) => 'left out as wrong: <hidden>' + (match(all, /; links not downloaded yet: [0-9]+/)?.[0] || ''));
++			for (let q in names)
++				if (index(line, q) >= 0)
++					line = replace(line, q, quoted[q]);
++			for (let h in hidden)
++				if (index(line, h) >= 0)
++					line = replace(line, h, '<hidden>');
++			line = replace(line, /(field |option )?"([^"]+)"/g, (all, field, w) => `${field || ''}"${word(w, field)}"`);
++			/* a name with quotes in it */
++			line = replace(line, /"<name>"[^] ":,;)}|][^"]*"<name>"/g, '"<name>"');
++			/* logins that were refused */
++			line = replace(line, /unknown user .+$/, 'unknown user <name>');
++			line = replace(line, /(username|password|[Aa]uthorization)=.*$/, (all, m) => `${m}=<hidden>`);
++			for (let b in bare)
++				if (index(line, b[0]) >= 0)
++					line = replace(line, b[0], b[1]);
++			line = replace(line, /[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/g, '<UUID>');
++			line = replace(line, /([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/g, (m) => number('MAC', lc(m)));
++			line = replace(line, /[0-9A-Fa-f:]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*/g, (m) => {
++				const p = match(m, /^(.*[0-9A-Fa-f:])(:|\.)$/);
++				return iptoarr(m) ? address(lc(m)) : (p && iptoarr(p[1])) ? address(lc(p[1])) + p[2] : m;
++			});
++			line = replace(line, /[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/g, (m) => iptoarr(m) ? address(m) : m);
++			/* the names of DNS queries, connections and certificates: a device of
++			 * LAN has no dot in it */
++			line = replace(line, /([^ <>]+)\. ([0-9]+ )?IN ([A-Z0-9]+)/g, (all, d, ttl, t) => domain(d, true) + `. ${ttl || ''}IN ${t}`);
++			line = replace(line, /lookup (domain |[a-z]+ for )?([^ <>:]+)/g, (all, m, d) => `lookup ${m || ''}${domain(d, true)}`);
++			line = replace(line, /(^|[ (>])([A-Za-z_][A-Za-z0-9_-]*):([0-9]{1,5})([^0-9A-Za-z.:]|$)/g,
++				(all, m, d, p, end) => `${m}${domain(d, true)}:${port(p)}${end}`);
++			line = replace(line, /valid for (.+), not ([^ ]+)/, (all, list, d) =>
++				`valid for ${join(', ', map(split(list, ', '), (n) => domain(n, true)))}, not ${domain(d, true)}`);
++			line = replace(line, /wanted to match ([^ ]+)/, (all, d) => `wanted to match ${domain(d, true)}`);
++			/* ".sh" is a zone too, the name of a script has its path before it */
++			line = replace(line, /\/?([A-Za-z0-9_-]+\.)+[A-Za-z][A-Za-z0-9-]*[A-Za-z0-9]\.?/g, (d) =>
++				match(d, /^\/.*\.sh$/) ? d : (substr(d, 0, 1) === '/') ? '/' + domain(substr(d, 1)) : domain(d));
++			line = replace(line, /([]>]|0\.0\.0\.0):([0-9]{1,5})/g, (all, c, p) => `${c}:${port(p)}`);
++			line = replace(line, /[A-Za-z0-9+=_-]{20,}/g, (k) => (match(k, /[0-9]/) && match(k, /[A-Za-z]/)) ? '<key>' : k);
++			return replace(line, /\x01/g, '.');
++		},
++
++		/* All sections, one a line */
++		settings: () => {
++			let lines = [];
++			uci.foreach('homeproxy', null, (s) => {
++				let opts = [];
++				for (let o, v in s) {
++					if (substr(o, 0, 1) === '.' || o === 'label' || o === '__warning')
++						continue;
++					const list = as_list(v);
++					let text;
++					if (length(filter(list, is_name)) === length(list))
++						text = join(',', map(list, (x) => alias[x] || x));
++					else if (o in PORTS)
++						text = join(',', map(list, port));
++					else if (shown_words[o])
++						text = join(',', list);
++					else
++						text = (type(v) === 'array') ? `<${length(v)} values>` : '<hidden>';
++					push(opts, `${o}=${text}`);
++				}
++				push(lines, `${alias[s['.name']]}: ${join(' ', opts)}`);
++			});
++			return lines;
++		}
++	};
++	return self;
++};
+diff --git a/root/etc/homeproxy/scripts/self_check.uc b/root/etc/homeproxy/scripts/self_check.uc
+new file mode 100755
+index 00000000..cf098f46
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/self_check.uc
+@@ -0,0 +1,331 @@
++#!/usr/bin/ucode
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Self-check, the button of the page "Service Status": goes along the way of
++ * the traffic (the service, WAN and the firewall, DNS, the nodes, the rule
++ * sets, the router) and writes each finding as a line of JSON to
++ * self-check.json as soon as it has it: { id, status, args }. The page has
++ * the texts. A name of the settings is { name, masked }: the page shows the
++ * first, its report the second. The last line, "report", has the router, the
++ * settings and the logs without names, addresses and keys (report.uc).
++ * Nothing is changed; the queries and connections go through the running
++ * sing-box, only the DNS servers are tested one by one with rpcd dns_test.
++ */
++
++'use strict';
++
++import { access, open, readfile, stat } from 'fs';
++import { cursor } from 'uci';
++
++import { adguard_status } from 'adguard';
++import { fetch_running } from 'fetch';
++import { RUN_DIR, shellQuote } from 'homeproxy';
++import { dns_ask, dns_ask_past, run_all, ubus_call, wan_dns } from 'probe';
++import { masker } from 'report';
++import { set_status } from 'ruleset';
++
++const URL = 'https://www.gstatic.com/generate_204', URL_DATE = 'http://www.gstatic.com/generate_204';
++
++const lock = open(RUN_DIR + '/self-check.lock', 'a');
++if (!lock?.lock('xn'))
++	exit(1);
++const out = open(RUN_DIR + '/self-check.json', 'w', 0600);
++
++function found(id, status, ...args) {
++	out.write(sprintf('%J\n', { id: id, status: status, args: args }));
++	out.flush();
++}
++
++const uci = cursor();
++uci.load('homeproxy');
++const mask = masker(uci);
++const get = (section, option) => uci.get('homeproxy', section, option);
++
++function read_json(file) {
++	try {
++		return json(readfile(file) || 'null');
++	} catch (e) {
++		return null;
++	}
++}
++
++const run = (...cmds) => map(run_all(cmds), (text) => trim(text));
++
++/* The last lines of a log, and its new ones from a position on */
++function log_lines(file, size, from) {
++	const len = stat(file)?.size || 0, fd = open(file, 'r');
++	if (!fd)
++		return [];
++	const begin = (from != null && from <= len) ? from : max(0, len - size);
++	fd.seek(begin);
++	const lines = split(fd.read('all') || '', '\n');
++	fd.close();
++	return filter((begin > 0 && from == null) ? slice(lines, 1) : lines, length);
++}
++
++const both = (text) => ({ name: mask.names(text), masked: mask.text(text) });
++const section = (s) => ({ name: mask.label(s), masked: mask.alias(s) });
++/* The outbounds homeproxy itself adds, the page translates them */
++const OWN = { 'direct-out': 'Direct', 'main-out': 'Main node', 'main-udp-out': 'Main UDP node', 'main-urltest-out': 'URLTest' };
++const outbound = (tag) => OWN[tag] ? { name: OWN[tag], masked: OWN[tag] } : { name: mask.names(tag), masked: mask.text(tag) };
++
++const mode = get('config', 'routing_mode') || 'bypass_mainland_china', proxy_mode = get('config', 'proxy_mode') || 'redirect_tproxy';
++const client = ((mode === 'custom') ? get('routing', 'default_outbound') : get('config', 'main_node')) || 'nil';
++const CONF = RUN_DIR + '/sing-box-c.json', LOG = RUN_DIR + '/sing-box-c.log';
++const curl = access('/usr/bin/curl');
++
++/* === the service === */
++
++const instances = ubus_call('service', 'list', { name: 'homeproxy' })?.homeproxy?.instances || {};
++const version = match(run('/usr/bin/sing-box version')[0], /^sing-box version ([^\n]+)(\n.*Tags: ([^\n]+))?/s);
++
++function uptime_of(pid) {
++	const fields = split(match(readfile(`/proc/${pid}/stat`) || '', /^.*\) (.*)$/)?.[1] || '', ' ');
++	return fields[19] ? max(0, int(+split(readfile('/proc/uptime'), ' ')[0] - +fields[19] / 100)) : 0;
++}
++
++/* +0300 2026-01-31 12:00:00 ERROR [id time] text */
++const LINE = /^([+-])([0-9]{2})([0-9]{2}) ([0-9]{4})-([0-9]{2})-([0-9]{2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) (ERROR|FATAL) (\[[^]]*\] )?(.*)$/;
++function line_time(m) {
++	const t = timegm({ year: int(m[4], 10), mon: int(m[5], 10), mday: int(m[6], 10), hour: int(m[7], 10), min: int(m[8], 10), sec: int(m[9], 10) });
++	const zone = int(m[2], 10) * 3600 + int(m[3], 10) * 60;
++	return t - ((m[1] === '-') ? -zone : zone);
++}
++
++function last_error(file) {
++	for (let l in reverse(log_lines(file, 32768))) {
++		const m = match(replace(l, /\x1b\[[0-9;]*m/g, ''), /(ERROR|FATAL|Error)(\[[0-9]+\]|:)? ?(.*)$/);
++		if (m)
++			return both(m[3]);
++	}
++	return null;
++}
++
++function check_instance(id, name, conf) {
++	const i = instances[name];
++	if (i?.running)
++		found(id, 'ok', version?.[1] || '?', { seconds: uptime_of(i.pid) });
++	else {
++		const error = last_error(replace(conf, /json$/, 'log')) || last_error(RUN_DIR + '/homeproxy.log');
++		found(id, 'bad', { lines: error ? [ error ] : [] });
++	}
++	return !!i?.running;
++}
++
++let running = false;
++if (client === 'nil')
++	found('client', 'info');
++else
++	running = check_instance('client', 'sing-box-c', CONF);
++if (get('server', 'enabled') === '1')
++	check_instance('server', 'sing-box-s', RUN_DIR + '/sing-box-s.json');
++
++if (running && stat(RUN_DIR + '/refused'))
++	found('applied', 'bad');
++let off = [];
++for (let f in [ 'c', 's' ])
++	for (let e in read_json(`${RUN_DIR}/switched-off-${f}.json`) || [])
++		push(off, { name: e.label, masked: mask.by_label(e.label, e.kind) });
++if (length(off))
++	found('switched_off', 'warn', off);
++if (stat(RUN_DIR + '/rolled-back.json'))
++	found('rolled_back', 'warn');
++
++/* The errors in the log, the same ones together; addresses and names are not
++ * told apart */
++function errors(lines, since) {
++	let groups = {}, total = 0;
++	for (let l in lines) {
++		const m = match(replace(l, /\x1b\[[0-9;]*m/g, ''), LINE);
++		if (!m || (since && line_time(m) < since))
++			continue;
++		total++;
++		const text = replace(mask.text(m[12]), /(<[A-Za-z]+) [0-9]+>/g, '$1>');
++		groups[text] ??= { count: 0, masked: text };
++		groups[text].count++;
++		/* the page shows the last one of them */
++		groups[text].name = mask.names(m[12]);
++	}
++	return { total: total, list: sort(values(groups), (a, b) => b.count - a.count) };
++}
++const log = log_lines(LOG, 262144);
++if (running) {
++	const last = errors(log, time() - 3600);
++	if (last.total)
++		found('errors', 'info', last.total, { lines: slice(last.list, 0, 5) });
++	else
++		found('errors', 'ok');
++}
++
++/* === WAN and the firewall === */
++
++const table_mark = get('infra', 'table_mark') || '100';
++const net = run('ip route show default', 'ip -6 route show default', 'nft -t list table inet fw4', 'ip rule show', `ip route show table ${shellQuote(table_mark)}`);
++found('wan', (net[0] || net[1]) ? 'ok' : 'bad');
++
++if (running) {
++	/* the chains the firewall rules of the running configuration have */
++	let missing = [], wanted = 0;
++	for (let l in split(readfile(RUN_DIR + '/fw4_post.nft') || '', '\n')) {
++		const m = match(l, /^chain (homeproxy_[a-z0-9_]+)/);
++		if (!m)
++			continue;
++		wanted++;
++		if (index(net[2], `chain ${m[1]} {`) < 0)
++			push(missing, m[1]);
++	}
++	if (!wanted)
++		push(missing, 'fw4_post.nft');
++	const udp = mode === 'custom' || (get('config', 'main_udp_node') || 'nil') !== 'nil';
++	if (match(proxy_mode, /tun/) || (match(proxy_mode, /tproxy/) && udp)) {
++		if (index(net[3], `lookup ${table_mark}`) < 0)
++			push(missing, `ip rule (table ${table_mark})`);
++		if (!length(net[4]))
++			push(missing, `ip route (table ${table_mark})`);
++	}
++	found('rules', length(missing) ? 'bad' : 'ok', missing);
++
++	const gone = filter(uci.get_all('homeproxy', 'control')?.listen_interfaces || [], (i) => !stat(`/sys/class/net/${i}`));
++	if (length(gone))
++		found('interfaces', 'warn', gone);
++
++	if ((get('config', 'ipv6_support') || '0') !== '1')
++		for (let i in ubus_call('network.interface', 'dump')?.interface || [])
++			if (length(filter(i['ipv6-prefix-assignment'] || [], (p) => match(p.address || '', /^[23]/)))) {
++				found('ipv6', 'warn');
++				break;
++			}
++}
++
++/* === DNS === */
++
++const conf = running ? read_json(CONF) : null;
++const inbound = (tag) => filter(conf?.inbounds || [], (i) => i?.tag === tag)[0]?.listen_port;
++const dns = dns_ask([ { server: '127.0.0.1' }, ...(inbound('dns-in') ? [ { server: '127.0.0.1', port: inbound('dns-in') } ] : []) ]);
++const answer = (id, ms) => (ms != null) ? found(id, 'ok', { ms: ms }) : found(id, 'bad');
++answer('dns_router', dns[0]);
++if (inbound('dns-in'))
++	answer('dns_client', dns[1]);
++const wan = wan_dns();
++if (length(wan))
++	answer('dns_wan', sort(filter(dns_ask_past(slice(wan, 0, 3)), (t) => t != null))[0]);
++
++if (running) {
++	const res = ubus_call('luci.homeproxy', 'dns_test', { names: 'example.com' });
++	if (res?.result) {
++		const silent = filter(res.servers, (s) => !s.ok);
++		if (length(silent))
++			found('dns_servers', (length(silent) === length(res.servers)) ? 'bad' : 'warn', length(res.servers),
++				map(silent, (s) => ({ name: s.label, masked: mask.text(s.tag) })));
++		else
++			found('dns_servers', 'ok', length(res.servers));
++	}
++}
++
++/* === the nodes === */
++
++const ways = fetch_running(CONF);
++const proxy = (tag) => `--noproxy '' -x ${shellQuote(`socks5h://${tag}:${tag}@127.0.0.1:${ways.check}`)}`;
++
++if (curl) {
++	const date = match(run(`curl -sI --max-time 6 ${(running && ways.check) ? proxy('direct-out') : ''} ${URL_DATE}`)[0],
++		/\n[Dd]ate: [A-Za-z]+, ([0-9]+) ([A-Za-z]+) ([0-9]+) ([0-9]+):([0-9]+):([0-9]+) GMT/);
++	if (date) {
++		const months = [ 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec' ];
++		let diff = time() - timegm({ year: int(date[3], 10), mon: index(months, date[2]) + 1, mday: int(date[1], 10),
++			hour: int(date[4], 10), min: int(date[5], 10), sec: int(date[6], 10) });
++		diff = max(diff, -diff);
++		found('clock', (diff > 60) ? 'bad' : 'ok', { seconds: diff });
++	}
++}
++
++if (running && !(curl && ways.check))
++	found('nodes', 'info', curl ? 'infra.check_port = 0' : 'curl');
++else if (running) {
++	const tags = map(filter([ ...(conf?.outbounds || []), ...(conf?.endpoints || []) ],
++		(o) => o?.tag && !(o.type in [ 'urltest', 'fallback', 'selector', 'block' ]) && (o.tag in ways.tags)), (o) => o.tag);
++	let good = [], silent = [];
++	for (let n = 0; n < length(tags); n += 20) {
++		const part = slice(tags, n, n + 20), before = stat(LOG)?.size || 0;
++		const res = run(...map(part, (t) => `curl -s -o /dev/null --max-time 8 ${proxy(t)} -w '%{http_code} %{time_total}' ${URL}; echo " $?"`));
++		/* why a connection has failed is in the log of sing-box */
++		let why = {};
++		for (let l in log_lines(LOG, 262144, before)) {
++			const m = match(replace(l, /\x1b\[[0-9;]*m/g, ''), /using outbound\/[^[]+\[([^]]+)\]: (.*)$/);
++			if (m)
++				why[m[1]] = m[2];
++		}
++		for (let i, t in part) {
++			const f = split(res[i], ' '), ms = int(+f[1] * 1000 + 0.5), ok = match(f[0] || '', /^[23]/);
++			const error = both(why[t] || ((f[2] === '28') ? 'timeout' : `curl: ${f[2]}, HTTP ${f[0]}`));
++			if (t === 'direct-out')
++				ok ? found('direct', 'ok', { ms: ms }) : found('direct', 'warn', error);
++			else if (ok)
++				push(good, { ...outbound(t), ms: ms });
++			else
++				push(silent, { ...outbound(t), error: error });
++		}
++	}
++	if (length(good))
++		found('nodes', 'ok', sort(good, (a, b) => a.ms - b.ms));
++	if (length(silent))
++		found('nodes', length(good) ? 'warn' : 'bad', silent);
++}
++
++/* === the rule sets === */
++
++let sets = [];
++uci.foreach('homeproxy', 'ruleset', (cfg) => {
++	if (cfg.enabled === '1')
++		push(sets, cfg);
++});
++if (length(sets)) {
++	const status = { ...set_status(sets), ...adguard_status(sets) };
++	let missing = [], old = [];
++	for (let name, st in status) {
++		const res = st.download?.result;
++		if (st.error || st.left_out)
++			push(missing, { ...section(name), error: both(st.error || res || '-') });
++		else if (res && !(res in [ 'updated', 'unchanged' ]))
++			push(old, { ...section(name), error: both(res) });
++	}
++	if (length(missing))
++		found('sets_missing', 'bad', missing);
++	if (length(old))
++		found('sets_download', 'warn', old);
++	if (!length(missing) && !length(old))
++		found('sets', 'ok', length(sets));
++}
++
++/* === the router === */
++
++const mem = readfile('/proc/meminfo') || '', kb = (name) => int(match(mem, regexp(`${name}: +([0-9]+)`))?.[1] || 0) * 1024;
++let used = 0;
++for (let pid in split(run('pidof sing-box')[0], ' '))
++	used += int(match(readfile(`/proc/${pid}/status`) || '', /VmRSS:[ \t]+([0-9]+)/)?.[1] || 0) * 1024;
++found('memory', (kb('MemAvailable') < max(kb('MemTotal') / 20, 16777216)) ? 'warn' : 'ok', { bytes: kb('MemAvailable') }, { bytes: used });
++
++const disk = split(run('df -k /etc/homeproxy | tail -n 1')[0], /[ \t]+/), free = int(disk[-3] || 0) * 1024;
++found('flash', (free < 4194304) ? 'warn' : 'ok', { bytes: free });
++
++const conns = int(readfile('/proc/sys/net/netfilter/nf_conntrack_count') || 0), conns_max = int(readfile('/proc/sys/net/netfilter/nf_conntrack_max') || 0);
++if (conns_max && conns > conns_max * 0.8)
++	found('conntrack', 'warn', conns, conns_max);
++
++/* === the report === */
++
++const board = ubus_call('system', 'board') || {};
++const all = errors(log);
++out.write(sprintf('%J\n', {
++	id: 'report', time: time(),
++	router: [
++		`${board.release?.description || '?'}, ${board.board_name || '?'}, kernel ${board.kernel || '?'}`,
++		replace(run('apk list -I --manifest luci-app-homeproxy || opkg list-installed luci-app-homeproxy')[0] || 'luci-app-homeproxy ?', / - /, ' '),
++		`sing-box ${version?.[1] || '?'} (${version?.[3] || '?'})`
++	],
++	settings: mask.settings(),
++	errors: map(slice(all.list, 0, 15), (e) => `${e.count} x ${e.masked}`),
++	log: map(slice(log_lines(RUN_DIR + '/homeproxy.log', 65536), -40), (l) => mask.text(l))
++}));
++out.close();
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index 8a63ff71..05d09141 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -215,7 +215,7 @@ function aliases_moved() {
+ 			continue;
+ 		cache ??= adguard_alias_cache();
+ 		cache[target] = res;
+-		log(`local DNS record: ${target} is at ${join(', ', now)} now, homeproxy reloads`);
++		log(`local DNS record: "${target}" is at ${join(', ', now)} now, homeproxy reloads`);
+ 		reload = true;
+ 	}
+ 	if (cache)
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index f7b31eaa..28b1fbfd 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -147,8 +147,11 @@ trial_check() {
+ 
+ 	if ! check_new_config; then
+ 		rm -f "$RUN_DIR/settings.new"
++		# for the self-check: the service goes on with the settings before
++		: > "$RUN_DIR/refused"
+ 		return 1
+ 	fi
++	rm -f "$RUN_DIR/refused"
+ 	[ -z "$other" ] || rm -f "$RUN_DIR/rolled-back.json"
+ 	if [ -n "$pid" ] && wait "$pid"; then
+ 		( umask 077; cat "$RUN_DIR/settings" > "$ROLLBACK.new" )
+@@ -526,7 +529,7 @@ stop_service() {
+ 		"$RUN_DIR/dns-rules.json" "$RUN_DIR/route-rules.json" "$RUN_DIR/lan-dns" \
+ 		"$RUN_DIR/node-history.json" "$RUN_DIR/switched-off-c.json"
+ 	config_is_new "s" || rm -f "$RUN_DIR/sing-box-s.json" "$RUN_DIR/switched-off-s.json"
+-	rm -f "$RUN_DIR/sing-box-c.log" "$RUN_DIR/sing-box-s.log" "$RUN_DIR/applied" \
++	rm -f "$RUN_DIR/sing-box-c.log" "$RUN_DIR/sing-box-s.log" "$RUN_DIR/applied" "$RUN_DIR/refused" \
+ 		"$RUN_DIR/direct_v4.nft" "$RUN_DIR/direct_v6.nft"
+ 
+ 	log "Service stopped."
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index b121974a..f9ad6139 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -7,7 +7,7 @@
+ 
+ 'use strict';
+ 
+-import { access, error, glob, lsdir, lstat, popen, readfile, stat, unlink, writefile } from 'fs';
++import { access, error, glob, lsdir, lstat, open, popen, readfile, stat, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+ import { adguard_find, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
+ import { set_status } from '/etc/homeproxy/scripts/ruleset.uc';
+@@ -1412,6 +1412,30 @@ const methods = {
+ 		}
+ 	},
+ 
++	/* Self-check: { start: true } begins one in the background, then the page
++	 * asks for what self_check.uc has found until it does not run any more */
++	self_check: {
++		args: { start: true },
++		call: function(req) {
++			const file = `${RUN_DIR}/self-check.json`;
++			system(`mkdir -p ${RUN_DIR}`);
++			const lock = open(`${RUN_DIR}/self-check.lock`, 'a');
++			let running = !lock?.lock('xn');
++			lock?.close();
++			if (req.args?.start && !running) {
++				unlink(file);
++				running = system(`ucode -S ${HP_DIR}/scripts/self_check.uc >/dev/null 2>&1 &`) === 0;
++			}
++			let items = [];
++			for (let line in split(readfile(file) || '', '\n'))
++				try {
++					if (length(line))
++						push(items, json(line));
++				} catch (e) { }
++			return { running: running, items: items };
++		}
++	},
++
+ 	singbox_generator: {
+ 		args: { type: 'type', params: 'params' },
+ 		call: function(req) {

@@ -1,0 +1,1478 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 20:45:25 +0000
+Subject: [PATCH] feat(ruleset): start without a missing or not downloaded rule set
+Requires: 018-cache-persist 027-adguard-rule-sets 030-adguard-state-journal-view 031-local-dns-records 034-local-dns-alias 046-node-delay-test 050-journal-buttons-background 052-adguard-state-per-list 055-adguard-less-ram 065-own-rule-set
+
+sing-box downloads a rule set by URL itself, at the start. Without a copy in
+its cache the start fails when one of them cannot be downloaded: there is no
+connection yet, or the link opens only through an outbound that is not up
+yet. A local rule set whose file is not there or is not a rule set makes
+sing-box refuse the whole configuration too.
+
+homeproxy downloads the rule sets now, as it did the lists of AdGuard
+already, and sing-box gets local files: a changed file is taken by sing-box
+without a restart. The copies are in /etc/homeproxy/ruleset/remote (on flash,
+kept over a sysupgrade). A download goes through the outbound of the rule
+set, then by the routing rules, then directly, and only a file that sing-box
+can read replaces the copy; a copy damaged later is deleted and downloaded
+again. A rule set without a good file is left out of its rules with a line in
+the log. A rule left without any rule set stays with its own names and
+addresses, and without those it is skipped. So is an inverted rule with one of
+its rule sets missing: it would match what this rule set excludes (the lists
+of AdGuard are one rule set, of those that are there). After a start without
+some of them the downloads are repeated with growing pauses, and homeproxy
+reloads when the rule sets are there. A link added in the settings is
+downloaded through the running service before the switch, 20 s at most. This
+holds for the rule sets of the mode "bypass_mainland_china" too.
+
+The outbound of a rule set counts for lists of AdGuard as well. The page has
+the state of every rule set with a file: the time and size of the copy, what
+is wrong with it, "Update now".
+
+The code of 018, which kept the rule sets of the cache of sing-box over a
+reboot, is gone, and so is its option infra.cache_persist: there is nothing
+to keep. The file /etc/homeproxy/cache.db is deleted.
+
+Checked on a virtual router (procd, fw4, busybox, two builds of sing-box
+1.14 and 1.13): a start without a connection and with one that comes later, a
+link that answers only through a node or only without it, a wrong file, a
+missing one, a cut and an empty copy, a changed link, a rule set switched on
+and off.
+---
+ Makefile                                      |   1 -
+ .../resources/view/homeproxy/client.js        |  33 ++-
+ po/ru/homeproxy.po                            |  64 ++++++
+ root/etc/homeproxy/scripts/adguard.uc         |  92 +-------
+ root/etc/homeproxy/scripts/fetch.uc           | 193 ++++++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc | 217 ++++++++++++------
+ root/etc/homeproxy/scripts/ruleset.uc         | 152 +++++++++++-
+ root/etc/homeproxy/scripts/update_rulesets.uc | 188 +++++++++------
+ root/etc/init.d/homeproxy                     |  74 +-----
+ .../etc/uci-defaults/luci-homeproxy-migration |   3 +
+ root/usr/share/rpcd/ucode/luci.homeproxy      |   8 +-
+ 11 files changed, 718 insertions(+), 307 deletions(-)
+ create mode 100644 root/etc/homeproxy/scripts/fetch.uc
+
+diff --git a/Makefile b/Makefile
+index cad02e4e..ad76e0d2 100644
+--- a/Makefile
++++ b/Makefile
+@@ -18,7 +18,6 @@ define Package/luci-app-homeproxy/conffiles
+ /etc/config/homeproxy
+ /etc/homeproxy/certs/
+ /etc/homeproxy/ruleset/
+-/etc/homeproxy/cache.db
+ /etc/homeproxy/snapshots/
+ /etc/homeproxy/resources/direct_list.txt
+ /etc/homeproxy/resources/proxy_list.txt
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 6f2c9278..64e76489 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -77,12 +77,16 @@ function adguardMessage(msg) {
+ 			'updated': _('updated'),
+ 			'unchanged': _('unchanged'),
+ 			'download failed': _('download failed'),
+-			'no http(s) URL': _('no http(s) URL')
++			'no http(s) URL': _('no http(s) URL'),
++			'not saved': _('not saved'),
++			'no space': _('no space left'),
++			'not a rule set of sing-box': _('not a rule set of sing-box')
+ 		}[p] || p.replace(/^not a list in the AdGuard filter format/, _('not a list in the AdGuard filter format'));
+ 	}).join(', ');
+ }
+ 
+-/* The column "State" of AdGuard rule sets, with "Update now" for a list by URL */
++/* The column "State" of rule sets with a file and of AdGuard ones, with
++ * "Update now" for one by URL */
+ function renderAdguardState(section_id, states) {
+ 	const st = states[section_id];
+ 	if (!st)
+@@ -104,16 +108,24 @@ function renderAdguardState(section_id, states) {
+ 			lines.push(E('em', {}, [ _('in the rule set of "%s", the numbers are there').format(label(st.first)) ]));
+ 	}
+ 	/* rule sets where this list is built alone */
+-	st.built.forEach((b) => lines.push(adguardMessage(b)));
+-	if (!(st.together && st.together.length) && !st.built.length)
++	(st.built || []).forEach((b) => lines.push(adguardMessage(b)));
++	if (st.file) {
++		/* a file of sing-box itself, without one the rule set is left out */
++		if (st.error)
++			lines.push(red((st.type === 'remote' && !st.file_time) ? _('not downloaded yet, left out of its rules') :
++				(st.error.startsWith('no file') ? _('no such file, left out of its rules') : _('not a rule set of sing-box, left out of its rules'))));
++		else
++			lines.push(((st.type === 'remote') ? _('downloaded %s, %s') : _('file of %s, %s')).format(date(st.file_time), '%1024.1mB'.format(st.size)));
++	} else if (!(st.together && st.together.length) && !st.built.length)
+ 		lines.push(st.left_out ? red(_('left out of its rules: no list yet')) :
+ 			E('em', {}, _('not in a rule of the running configuration')));
+ 
+ 	if (st.type === 'remote') {
+-		lines.push(st.file_time ? _('downloaded %s').format(date(st.file_time)) : red(_('not downloaded yet')));
++		if (!st.file)
++			lines.push(st.file_time ? _('downloaded %s').format(date(st.file_time)) : red(_('not downloaded yet')));
+ 		if (st.download && !['updated', 'unchanged'].includes(st.download.result))
+ 			lines.push(red(_('last try %s: %s').format(date(st.download.time), adguardMessage(st.download.result))));
+-	} else if (st.type === 'local' && !st.file_time) {
++	} else if (st.type === 'local' && !st.file && !st.file_time) {
+ 		lines.push(red(_('no such file')));
+ 	}
+ 
+@@ -1830,7 +1842,7 @@ return view.extend({
+ 		so.textvalue = choiceText;
+ 
+ 		so = ss.option(form.ListValue, 'format', _('Format'),
+-			_('An AdGuard filter list is turned into a binary rule set on the router. Lists of this format that one rule names together are joined, so their exceptions (<code>@@</code>) apply to each other. A list by URL is downloaded through homeproxy, if that fails directly; a changed local file is taken within an hour.'));
++			_('An AdGuard filter list is turned into a binary rule set on the router. Lists of this format that one rule names together are joined, so their exceptions (<code>@@</code>) apply to each other. A changed local file is taken within an hour.'));
+ 		so.value('binary', _('Binary file'));
+ 		so.value('source', _('Source file'));
+ 		so.value('adguard', _('AdGuard filter list'));
+@@ -1919,7 +1931,7 @@ return view.extend({
+ 		so.modalonly = true;
+ 
+ 		so = ss.option(form.ListValue, 'outbound', _('Outbound'),
+-			_('Tag of the outbound to download rule set.'));
++			_('homeproxy downloads the rule set through this outbound; if that fails, by the routing rules, then directly. The last good copy is kept on flash: homeproxy starts without a connection, and without the rule set while there is no copy yet.'));
+ 		so.load = function(section_id) {
+ 			delete this.keylist;
+ 			delete this.vallist;
+@@ -1933,8 +1945,7 @@ return view.extend({
+ 
+ 			return this.super('load', section_id);
+ 		}
+-		so.depends({'type': 'remote', 'format': 'binary'});
+-		so.depends({'type': 'remote', 'format': 'source'});
++		so.depends('type', 'remote');
+ 
+ 		so = ss.option(form.Value, 'update_interval', _('Update interval'),
+ 			_('Update interval of rule set.'));
+@@ -1942,7 +1953,7 @@ return view.extend({
+ 		so.depends('type', 'remote');
+ 
+ 		so = ss.option(form.DummyValue, '_adguard_state', _('State'),
+-			_('Lists in the AdGuard filter format: rules taken, the time of the download. The list by URL is downloaded at once with "Update now".'));
++			_('The file or the list and what is wrong with it. The one by URL is downloaded at once with "Update now".'));
+ 		so.modalonly = false;
+ 		so.textvalue = (section_id) => {
+ 			if (uci.get(data[0], section_id, 'type') !== 'list')
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index f946a6a0..7b730458 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4507,3 +4507,67 @@ msgstr "Очистить фильтр"
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "the last %d are shown"
+ msgstr "показаны последние %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "not saved"
++msgstr "не сохранено"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "no space left"
++msgstr "нет места"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "not a rule set of sing-box"
++msgstr "не набор правил sing-box"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "not downloaded yet, left out of its rules"
++msgstr "ещё не скачан, из правил убран"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "no such file, left out of its rules"
++msgstr "нет файла, набор из правил убран"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "not a rule set of sing-box, left out of its rules"
++msgstr "не набор правил sing-box, из правил убран"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "downloaded %s, %s"
++msgstr "скачан %s, %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "file of %s, %s"
++msgstr "файл от %s, %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"An AdGuard filter list is turned into a binary rule set on the router. Lists "
++"of this format that one rule names together are joined, so their exceptions "
++"(<code>@@</code>) apply to each other. A changed local file is taken within "
++"an hour."
++msgstr ""
++"Список фильтров AdGuard роутер превращает в двоичный набор правил. Списки "
++"этого формата, указанные в одном правиле вместе, объединяются, поэтому их "
++"исключения (<code>@@</code>) действуют друг на друга. Изменённый локальный "
++"файл подхватывается в течение часа."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"homeproxy downloads the rule set through this outbound; if that fails, by "
++"the routing rules, then directly. The last good copy is kept on flash: "
++"homeproxy starts without a connection, and without the rule set while there "
++"is no copy yet."
++msgstr ""
++"homeproxy скачивает набор через этот outbound; если не вышло — по правилам "
++"маршрутизации, затем напрямую. Последняя хорошая копия хранится во "
++"флеш-памяти: homeproxy запускается и без связи, а пока копии нет — без этого "
++"набора."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"The file or the list and what is wrong with it. The one by URL is downloaded "
++"at once with \"Update now\"."
++msgstr ""
++"Файл или список и что с ним не так. Набор по ссылке скачивает сразу кнопка "
++"«Обновить сейчас»."
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index ed39fcbd..80adec61 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -14,7 +14,9 @@
+ 'use strict';
+ 
+ import { md5 } from 'digest';
+-import { access, lsdir, open, popen, readfile, rename, stat, unlink, writefile } from 'fs';
++import { lsdir, open, popen, readfile, rename, stat, unlink, writefile } from 'fs';
++
++import { fetch_name, fetch_state } from 'fetch';
+ 
+ export const ADGUARD_CACHE = '/etc/homeproxy/ruleset/adguard';
+ export const ADGUARD_RUN = '/var/run/homeproxy/adguard';
+@@ -33,7 +35,6 @@ const SING_BOX = '/usr/bin/sing-box';
+ /* Never matches (.invalid is reserved): a rule set without rules is built
+  * with it, so that rules added later work without a restart */
+ const NO_RULES = '||rule-set-has-no-rules.invalid^';
+-const MAX_SIZE = 32 * 1024 * 1024;
+ 
+ function shq(s) {
+ 	return `'${replace(s, "'", "'\\''")}'`;
+@@ -219,12 +220,13 @@ function normalize(text) {
+ 	return [ join('\n', out), ctag, comment, rw, rw_bad ];
+ }
+ 
+-/* A text in this format at all: the converter finds at least one rule */
+-export function adguard_check_text(file) {
++/* What is wrong with a downloaded file (null: nothing): the converter finds
++ * at least one rule in a list of this format, in an error page none */
++export function adguard_check(file) {
+ 	const srs = file + '.check.srs';
+ 	const res = convert(file, srs);
+ 	unlink(srs);
+-	return res;
++	return res[0] ? null : `not a list in the AdGuard filter format (${res[3]})`;
+ };
+ 
+ /* What the texts of cfgs are: the MD5 sums of the files (md5sum of
+@@ -467,80 +469,6 @@ export function adguard_build(tag, cfgs) {
+ 	return res;
+ };
+ 
+-/* As update_interval of sing-box: "1d", "12h", "1h30m", or a number of
+- * seconds; 1 day by default */
+-export function adguard_interval(str) {
+-	str = trim(str || '');
+-	if (match(str, /^[0-9]+$/))
+-		return int(str) || 86400;
+-	if (!match(str, /^([0-9]+[smhd])+$/))
+-		return 86400;
+-
+-	let sec = 0;
+-	for (let m in match(str, /([0-9]+)([smhd])/g))
+-		sec += int(m[1]) * ({ s: 1, m: 60, h: 3600, d: 86400 })[m[2]];
+-	return sec || 86400;
+-};
+-
+-export function adguard_due(cfg, now) {
+-	const st = stat(adguard_cache_path(cfg));
+-	return !st || (now - st.mtime >= adguard_interval(cfg.update_interval));
+-};
+-
+-/* Downloads a remote list into the cache: through homeproxy (its mixed
+- * port, when proxy_port is given and curl is there), then directly. The
+- * file is kept only if the converter finds rules in it, so an error page
+- * does not replace a good list. Returns 'updated', 'unchanged' or an error. */
+-function download(cfg, proxy_port) {
+-	if (!match(cfg.url || '', /^https?:\/\//))
+-		return 'no http(s) URL';
+-
+-	mkdir_p(ADGUARD_CACHE);
+-	const cache = adguard_cache_path(cfg), tmp = cache + '.new';
+-	const curl = !!access('/usr/bin/curl');
+-	let ways = [];
+-	if (curl && proxy_port)
+-		push(ways, `/usr/bin/curl -fsSL --max-time 60 --max-filesize ${MAX_SIZE} --noproxy '' -x socks5h://127.0.0.1:${int(proxy_port)} -o ${shq(tmp)} ${shq(cfg.url)}`);
+-	push(ways, curl ?
+-		`/usr/bin/curl -fsSL --max-time 60 --max-filesize ${MAX_SIZE} -o ${shq(tmp)} ${shq(cfg.url)}` :
+-		`/usr/bin/wget -q -T 30 -O ${shq(tmp)} ${shq(cfg.url)}`);
+-
+-	let got = false;
+-	for (let cmd in ways) {
+-		unlink(tmp);
+-		if (system(`${cmd} >/dev/null 2>&1`) === 0 && stat(tmp)?.size > 0 && stat(tmp).size <= MAX_SIZE) {
+-			got = true;
+-			break;
+-		}
+-	}
+-	if (!got) {
+-		unlink(tmp);
+-		return 'download failed';
+-	}
+-
+-	const check = adguard_check_text(tmp);
+-	if (!check[0]) {
+-		unlink(tmp);
+-		return `not a list in the AdGuard filter format (${check[3]})`;
+-	}
+-	if (readfile(tmp) === readfile(cache)) {
+-		/* the cache file is touched, the interval counts from now */
+-		system(`touch ${shq(cache)}`);
+-		unlink(tmp);
+-		return 'unchanged';
+-	}
+-	rename(tmp, cache);
+-	return 'updated';
+-};
+-
+-/* The result of the last download, for the state in LuCI (in RAM) */
+-export function adguard_download(cfg, proxy_port) {
+-	const res = download(cfg, proxy_port);
+-	mkdir_p(ADGUARD_RUN);
+-	writefile(`${ADGUARD_RUN}/${cfg['.name']}.download`, sprintf('%J\n', { time: time(), result: res }));
+-	return res;
+-};
+-
+ /* Lines of a list that are not comments. The number for a file is kept in
+  * the run directory while the file is the same. */
+ function adguard_lines(cfg) {
+@@ -577,11 +505,7 @@ export function adguard_status(cfgs) {
+ 		const name = cfg['.name'];
+ 		const file = (cfg.type === 'remote') ? adguard_cache_path(cfg) : ((cfg.type === 'local') ? cfg.path : null);
+ 		let st = { type: cfg.type, file_time: file ? stat(file)?.mtime : null, built: [], left_out: false };
+-		try {
+-			st.download = json(readfile(`${ADGUARD_RUN}/${name}.download`) || 'null');
+-		} catch (e) {
+-			st.download = null;
+-		}
++		st.download = (cfg.type === 'remote') ? fetch_state(fetch_name(name, cfg.url)) : null;
+ 		/* the rules of this list: lines that are not comments */
+ 		st.lines = adguard_lines(cfg);
+ 		/* The lists of a DNS rule are built into one rule set: its numbers
+diff --git a/root/etc/homeproxy/scripts/fetch.uc b/root/etc/homeproxy/scripts/fetch.uc
+new file mode 100644
+index 00000000..70555a3c
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/fetch.uc
+@@ -0,0 +1,193 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Downloads of rule sets and lists by URL. homeproxy downloads them itself
++ * and sing-box gets local files: it does not start when a rule set it has to
++ * download is not there, and some can be downloaded only when it runs. A copy
++ * is kept on flash; only a file that has passed its check replaces it.
++ *
++ * Used by adguard.uc, ruleset.uc, generate_client.uc and update_rulesets.uc.
++ */
++
++'use strict';
++
++import { md5 } from 'digest';
++import { access, basename, dirname, lsdir, mkdtemp, popen, readfile, rmdir, stat, unlink, writefile } from 'fs';
++
++const FETCH_RUN = '/var/run/homeproxy/fetch';
++const MAX_SIZE = 32 * 1024 * 1024;
++/* Downloads at a time, and seconds for one of them */
++const PARALLEL = 4, MAX_TIME = 60;
++
++function shq(s) {
++	return `'${replace(s, "'", "'\\''")}'`;
++}
++
++/* The name of the copy of a link: another link has another copy, so the old
++ * list does not pass for the one of a new link */
++export function fetch_name(section, url) {
++	return `${section}-${substr(md5(url || ''), 0, 8)}`;
++};
++
++/* The last download of a link since the reboot: { time, result } */
++export function fetch_state(name) {
++	try {
++		return json(readfile(`${FETCH_RUN}/${name}.state`) || 'null');
++	} catch (e) {
++		return null;
++	}
++};
++
++/* As update_interval of sing-box: "1d", "12h", "1h30m", or a number of
++ * seconds; 1 day by default */
++export function fetch_interval(str) {
++	str = trim(str || '');
++	if (match(str, /^[0-9]+$/))
++		return int(str) || 86400;
++	if (!match(str, /^([0-9]+[smhd])+$/))
++		return 86400;
++
++	let sec = 0;
++	for (let m in match(str, /([0-9]+)([smhd])/g))
++		sec += int(m[1]) * ({ s: 1, m: 60, h: 3600, d: 86400 })[m[2]];
++	return sec || 86400;
++};
++
++/* The time of a copy is the one of its last good download. A time in the
++ * future is from before the clock was set. An empty copy is none. */
++export function fetch_due(job, now) {
++	const st = stat(job.path), age = now - (st?.mtime || 0);
++	return !st?.size || age >= job.interval || age < -86400;
++};
++
++/* The ways through a running sing-box, from its configuration: the inbound
++ * "mixed-in", where the routing rules choose the outbound, and "check-in",
++ * where the name of the user is the tag of the outbound */
++export function fetch_running(file) {
++	let conf = null;
++	try {
++		conf = json(readfile(file) || 'null');
++	} catch (e) {
++		conf = null;
++	}
++	const inbound = (tag) => filter(conf?.inbounds || [], (i) => i?.tag === tag)[0];
++	return {
++		mixed: inbound('mixed-in')?.listen_port,
++		check: inbound('check-in')?.listen_port,
++		tags: map(inbound('check-in')?.users || [], (u) => u.username)
++	};
++};
++
++/* The proxies for a link, in this order: the outbound of the settings (a
++ * routing node, node is the one it has, or a tag of sing-box), the routing
++ * rules, directly, none (null). Without a proxy the connections of the router
++ * itself go through the routing rules too, as long as sing-box runs. */
++export function fetch_ways(running, outbound, node) {
++	const through = (tag) => (tag in running.tags) ? `socks5h://${tag}:${tag}@127.0.0.1:${running.check}` : null;
++	const tag = outbound ? filter([ outbound, `cfg-${outbound}-out`, `cfg-${node}-out` ], through)[0] : null;
++	return [
++		...uniq(filter([
++			tag ? through(tag) : null,
++			running.mixed ? `socks5h://127.0.0.1:${running.mixed}` : null,
++			through('direct-out')
++		], length)),
++		null
++	];
++};
++
++function command(url, file, way, seconds) {
++	if (!access('/usr/bin/curl'))
++		return `exec /usr/bin/wget -q -T ${min(seconds, 30)} -O ${shq(file)} ${shq(url)} >/dev/null 2>&1`;
++	return `exec /usr/bin/curl -fgsSL --connect-timeout 10 --max-time ${seconds} --max-filesize ${MAX_SIZE} ` +
++		(way ? `--noproxy '' -x ${shq(way)} ` : '') + `-o ${shq(file)} ${shq(url)} >/dev/null 2>&1`;
++}
++
++/* A file that is another one than the copy takes its place in one step. Its
++ * data is on flash before that: with the power lost in between a file system
++ * may have the new name with a part of the data. */
++function install(file, path, suffix) {
++	const next = `${path}.${suffix}`;
++	if (system(`mkdir -p ${shq(dirname(path))} && cp ${shq(file)} ${shq(next)} 2>/dev/null && ` +
++	           `{ fsync ${shq(next)} 2>/dev/null || sync; } && mv -f ${shq(next)} ${shq(path)}`) === 0)
++		return 'updated';
++	unlink(next);
++	return 'not saved, no space';
++}
++
++/* Downloads links: jobs are { name, url, path, ways, check }, check(file)
++ * returns what is wrong with a file or null. When a way brings no good file,
++ * the next one is tried. until: the time to end at. Returns { <name>:
++ * "updated", "unchanged" or an error }. */
++export function fetch_all(jobs, until) {
++	const curl = !!access('/usr/bin/curl');
++	let res = {}, left = [];
++	const done = (job, result) => {
++		res[job.name] = result;
++		writefile(`${FETCH_RUN}/${job.name}.state`, sprintf('%J\n', { time: time(), result: result }));
++	};
++
++	if (!length(jobs))
++		return res;
++	system(`mkdir -p ${FETCH_RUN}`);
++	const dir = mkdtemp(FETCH_RUN + '/XXXXXX');
++	if (!dir)
++		return res;
++
++	for (let job in jobs)
++		if (match(job.url || '', /^https?:\/\//))
++			/* only curl takes a proxy */
++			push(left, { job: job, ways: curl ? job.ways : [ null ], error: null });
++		else
++			done(job, 'no http(s) URL');
++
++	while (length(left)) {
++		let next = [];
++		for (let i = 0; i < length(left); i += PARALLEL) {
++			const seconds = until ? min(until - time(), MAX_TIME) : MAX_TIME;
++			/* no time left: the ones not tried to the end have no result */
++			if (seconds < 1)
++				break;
++			let run = [];
++			for (let n, l in slice(left, i, i + PARALLEL)) {
++				const file = `${dir}/${n}`;
++				push(run, { l: l, file: file, fd: popen(command(l.job.url, file, l.ways[0], seconds)) });
++			}
++			for (let r in run) {
++				const l = r.l, job = l.job, got = r.fd?.close() === 0, size = stat(r.file)?.size || 0;
++				let result = null;
++				if (got && size > 0 && size <= MAX_SIZE) {
++					if (system(`cmp -s ${shq(r.file)} ${shq(job.path)}`) === 0) {
++						system(`touch ${shq(job.path)}`);
++						result = 'unchanged';
++					} else {
++						const wrong = job.check(r.file);
++						/* says more than a failure of the next way */
++						l.error ??= wrong;
++						if (!wrong)
++							result = install(r.file, job.path, basename(dir));
++					}
++				}
++				unlink(r.file);
++				if (result)
++					done(job, result);
++				else if (length(l.ways) > 1)
++					push(next, { ...l, ways: slice(l.ways, 1) });
++				else
++					done(job, l.error || 'download failed');
++			}
++		}
++		left = next;
++	}
++	rmdir(dir);
++	return res;
++};
++
++/* Copies no link of the settings has are deleted after a day: till then the
++ * settings may be put back. So is a file install() has not renamed. */
++export function fetch_prune(dir, names, now) {
++	for (let f in (lsdir(dir) || [])) {
++		const st = stat(`${dir}/${f}`), name = match(f, /^([^.]+)\.[a-z]+$/)?.[1];
++		if (st?.type === 'file' && now - st.mtime > 86400 && !(name in names))
++			unlink(`${dir}/${f}`);
++	}
++};
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index c346a599..e84c6e26 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -7,7 +7,7 @@
+ 
+ 'use strict';
+ 
+-import { popen, readfile, unlink, writefile } from 'fs';
++import { popen, readfile, stat, unlink, writefile } from 'fs';
+ import { isnan } from 'math';
+ import { connect } from 'ubus';
+ import { cursor } from 'uci';
+@@ -20,7 +20,8 @@ import {
+ 	adguard_is, adguard_build, adguard_add_answer, adguard_host_name, adguard_alias_cache, adguard_persist_prune,
+ 	ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
+-import { list_build } from 'ruleset';
++import { fetch_all, fetch_running, fetch_state } from 'fetch';
++import { drop_damaged, list_build, remote_sets, ruleset_links, set_file } from 'ruleset';
+ import { core_supports } from 'singbox';
+ 
+ const ubus = connect();
+@@ -566,26 +567,69 @@ function own_list(section, user, dns_rule) {
+ 			foreign_warn(replace(what, /^r/, 'R'), own_lists[tag].message);
+ 	}
+ 
++	/* null: it is missing, '': it has nothing for this rule */
+ 	const list = own_lists[tag];
+-	if (!list.ok)
++	if (!list.ok) {
+ 		foreign_warn(user, `${what} is not built (${list.message}), left out`);
+-	else if (kind === 'names' && !list.names)
++		return null;
++	}
++	if (kind === 'names' && !list.names) {
+ 		foreign_warn(user, `${what} has only addresses, a DNS rule needs names, left out`);
+-	else
+-		return tag;
+-	return null;
++		return '';
++	}
++	return tag;
+ }
+ 
+-/* A rule set that is off or gone while a rule still names it made sing-box
+- * refuse the whole configuration ("rule-set not found"). It is left out of
+- * the rule, and the log says so; a rule with none of its rule sets left is
+- * skipped by the caller, it would match far more than meant otherwise. */
+-function get_ruleset(cfg, user, dns_rule) {
+-	if (isEmpty(cfg))
++/* The file of a rule set for sing-box, null when there is none (yet): then
++ * it is left out as one that is off. update_rulesets.uc reloads homeproxy
++ * when it is there. */
++let set_files = {};
++function ruleset_file(cfg) {
++	const name = cfg['.name'];
++	if (!(name in set_files)) {
++		set_files[name] = set_file(cfg);
++		if (set_files[name].error)
++			foreign_warn(`Rule set "${cfg.label || name}"`, `${set_files[name].error}, left out of its rules`);
++	}
++	return set_files[name].error ? null : set_files[name];
++}
++
++function rule_user(kind, cfg) {
++	return `${kind} "${cfg.label || cfg['.name']}"`;
++}
++
++/* What is left of a rule without some of its rule sets must not match far more
++ * than meant. Returns why the rule is skipped, null when it stays. rule: a
++ * section of the settings or a rule of sing-box; left: the rule sets it still
++ * has; missing: one of the others is not off, it only cannot be used now. */
++function skip_reason(rule, left, missing, dns_rule) {
++	const yes = (o) => rule[o] in [ true, '1' ];
++	/* it would match just what the missing one has */
++	if (missing && yes('invert'))
++		return 'it is inverted and one of its rule sets is missing, the rule is skipped';
++	if (length(left))
++		return null;
++	/* For sing-box one of the names, addresses and rule sets of a rule is
++	 * enough: with some of its own the rule means the same, for less. Not when
++	 * it compares its rule sets with the client. */
++	const own = [ 'domain', 'domain_suffix', 'domain_keyword', 'domain_regex', ...(dns_rule ? [] : [ 'ip_cidr', 'ip_is_private' ]) ];
++	if (!yes('invert') && !yes('rule_set_ip_cidr_match_source') &&
++	    length(filter(own, (o) => !isEmpty(rule[o]) && rule[o] !== '0')))
+ 		return null;
++	return 'none of its rule sets can be used, the rule is skipped';
++}
+ 
+-	let rules = [], adguard = [];
+-	for (let i in cfg) {
++/* The rule sets of a rule: null when it has none, false when the rule has to
++ * be skipped. A rule set that is off or gone while a rule still names it made
++ * sing-box refuse the whole configuration ("rule-set not found"). It is left
++ * out of the rule, and the log says so. */
++function get_ruleset(cfg, kind) {
++	if (isEmpty(cfg.rule_set))
++		return null;
++
++	const user = rule_user(kind, cfg), dns_rule = (kind === 'DNS rule') ? cfg : null;
++	let rules = [], adguard = [], missing = false;
++	for (let i in cfg.rule_set) {
+ 		if (!isEmpty(i) && (uci.get(uciconfig, i) !== uciruleset || uci.get(uciconfig, i, 'enabled') !== '1')) {
+ 			foreign_warn(user, `rule set "${i}" is off or gone and is left out`);
+ 			continue;
+@@ -599,6 +643,12 @@ function get_ruleset(cfg, user, dns_rule) {
+ 			const tag = own_list(i, user, dns_rule);
+ 			if (tag)
+ 				push(rules, tag);
++			else if (tag === null)
++				missing = true;
++			continue;
++		}
++		if (!isEmpty(i) && !ruleset_file(uci.get_all(uciconfig, i))) {
++			missing = true;
+ 			continue;
+ 		}
+ 		push(rules, isEmpty(i) ? null : 'cfg-' + i + '-rule');
+@@ -607,12 +657,19 @@ function get_ruleset(cfg, user, dns_rule) {
+ 		const tag = adguard_tag(adguard, user);
+ 		if (tag)
+ 			push(rules, tag);
++		else
++			missing = true;
+ 	}
+-	return rules;
+-}
+ 
+-function rule_user(kind, cfg) {
+-	return `${kind} "${cfg.label || cfg['.name']}"`;
++	const skipped = skip_reason(cfg, rules, missing, dns_rule);
++	if (skipped) {
++		foreign_warn(user, skipped);
++		return false;
++	}
++	if (length(rules))
++		return rules;
++	foreign_warn(user, 'none of its rule sets can be used, only its own names and addresses are left');
++	return null;
+ }
+ 
+ /* sing-box refuses a rule with the action route-options and no option set */
+@@ -625,12 +682,6 @@ function options_left_none(rule, options, kind, cfg) {
+ 	return true;
+ }
+ 
+-function ruleset_left_none(rules, kind, cfg) {
+-	if (rules === null || length(rules))
+-		return false;
+-	foreign_warn(rule_user(kind, cfg), 'none of its rule sets can be used, the rule is skipped');
+-	return true;
+-}
+ /* Config helper end */
+ 
+ /* Delay test of nodes (rpcd node_test): HP_NODE_TEST names the file for a
+@@ -673,6 +724,18 @@ if (node_test) {
+ 	exit(0);
+ }
+ 
++/* Within a reload or restart the service still runs: rule sets and lists by
++ * URL without a copy are downloaded through it now, in 20 s at most, not
++ * again when that has just failed. The others come after the start. */
++if (stat(RUN_DIR + '/running')) {
++	const now = time(), missing = filter(ruleset_links(uci, fetch_running(RUN_DIR + '/running/sing-box-c.json')),
++		(j) => !stat(j.path) && now - (fetch_state(j.name)?.time || 0) > 600);
++	const res = fetch_all(missing, now + 20);
++	for (let j in missing)
++		if (res[j.name])
++			warn(`${getTime()} [RULESET] "${uci.get(uciconfig, j.section, 'label') || j.section}": ${res[j.name]}\n`);
++}
++
+ const config = {};
+ 
+ /* Log */
+@@ -967,6 +1030,10 @@ if (dns_optimistic === '1') {
+ 	}
+ }
+ 
++/* The rule sets of bypass_mainland_china */
++const china_sets = isEmpty(main_node) ? {} : remote_sets(uci),
++      china_set = (name) => ruleset_file(china_sets[name]);
++
+ if (!isEmpty(main_node)) {
+ 	/* Main DNS */
+ 	push(config.dns.servers, {
+@@ -1013,13 +1080,16 @@ if (!isEmpty(main_node)) {
+ 				server: 'main-dns'
+ 			});
+ 
+-		push(config.dns.rules, {
+-			rule_set: 'geosite-cn',
+-			action: 'route',
+-			server: 'china-dns',
+-			strategy: modern_dns_cache ? null : 'prefer_ipv6'
+-		});
+-		if (modern_dns_cache) {
++		if (china_set('geosite-cn'))
++			push(config.dns.rules, {
++				rule_set: 'geosite-cn',
++				action: 'route',
++				server: 'china-dns',
++				strategy: modern_dns_cache ? null : 'prefer_ipv6'
++			});
++		if (!china_set('geosite-noncn') || !china_set('geoip-cn')) {
++			/* not downloaded yet */
++		} else if (modern_dns_cache) {
+ 			/* ask china-dns, answer with it if the address is in geoip-cn */
+ 			push(config.dns.rules, {
+ 				rule_set: 'geosite-noncn',
+@@ -1103,8 +1173,8 @@ if (!isEmpty(main_node)) {
+ 		if (cfg.enabled !== '1')
+ 			return;
+ 
+-		const rule_set = get_ruleset(cfg.rule_set, rule_user('DNS rule', cfg), cfg);
+-		if (ruleset_left_none(rule_set, 'DNS rule', cfg))
++		const rule_set = get_ruleset(cfg, 'DNS rule');
++		if (rule_set === false)
+ 			return;
+ 		for (let t in (rule_set || []))
+ 			if (t in adguard_tags)
+@@ -1773,28 +1843,10 @@ if (!isEmpty(main_node)) {
+ 			]
+ 		});
+ 
+-	if (routing_mode === 'bypass_mainland_china') {
+-		push(config.route.rule_set, {
+-			type: 'remote',
+-			tag: 'geoip-cn',
+-			format: 'binary',
+-			url: 'https://fastly.jsdelivr.net/gh/1715173329/IPCIDR-CHINA@rule-set/cn.srs',
+-			download_detour: 'main-out'
+-		});
+-		push(config.route.rule_set, {
+-			type: 'remote',
+-			tag: 'geosite-cn',
+-			format: 'binary',
+-			url: 'https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-geolocation-cn.srs',
+-			download_detour: 'main-out'
+-		});
+-		push(config.route.rule_set, {
+-			type: 'remote',
+-			tag: 'geosite-noncn',
+-			format: 'binary',
+-			url: 'https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-geolocation-!cn.srs',
+-			download_detour: 'main-out'
+-		});
++	for (let name in china_sets) {
++		const file = china_set(name);
++		if (file)
++			push(config.route.rule_set, { type: 'local', tag: name, format: file.format, path: file.path });
+ 	}
+ 
+ 	if (isEmpty(config.route.rule_set))
+@@ -1815,8 +1867,8 @@ if (!isEmpty(main_node)) {
+ 		if (cfg.enabled !== '1')
+ 			return null;
+ 
+-		const rule_set = get_ruleset(cfg.rule_set, rule_user('Routing rule', cfg));
+-		if (ruleset_left_none(rule_set, 'Routing rule', cfg))
++		const rule_set = get_ruleset(cfg, 'Routing rule');
++		if (rule_set === false)
+ 			return null;
+ 
+ 		/* The form has a method for reject and a DNS server, strategy, cache,
+@@ -1880,15 +1932,14 @@ if (!isEmpty(main_node)) {
+ 		if (cfg.enabled !== '1' || cfg.type === 'list' || adguard_is(cfg))
+ 			return null;
+ 
+-		push(config.route.rule_set, {
+-			type: cfg.type,
+-			tag: 'cfg-' + cfg['.name'] + '-rule',
+-			format: cfg.format,
+-			path: cfg.path,
+-			url: cfg.url,
+-			download_detour: get_outbound(cfg.outbound),
+-			update_interval: cfg.update_interval
+-		});
++		const file = ruleset_file(cfg);
++		if (file)
++			push(config.route.rule_set, {
++				type: 'local',
++				tag: 'cfg-' + cfg['.name'] + '-rule',
++				format: file.format,
++				path: file.path
++			});
+ 	});
+ 	for (let tag in filter(keys(own_lists), (t) => own_lists[t].ok))
+ 		push(config.route.rule_set, {
+@@ -2266,23 +2317,41 @@ if (!dns_pool && !length(dns_rule_backup_messages)) {
+ 		warn(`${getTime()} [DAEMON] Backup DNS servers of ${m}\n`);
+ }
+ 
+-/* For update_rulesets.uc and the init script: the AdGuard rule sets of
+- * this configuration, and whether one of them is downloaded by URL */
++/* sing-box refuses the whole configuration when it cannot read a rule set. A
++ * copy of one by URL may be damaged (the power was lost while it was written)
++ * or of a version this sing-box does not know: such copies are deleted, and
++ * the configuration is made once more, without them. update_rulesets.uc
++ * downloads them again. */
++if (length(filter(keys(remote_sets(uci)), (s) => set_files[s]?.path)) &&
++    sprintf('%.J\n', removeBlankAttrs(config)) !== checked_text && sing_box_check() !== null) {
++	const damaged = drop_damaged(uci);
++	for (let s, wrong in damaged)
++		foreign_warn(`Rule set "${uci.get(uciconfig, s, 'label') || s}"`, `its copy cannot be used and is deleted (${wrong})`);
++	if (length(damaged))
++		exit(system(`ucode -S ${HP_DIR}/scripts/generate_client.uc`));
++}
++
++/* For update_rulesets.uc and the init script: the AdGuard rule sets of this
++ * configuration, the sections with links it uses, and the rule sets left out
++ * because of their files */
+ {
+-	let built = {}, remote = false;
++	let built = {}, links = keys(remote_sets(uci));
+ 	for (let tag, ag in adguard_tags)
+ 		built[tag] = ag.sections;
+ 	/* their answers are DNS rules: a change of them needs a reload */
+ 	for (let tag, sections in { ...built, ...adguard_failed })
+ 		for (let s in sections)
+-			if (uci.get(uciconfig, s, 'type') === 'remote')
+-				remote = true;
++			if (uci.get(uciconfig, s, 'type') === 'remote' && !(s in links))
++				push(links, s);
++	const left_out = filter(keys(set_files), (s) => set_files[s].error);
+ 	system('mkdir -p ' + RUN_DIR + '/adguard');
+ 	writefile(ADGUARD_MANIFEST, sprintf('%.J\n', {
+-		active: length(built) + length(adguard_failed) > 0,
+-		remote: remote,
++		active: length(built) + length(adguard_failed) + length(links) + length(left_out) > 0,
++		remote: length(links) + length(left_out) > 0,
+ 		built: built,
+ 		failed: adguard_failed,
++		links: links,
++		left_out: left_out,
+ 		dns_tags: keys(dns_adguard_tags),
+ 		aliases: length(alias_used) > 0
+ 	}));
+diff --git a/root/etc/homeproxy/scripts/ruleset.uc b/root/etc/homeproxy/scripts/ruleset.uc
+index 41577f4b..df079a5c 100644
+--- a/root/etc/homeproxy/scripts/ruleset.uc
++++ b/root/etc/homeproxy/scripts/ruleset.uc
+@@ -6,15 +6,31 @@
+  * into a binary rule set (.srs). It is in RAM: made again after a reboot and
+  * when the list has changed.
+  *
+- * Used by generate_client.uc.
++ * Files: rule sets of the types "local" and "remote". sing-box refuses the
++ * whole configuration when the file of one is not there or not a rule set, so
++ * it gets only good ones. Those by URL are downloaded here (fetch.uc).
++ *
++ * Used by generate_client.uc, update_rulesets.uc and the rpcd plugin.
+  */
+ 
+ 'use strict';
+ 
+-import { popen, readfile, rename, stat, unlink, writefile } from 'fs';
++import { open, popen, readfile, rename, stat, unlink, writefile } from 'fs';
++
++import { adguard_cache_path, adguard_check, adguard_is } from 'adguard';
++import { fetch_interval, fetch_name, fetch_state, fetch_ways } from 'fetch';
+ 
+ const LIST_RUN = '/var/run/homeproxy/ruleset';
+ const SING_BOX = '/usr/bin/sing-box';
++/* Copies of the rule sets by URL, on flash (kept over a sysupgrade) */
++export const REMOTE_DIR = '/etc/homeproxy/ruleset/remote';
++
++/* The rule sets of the routing mode bypass_mainland_china */
++const CHINA_SETS = {
++	'geoip-cn': 'https://fastly.jsdelivr.net/gh/1715173329/IPCIDR-CHINA@rule-set/cn.srs',
++	'geosite-cn': 'https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-geolocation-cn.srs',
++	'geosite-noncn': 'https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-geolocation-!cn.srs'
++};
+ 
+ function values(v) {
+ 	return uniq(filter(map((type(v) === 'array') ? v : [ v ], (i) => trim(i ?? '')), length));
+@@ -31,6 +47,7 @@ function is_address(v) {
+ 	return bytes != null && (m[3] == null || int(m[3]) <= bytes * 8);
+ }
+ 
++const NO_ANSWER = 'sing-box does not work';
+ /* sing-box rule-set <args>: null, or the error */
+ function rule_set(args) {
+ 	const fd = popen(`${SING_BOX} rule-set ${args} 2>&1`);
+@@ -39,7 +56,7 @@ function rule_set(args) {
+ 		return null;
+ 
+ 	const lines = filter(split(replace(out || '', /\x1b\[[0-9;]*m/g, ''), '\n'), (l) => length(trim(l)));
+-	return replace(trim(lines[-1] || 'sing-box does not work'), /^FATAL\[[0-9]+\] */, '');
++	return replace(trim(lines[-1] || NO_ANSWER), /^FATAL\[[0-9]+\] */, '');
+ }
+ 
+ /* Builds "<section>.srs", for a DNS rule "<section>-<kind>.srs": of the kind
+@@ -101,3 +118,132 @@ export function list_build(cfg, kind) {
+ 		message: length(wrong) ? `left out as wrong: ${join(', ', wrong)}` : null
+ 	};
+ };
++
++/* The enabled rule sets by URL of the settings: { <name>: section } */
++export function remote_sets(uci) {
++	const mode = uci.get('homeproxy', 'config', 'routing_mode') || 'bypass_mainland_china';
++	let res = {};
++	if (mode === 'custom')
++		uci.foreach('homeproxy', 'ruleset', (cfg) => {
++			if (cfg.enabled === '1' && cfg.type === 'remote' && !adguard_is(cfg))
++				res[cfg['.name']] = cfg;
++		});
++	else if (mode === 'bypass_mainland_china')
++		for (let name, url in CHINA_SETS)
++			res[name] = { '.name': name, type: 'remote', format: 'binary', url: url, outbound: 'main-out' };
++	return res;
++};
++
++function set_path(cfg) {
++	return (cfg.type === 'remote') ?
++		`${REMOTE_DIR}/${fetch_name(cfg['.name'], cfg.url)}.${(cfg.format === 'source') ? 'json' : 'srs'}` : cfg.path;
++}
++
++/* What is left of a text after the comments it begins with: sing-box takes
++ * JSON with them */
++function skip_comments(text) {
++	for (;;) {
++		text = ltrim(text);
++		const end = (substr(text, 0, 2) === '/*') ? '*/' :
++			(substr(text, 0, 2) === '//' || substr(text, 0, 1) === '#') ? '\n' : null;
++		if (!end)
++			return text;
++		text = split(substr(text, (end === '\n') ? 1 : 2), end, 2)[1] ?? '';
++	}
++}
++
++/* "binary" or "source", null when it is neither */
++function file_format(path) {
++	const fd = open(path, 'r'), head = fd?.read(65536) || '';
++	fd?.close();
++	return (substr(head, 0, 3) === 'SRS') ? 'binary' : (substr(skip_comments(head), 0, 1) === '{') ? 'source' : null;
++}
++
++/* The file of a rule set of the type "local" or "remote" for sing-box:
++ * { path, format }, or { error }. The format is the one the file has. A copy
++ * that is no rule set goes: it is downloaded again. */
++export function set_file(cfg) {
++	if (!(cfg?.type in [ 'local', 'remote' ]))
++		return { error: `unknown type ${cfg?.type}` };
++	const path = set_path(cfg);
++	if (!path || stat(path)?.type !== 'file')
++		return { error: (cfg.type === 'remote') ? 'not downloaded yet' : `no file ${path || ''}` };
++	const format = file_format(path);
++	if (!format && cfg.type === 'remote')
++		unlink(path);
++	return format ? { path: path, format: format } : { error: `${path} is not a rule set of sing-box` };
++};
++
++/* The file of a rule set as it is now, a text that changes with it. null: it
++ * has none sing-box could use. */
++export function set_sign(cfg) {
++	const path = set_file(cfg).path, st = path ? stat(path) : null;
++	return st ? `${path} ${st.mtime} ${st.size}` : null;
++};
++
++/* What is wrong with a downloaded file (null: nothing). sing-box loads it:
++ * also a file cut short, of a newer version or with a wrong regular
++ * expression is found. */
++function set_check(file) {
++	const format = file_format(file);
++	return format ? rule_set(`match -f ${format} ${file} example.com`) : 'not a rule set of sing-box';
++}
++
++/* Deletes the copies of rule sets by URL this sing-box cannot read (damaged,
++ * or of a version it does not know), they are downloaded again. Returns
++ * { <name>: what is wrong with it }. */
++export function drop_damaged(uci) {
++	let res = {};
++	/* the copies are not to blame when sing-box does not start at all */
++	if (system(`${SING_BOX} version >/dev/null 2>&1`) !== 0)
++		return res;
++	for (let name, cfg in remote_sets(uci)) {
++		const path = set_path(cfg), wrong = (stat(path)?.type === 'file') ? set_check(path) : null;
++		if (wrong && wrong !== NO_ANSWER && unlink(path))
++			res[name] = wrong;
++	}
++	return res;
++};
++
++/* The links of the settings as jobs of fetch_all(), with the section and the
++ * interval of each. running: see fetch_running(). */
++export function ruleset_links(uci, running) {
++	let jobs = [];
++	const add = (cfg, url, path, check) => push(jobs, {
++		section: cfg['.name'],
++		name: fetch_name(cfg['.name'], url),
++		url: url,
++		path: path,
++		check: check,
++		interval: fetch_interval(cfg.update_interval),
++		ways: fetch_ways(running, cfg.outbound, uci.get('homeproxy', cfg.outbound || '', 'node'))
++	});
++
++	for (let name, cfg in remote_sets(uci))
++		add(cfg, cfg.url, set_path(cfg), set_check);
++	if (uci.get('homeproxy', 'config', 'routing_mode') === 'custom')
++		uci.foreach('homeproxy', 'ruleset', (cfg) => {
++			if (cfg.enabled === '1' && cfg.type === 'remote' && adguard_is(cfg))
++				add(cfg, cfg.url, adguard_cache_path(cfg), adguard_check);
++		});
++	return jobs;
++};
++
++/* The state of the rule sets with a file, for LuCI */
++export function set_status(cfgs) {
++	let res = {};
++	for (let cfg in cfgs) {
++		if (cfg.enabled !== '1' || adguard_is(cfg) || !(cfg.type in [ 'local', 'remote' ]))
++			continue;
++		const file = set_file(cfg), st = file.path ? stat(file.path) : null;
++		res[cfg['.name']] = {
++			type: cfg.type,
++			file: true,
++			error: file.error,
++			file_time: st?.mtime,
++			size: st?.size,
++			download: (cfg.type === 'remote') ? fetch_state(fetch_name(cfg['.name'], cfg.url)) : null
++		};
++	}
++	return res;
++};
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index 3b6d3ac8..033f0164 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -2,18 +2,22 @@
+ /*
+  * SPDX-License-Identifier: GPL-2.0-only
+  *
+- * Rule sets in the AdGuard filter format (see adguard.uc):
+- * - without an argument (cron, and once after the start): downloads the
+- *   lists by URL whose update interval has passed, then rebuilds the rule
+- *   sets of the running configuration whose text changed (sing-box reloads
+- *   them by itself);
++ * Rule sets with files (ruleset.uc) and in the AdGuard filter format
++ * (adguard.uc):
++ * - without an argument (cron): downloads the rule sets and lists by URL
++ *   whose update interval has passed, then rebuilds the AdGuard rule sets of
++ *   the running configuration whose text changed. sing-box takes a changed
++ *   file by itself;
++ * - "start" (the init script, after a start): the same after 30 s. When
++ *   something is left out of the running configuration, after 5 s and then
++ *   again and again for 40 minutes, with growing pauses, until it is there;
+  * - "local": only rebuilds (after a rule was added from the DNS journal);
+  * - "force <section>": downloads that list now (the button in LuCI), then
+  *   rebuilds;
+  * - "prune" (the init script, after a start): deletes the built rule sets
+  *   the running configuration does not have.
+- * A rule set left out at the start (its list was not downloaded yet) that
+- * can be built now makes homeproxy reload, so the configuration gets it.
++ * A rule set left out at the start (no file, not downloaded yet) that can be
++ * used now makes homeproxy reload, so the configuration gets it.
+  * Local DNS records naming another name: without an argument, its addresses
+  * are asked from sing-box; when none of those in use is among them (the
+  * name moved), the new ones are kept and homeproxy reloads.
+@@ -26,9 +30,11 @@ import { cursor } from 'uci';
+ 
+ import { getTime, RUN_DIR } from 'homeproxy';
+ import {
+-	adguard_is, adguard_build, adguard_due, adguard_download, adguard_lookup, adguard_alias_cache, adguard_alias_save,
+-	adguard_run_prune, ADGUARD_MANIFEST, ALIAS_RUN
++	adguard_is, adguard_build, adguard_lookup, adguard_alias_cache, adguard_alias_save, adguard_run_prune,
++	ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
++import { fetch_all, fetch_due, fetch_name, fetch_prune, fetch_running, fetch_state } from 'fetch';
++import { remote_sets, ruleset_links, set_sign, REMOTE_DIR } from 'ruleset';
+ 
+ const mode = ARGV[0] || 'update', only = ARGV[1];
+ const lock = RUN_DIR + '/adguard.lock', pending = RUN_DIR + '/adguard.pending';
+@@ -48,27 +54,6 @@ if (mode === 'prune') {
+ 	exit(0);
+ }
+ 
+-/* One run at a time; a lock older than 10 minutes is from a run that died.
+- * The others do not wait for it (a rule added from the DNS journal, a list
+- * added while another one is downloaded): they leave adguard.pending, and
+- * the run with the lock goes over the lists once more, with the settings as
+- * they are then. "force" waits. */
+-const lst = stat(lock);
+-if (lst && time() - lst.mtime > 600)
+-	rmdir(lock);
+-let locked = mkdir(lock);
+-if (!locked && mode !== 'force') {
+-	writefile(pending, '');
+-	/* the other run may have ended meanwhile */
+-	locked = mkdir(lock);
+-}
+-for (let i = 0; !locked && i < 60 && mode === 'force'; i++) {
+-	system('sleep 1');
+-	locked = mkdir(lock);
+-}
+-if (!locked)
+-	exit(0);
+-
+ /* The settings and the rule sets of the running configuration as they are
+  * now: a reload may come while the lists are downloaded */
+ let uci, manifest;
+@@ -83,28 +68,43 @@ function refresh() {
+ }
+ const label = (s) => `"${uci.get('homeproxy', s, 'label') || s}"`;
+ 
+-/* Only the lists the running configuration uses are downloaded */
+-function download_one() {
+-	const cfg = uci.get_all('homeproxy', only || '');
+-	if (cfg?.['.type'] === 'ruleset' && cfg.enabled === '1' && cfg.type === 'remote' && adguard_is(cfg))
+-		log(`${label(only)}: ${adguard_download(cfg, uci.get('homeproxy', 'infra', 'mixed_port') || '5330')}`);
++/* Only what the running configuration uses is downloaded, or the one list
++ * asked for */
++function download(section) {
++	const now = time(), jobs = filter(ruleset_links(uci, fetch_running(RUN_DIR + '/sing-box-c.json')),
++		(j) => section ? j.section === section : (j.section in (manifest.links || []) && fetch_due(j, now)));
++	/* a list that cannot be downloaded for days is one line in the log */
++	const before = map(jobs, (j) => fetch_state(j.name)?.result), res = fetch_all(jobs);
++	for (let i, j in jobs)
++		if (res[j.name] && (section || (res[j.name] !== 'unchanged' && (res[j.name] === 'updated' || res[j.name] !== before[i]))))
++			log(`${label(j.section)}: ${res[j.name]}`);
+ }
+ 
+-function download_due() {
+-	const now = time(), port = uci.get('homeproxy', 'infra', 'mixed_port') || '5330';
+-	let done = {};
+-	for (let tag, sections in { ...(manifest.built || {}), ...(manifest.failed || {}) })
+-		for (let s in sections) {
+-			const cfg = uci.get_all('homeproxy', s);
+-			if (done[s] || !cfg || cfg['.type'] !== 'ruleset' || cfg.enabled !== '1' ||
+-			    cfg.type !== 'remote' || !adguard_is(cfg) || !adguard_due(cfg, now))
+-				continue;
+-
+-			done[s] = true;
+-			const res = adguard_download(cfg, port);
+-			if (res !== 'unchanged')
+-				log(`${label(s)}: ${res}`);
+-		}
++/* The rule sets left out because of their files: one can be used now. When it
++ * is left out after that reload too, the same file brings no other one. */
++function files_there() {
++	const remote = remote_sets(uci), file = RUN_DIR + '/adguard/reloaded.json';
++	let reload = false, before = null, now = {};
++	try {
++		before = json(readfile(file) || 'null');
++	} catch (e) {
++		before = null;
++	}
++	for (let s in (manifest.left_out || [])) {
++		const cfg = remote[s] || uci.get_all('homeproxy', s), sign = (cfg && cfg.enabled !== '0') ? set_sign(cfg) : null;
++		if (!sign)
++			continue;
++		now[s] = sign;
++		if (before?.[s] === sign)
++			continue;
++		log(`${label(s)}: can be used now, homeproxy reloads`);
++		reload = true;
++	}
++	if (length(now))
++		writefile(file, sprintf('%J\n', now));
++	else
++		unlink(file);
++	return reload;
+ }
+ 
+ /* A rule set whose rule sets are gone or changed type waits for the reload
+@@ -175,21 +175,75 @@ function aliases_moved() {
+ 	return reload;
+ }
+ 
+-/* Again while the others left adguard.pending. A reload builds the rule
+- * sets too: it runs while the lock is held. */
+-for (let first = true; first || (stat(pending) && mkdir(lock)); first = false) {
+-	unlink(pending);
+-	refresh();
+-	if (first && mode === 'force')
+-		download_one();
+-	else if (!first || mode === 'update')
+-		download_due();
+-
+-	refresh();
+-	let reload = build_all();
+-	if (first && mode === 'update' && manifest.aliases && aliases_moved())
+-		reload = true;
+-	if (reload)
+-		system('/etc/init.d/homeproxy reload bg >/dev/null 2>&1');
+-	rmdir(lock);
++/* One run at a time; a lock older than 30 minutes is from a run that died.
++ * The others do not wait for it (a rule added from the DNS journal, a list
++ * added while another one is downloaded): they leave adguard.pending, and
++ * the run with the lock goes over the lists once more, with the settings as
++ * they are then. "force" waits. */
++function run(mode) {
++	const lst = stat(lock);
++	if (lst && time() - lst.mtime > 1800)
++		rmdir(lock);
++	let locked = mkdir(lock);
++	if (!locked && mode !== 'force') {
++		writefile(pending, '');
++		/* the other run may have ended meanwhile */
++		locked = mkdir(lock);
++	}
++	for (let i = 0; !locked && i < 60 && mode === 'force'; i++) {
++		system('sleep 1');
++		locked = mkdir(lock);
++	}
++
++	/* Again while the others left adguard.pending. A reload builds the rule
++	 * sets too: it runs while the lock is held. */
++	for (let first = true; first ? locked : (stat(pending) && mkdir(lock)); first = false) {
++		unlink(pending);
++		refresh();
++		if (first && mode === 'force')
++			download(only || ' ');
++		else if (!first || mode === 'update')
++			download();
++
++		refresh();
++		let reload = build_all();
++		if (files_there())
++			reload = true;
++		if (first && mode === 'update' && manifest.aliases && aliases_moved())
++			reload = true;
++		if (reload)
++			system('/etc/init.d/homeproxy reload bg >/dev/null 2>&1');
++		rmdir(lock);
++	}
++}
++
++if (mode === 'start') {
++	const running = () => {
++		const st = stat(RUN_DIR + '/sing-box-c.json') ? stat(ADGUARD_MANIFEST) : null;
++		return st ? `${st.mtime} ${st.size}` : null;
++	};
++	const incomplete = () => {
++		refresh();
++		return length(manifest.left_out) || length(manifest.failed);
++	};
++	const started = running();
++	for (let pause in incomplete() ? [ 5, 10, 20, 30, 60, 120, 300, 600, 1200 ] : [ 30 ]) {
++		system(`sleep ${pause}`);
++		/* stopped, or started again: that start has its own run */
++		if (!started || running() !== started)
++			break;
++		run('update');
++		if (!incomplete())
++			break;
++	}
++} else {
++	run(mode);
++	if (mode === 'update') {
++		let names = [];
++		refresh();
++		uci.foreach('homeproxy', 'ruleset', (cfg) => push(names, fetch_name(cfg['.name'], cfg.url)));
++		for (let name, cfg in remote_sets(uci))
++			push(names, fetch_name(name, cfg.url));
++		fetch_prune(REMOTE_DIR, names, time());
++	}
+ }
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index d33391eb..bc9ae160 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -112,18 +112,16 @@ start_service() {
+ 			/etc/init.d/cron restart
+ 		fi
+ 
+-		# Rule sets in the AdGuard filter format (generate_client.uc builds
+-		# them): update_rulesets.uc downloads the lists by URL and rebuilds
+-		# the rule sets whose text changed; hourly, and once after the start.
++		# Rule sets and lists by URL: update_rulesets.uc downloads them and
++		# rebuilds the AdGuard rule sets whose text changed; hourly, and after
++		# the start, sooner when something is left out of the configuration.
+ 		# The same for local DNS records naming another name: their addresses.
+ 		if grep -qsE '"(active|aliases)": true' "$RUN_DIR/adguard/manifest.json"; then
+ 			sed -i "/#${CONF}_rulesets/d" "/etc/crontabs/root" 2>"/dev/null"
+ 			echo -e "17 * * * * ucode -S $HP_DIR/scripts/update_rulesets.uc #${CONF}_rulesets" >> "/etc/crontabs/root"
+ 			/etc/init.d/cron restart
+ 			if grep -qsE '"(remote|aliases)": true' "$RUN_DIR/adguard/manifest.json"; then
+-				# not for a service stopped meanwhile
+-				( sleep 30; [ ! -e "$RUN_DIR/sing-box-c.json" ] || ucode -S "$HP_DIR/scripts/update_rulesets.uc" ) \
+-					1000>&- >"/dev/null" 2>&1 &
++				ucode -S "$HP_DIR/scripts/update_rulesets.uc" start 1000>&- >"/dev/null" 2>&1 &
+ 			fi
+ 		fi
+ 
+@@ -222,7 +220,12 @@ start_service() {
+ 			procd_add_jail "sing-box-c" log procfs
+ 			procd_add_jail_mount "$RUN_DIR/sing-box-c.json"
+ 			procd_add_jail_mount_rw "$RUN_DIR/sing-box-c.log"
+-			[ "$routing_mode" != "bypass_mainland_china" ] || procd_add_jail_mount_rw "$RUN_DIR/cache.db"
++			if [ "$routing_mode" = "bypass_mainland_china" ]; then
++				procd_add_jail_mount_rw "$RUN_DIR/cache.db"
++				# Its rule sets: the directory, a file is replaced by another one
++				mkdir -p "$HP_DIR/ruleset/remote"
++				procd_add_jail_mount "$HP_DIR/ruleset/remote/"
++			fi
+ 			procd_add_jail_mount "$HP_DIR/certs/"
+ 			procd_add_jail_mount "/etc/ssl/"
+ 			procd_add_jail_mount "/etc/localtime"
+@@ -304,8 +307,6 @@ start_service() {
+ 		procd_close_instance
+ 	fi
+ 
+-	[ "$outbound_node" = "nil" ] || cache_restore "$routing_mode"
+-
+ 	case "$routing_mode" in
+ 	"bypass_mainland_china")
+ 		# Prepare cache db
+@@ -456,61 +457,6 @@ service_stopped() {
+ 	# TUN
+ 	ip link set "$tun_name" down 2>"/dev/null"
+ 	ip tuntap del mode tun name "$tun_name" 2>"/dev/null"
+-
+-	cache_save
+-}
+-
+-# cache.db (rule sets, DNS cache, selected outbounds) lives in RAM. A remote
+-# rule set that is not in it is downloaded when sing-box starts, and when one
+-# download fails sing-box does not start at all: after a reboot or a sysupgrade
+-# without a working download path (no WAN yet, the list server or the node
+-# unreachable) the router is left without the proxy. With remote rule sets
+-# the database is kept in $CACHE_PERSIST: written after sing-box has stopped
+-# (reload, restart, shutdown; not on every update, flash is spared), put back
+-# when there is none in RAM. sing-box resets a database it cannot read, and a
+-# stale one only means the rule sets are refreshed after the start.
+-# infra.cache_persist=0 turns it off; without remote rule sets nothing is kept.
+-CACHE_PERSIST="$HP_DIR/cache.db"
+-
+-cache_restore() {
+-	local persist
+-	config_get_bool persist "infra" "cache_persist" "1"
+-	rm -f "$RUN_DIR/cache.persist"
+-	# Only these two modes have a cache_file (generate_client.uc)
+-	case "$1" in
+-	"bypass_mainland_china"|"custom") ;;
+-	*) persist="0" ;;
+-	esac
+-	if [ "$persist" = "0" ] || ! grep -q '"type": "remote"' "$RUN_DIR/sing-box-c.json" 2>"/dev/null"; then
+-		rm -f "$CACHE_PERSIST"
+-		return 0
+-	fi
+-
+-	: > "$RUN_DIR/cache.persist"
+-	if [ ! -s "$RUN_DIR/cache.db" ] && [ -s "$CACHE_PERSIST" ]; then
+-		cp -p "$CACHE_PERSIST" "$RUN_DIR/cache.db" && \
+-			log "Restored the cache of rule sets saved $(date -r "$CACHE_PERSIST" "+%Y-%m-%d %H:%M")."
+-	fi
+-}
+-
+-cache_save() {
+-	[ -e "$RUN_DIR/cache.persist" ] && [ -s "$RUN_DIR/cache.db" ] || return 0
+-
+-	# sing-box closes the database when it is stopped; wait for that
+-	local i=0
+-	while [ "$i" -lt 10 ] && pgrep -f "$RUN_DIR/sing-box-c.json" >"/dev/null" 2>&1; do
+-		sleep 1
+-		i=$((i + 1))
+-	done
+-
+-	cmp -s "$RUN_DIR/cache.db" "$CACHE_PERSIST" && return 0
+-	if cp "$RUN_DIR/cache.db" "$CACHE_PERSIST.tmp" 2>"/dev/null" && \
+-	   mv -f "$CACHE_PERSIST.tmp" "$CACHE_PERSIST"; then
+-		:
+-	else
+-		rm -f "$CACHE_PERSIST.tmp"
+-		log "Error: failed to save the cache of rule sets to $CACHE_PERSIST."
+-	fi
+ }
+ 
+ # A reload or restart first stops the service: the firewall rules go and the
+diff --git a/root/etc/uci-defaults/luci-homeproxy-migration b/root/etc/uci-defaults/luci-homeproxy-migration
+index a2082d0c..be8b3509 100644
+--- a/root/etc/uci-defaults/luci-homeproxy-migration
++++ b/root/etc/uci-defaults/luci-homeproxy-migration
+@@ -2,4 +2,7 @@
+ 
+ ucode "/etc/homeproxy/scripts/migrate_config.uc"
+ 
++# rule sets by URL are files in /etc/homeproxy/ruleset/remote/ now
++rm -f "/etc/homeproxy/cache.db"
++
+ exit 0
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 7d7a3715..b9c2614d 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -10,6 +10,7 @@
+ import { access, error, lsdir, lstat, popen, readfile, stat, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+ import { adguard_find, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
++import { set_status } from '/etc/homeproxy/scripts/ruleset.uc';
+ 
+ /* Kanged from ucode/luci */
+ function shellquote(s) {
+@@ -1311,8 +1312,9 @@ const methods = {
+ 		}
+ 	},
+ 
+-	/* State of the AdGuard rule sets, and the button "Update now": the
+-	 * download runs in the background, LuCI asks for the state again */
++	/* State of the rule sets with files and of the AdGuard ones, and the
++	 * button "Update now": the download runs in the background, LuCI asks for
++	 * the state again */
+ 	adguard_status: {
+ 		call: function() {
+ 			const uci = cursor();
+@@ -1321,7 +1323,7 @@ const methods = {
+ 			uci.foreach('homeproxy', 'ruleset', (s) => {
+ 				push(cfgs, s);
+ 			});
+-			return { sections: adguard_status(cfgs) };
++			return { sections: { ...set_status(cfgs), ...adguard_status(cfgs) } };
+ 		}
+ 	},
+ 

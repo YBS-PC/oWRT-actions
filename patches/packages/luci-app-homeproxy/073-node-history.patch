@@ -1,0 +1,591 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 21:53:10 +0000
+Subject: [PATCH] feat(status): history of node switches
+Requires: 028-dns-journal 043-route-check 044-config-snapshots 054-restart-once 069-reload-in-place
+
+Which node a URLTest or Fallback group has used, since when and why it left
+the one before is nowhere to be seen: sing-box writes no line about it.
+
+A new option config.node_history, off by default: "History of node switches".
+A small process reads the choice of the groups and the lines about them from
+the Clash API of sing-box (its own controller on 127.0.0.1 when none is set)
+and writes each switch: the time, the group, from which node to which, and the
+reason (the node did not answer, with the error; another one is faster, with
+both delays; the first node of a Fallback group works again; sing-box started
+anew). A backup node (047) is a Fallback group too. No node is tested for it.
+
+The status page has the groups with the node of the moment and the number of
+switches in 24 hours, and the last 100 switches. The last 500 are kept in RAM.
+
+Checked on a virtual router with URLTest and Fallback groups, a node that
+fails and comes back, a restart with a failed node, reloads in place, the
+option switched off, sing-box 1.14 and 1.13: a switch is there within 3 to
+6 seconds.
+---
+ .../resources/view/homeproxy/client.js        |   3 +
+ .../resources/view/homeproxy/status.js        |  73 +++++++
+ po/ru/homeproxy.po                            |  85 ++++++++
+ root/etc/homeproxy/scripts/generate_client.uc |  31 ++-
+ root/etc/homeproxy/scripts/node_history.uc    | 184 ++++++++++++++++++
+ root/etc/init.d/homeproxy                     |  16 +-
+ root/usr/share/rpcd/ucode/luci.homeproxy      |  38 +++-
+ 7 files changed, 420 insertions(+), 10 deletions(-)
+ create mode 100755 root/etc/homeproxy/scripts/node_history.uc
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 1c3afd36..3065a328 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -615,6 +615,9 @@ return view.extend({
+ 		o.placeholder = '60';
+ 		o.depends('auto_rollback', '1');
+ 
++		o = s.taboption('routing', form.Flag, 'node_history', _('History of node switches'),
++			_('Keep when a URLTest or Fallback group (a backup node too) went over to another node, and why: the last 500 switches, in RAM, on the page "Service Status". No extra tests of the nodes: the choice and the errors come from sing-box through its Clash API (on 127.0.0.1 when it is not set).'));
++
+ 		/* Custom routing settings start */
+ 		/* Routing settings start */
+ 		o = s.taboption('routing', form.SectionValue, '_routing', form.NamedSection, 'routing', 'homeproxy');
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 5a5a9c23..5e5d5898 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -866,6 +866,76 @@ function getSnapshots() {
+ 	return map_el;
+ }
+ 
++/* config.node_history: switches of the URLTest and Fallback groups (rpcd
++ * node_history) */
++function getNodeHistory() {
++	if (uci.get('homeproxy', 'config', 'node_history') !== '1')
++		return E([]);
++
++	const callHistory = rpc.declare({ object: 'luci.homeproxy', method: 'node_history', expect: { '': {} } });
++	const callClean = rpc.declare({ object: 'luci.homeproxy', method: 'log_clean', params: ['type'], expect: { '': {} } });
++
++	const names = { 'Direct': _('Direct'), 'Main node': _('Main node'), 'Main UDP node': _('Main UDP node'), 'URLTest': _('URLTest') };
++	const name = (n) => names[n] || n || '?';
++	const when = (t) => t ? new Date(t * 1000).toLocaleString() : '?';
++	const reason = (e) => {
++		switch (e.why) {
++		case 'failed':
++			return [ _('%s does not answer').format(name(e.from)), ...(e.error ? [ ': ', E('em', {}, [ e.error ]) ] : []) ];
++		case 'none':
++			return [ _('no node answers'), ...(e.error ? [ ': ', E('em', {}, [ e.error ]) ] : []) ];
++		case 'faster':
++			return [ _('faster: %d ms instead of %d ms').format(e.to_ms, e.from_ms) ];
++		case 'back':
++			return [ _('%s works again').format(name(e.to)) ];
++		case 'start':
++			return [ _('sing-box started anew') ];
++		default:
++			return [ _('unknown') ];
++		}
++	};
++	const td = (c) => E('td', { 'class': 'td' }, [].concat(c));
++	const row = (titles) => E('tr', { 'class': 'tr table-titles' }, titles.map((t) => E('th', { 'class': 'th' }, [ t ])));
++	const empty = (cols, text) => E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': cols }, E('em', {}, [ text ])));
++	const now_el = E('table', { 'class': 'table' }), list_el = E('table', { 'class': 'table', 'style': 'overflow-wrap: anywhere;' });
++	let shown = null;
++
++	poll.add(() => L.resolveDefault(callHistory(), {}).then((res) => {
++		const text = JSON.stringify(res);
++		if (text === shown)
++			return;
++		shown = text;
++		dom.content(now_el, [
++			row([ _('Group'), _('Now'), _('Since'), _('Switches in 24 hours') ]),
++			...((res.groups || []).length ? res.groups.map((g) => E('tr', { 'class': 'tr' }, [
++				td(name(g.name)), td(g.now ? name(g.now) : '…'), td(g.since ? when(g.since) : ''), td(String(g.day || 0))
++			])) : [ empty(4, _('No groups in the running configuration.')) ])
++		]);
++		dom.content(list_el, [
++			row([ _('Time'), _('Group'), _('From'), _('To'), _('Reason') ]),
++			...((res.items || []).length ? res.items.map((e) => E('tr', { 'class': 'tr' }, [
++				td(when(e.time)), td(name(e.group)), td(name(e.from)), td(name(e.to)), td(reason(e))
++			])) : [ empty(5, _('No switches yet.')) ])
++		]);
++	}));
++
++	return E('div', { 'class': 'cbi-map' }, [
++		E('h3', { 'name': 'content', 'style': 'align-items: center; display: flex;' }, [
++			_('History of node switches'),
++			E('button', {
++				'class': 'btn cbi-button cbi-button-action',
++				'style': 'margin-left: 4px;',
++				'click': ui.createHandlerFn(this, () => L.resolveDefault(callClean('node-history'), {}))
++			}, [ _('Clean log') ])
++		]),
++		E('div', { 'class': 'cbi-section' }, [
++			now_el,
++			E('div', { 'style': 'margin-top: 1em; max-height: 400px; overflow-y: auto;' }, list_el),
++			E('small', {}, _('A Fallback group shows the node of its last connection. The last 100 switches are shown.'))
++		])
++	]);
++}
++
+ /* Speed test of the DNS servers of the running configuration (rpcd dns_test) */
+ function getDnsTest() {
+ 	const callDnsTest = rpc.declare({
+@@ -1015,6 +1085,9 @@ return view.extend({
+ 		o = s.option(form.DummyValue, '_dns_journal');
+ 		o.render = L.bind(getDnsJournal, this);
+ 
++		o = s.option(form.DummyValue, '_node_history');
++		o.render = L.bind(getNodeHistory, this);
++
+ 		o = s.option(form.DummyValue, '_snapshots');
+ 		o.render = L.bind(getSnapshots, this);
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 365c146b..05ee4028 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4753,3 +4753,88 @@ msgstr ""
+ "«Статус службы»). Пока не отвечают и DNS-серверы WAN, время не идёт. "
+ "Проверяется только DNS, а не каждый узел и правило. Действует со следующего "
+ "изменения настроек."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "History of node switches"
++msgstr "История переключений узлов"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"Keep when a URLTest or Fallback group (a backup node too) went over to "
++"another node, and why: the last 500 switches, in RAM, on the page \"Service "
++"Status\". No extra tests of the nodes: the choice and the errors come from "
++"sing-box through its Clash API (on 127.0.0.1 when it is not set)."
++msgstr ""
++"Записывать, когда и почему группа URLTest или Fallback (и резервный узел "
++"тоже) перешла на другой узел: последние 500 переключений, в оперативной "
++"памяти, на странице «Статус службы». Лишних проверок узлов нет: выбор группы "
++"и ошибки сообщает сам sing-box через Clash API (если он не задан — на "
++"127.0.0.1)."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%s does not answer"
++msgstr "%s не отвечает"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "no node answers"
++msgstr "не отвечает ни один узел"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "faster: %d ms instead of %d ms"
++msgstr "быстрее: %d мс вместо %d мс"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%s works again"
++msgstr "%s снова работает"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "sing-box started anew"
++msgstr "sing-box запущен заново"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "unknown"
++msgstr "неизвестно"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Group"
++msgstr "Группа"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Now"
++msgstr "Сейчас"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Since"
++msgstr "С"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Switches in 24 hours"
++msgstr "Переключений за 24 часа"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No groups in the running configuration."
++msgstr "В работающей конфигурации нет групп."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "From"
++msgstr "С узла"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "To"
++msgstr "На узел"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Reason"
++msgstr "Причина"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No switches yet."
++msgstr "Переключений ещё не было."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"A Fallback group shows the node of its last connection. The last 100 "
++"switches are shown."
++msgstr ""
++"У группы Fallback показан узел последнего соединения. Показаны последние 100 "
++"переключений."
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index d0fe4f4e..840400ed 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -2009,12 +2009,16 @@ if (clash_api_controller) {
+ 	};
+ }
+ 
+-/* The DNS journal (custom routing, dns_journal.uc) reads the debug log of
+- * sing-box through the Clash API, whatever level the log file has. Without
+- * a controller in the settings one is added on 127.0.0.1, with a secret that
+- * stays until the reboot. */
++/* The DNS journal (custom routing, dns_journal.uc) and the history of node
++ * switches (node_history.uc) read the debug log of sing-box through the
++ * Clash API, whatever level the log file has. Without a controller in the
++ * settings one is added on 127.0.0.1, with a secret that stays until the
++ * reboot. */
++const dns_journal = routing_mode === 'custom' && uci.get(uciconfig, ucidnssetting, 'journal') === '1',
++      node_history = uci.get(uciconfig, ucimain, 'node_history') === '1' &&
++	length(filter(config.outbounds, (o) => o.type in [ 'urltest', 'fallback' ]));
+ let journal_api = null;
+-if (routing_mode === 'custom' && uci.get(uciconfig, ucidnssetting, 'journal') === '1') {
++if (dns_journal || node_history) {
+ 	if (clash_api_controller) {
+ 		journal_api = {
+ 			controller: replace(clash_api_controller, /^(0\.0\.0\.0|\[::\]|)(:[0-9]+)$/, '127.0.0.1$2'),
+@@ -2618,7 +2622,7 @@ if (routing_mode === 'custom') {
+ } else
+ 	unlink(RUN_DIR + '/route-rules.json');
+ 
+-if (journal_api) {
++if (dns_journal) {
+ 	/* sing-box before 1.14 logs rule n as "match[2n+1]" */
+ 	let logged_rules = legacy_dns_cache ? [] : dns_rule_map;
+ 	if (legacy_dns_cache)
+@@ -2640,6 +2644,21 @@ if (journal_api) {
+ } else
+ 	unlink(RUN_DIR + '/dns-journal.json');
+ 
++let groups = {};
++if (node_history)
++	for (let o in config.outbounds)
++		if (o.type in [ 'urltest', 'fallback' ])
++			groups[o.tag] = { type: o.type, outbounds: o.outbounds };
++if (length(groups)) {
++	writefile(RUN_DIR + '/node-history.json', sprintf('%.J\n', {
++		controller: journal_api.controller,
++		secret: journal_api.secret,
++		groups: groups
++	}));
++	system(`chmod 600 ${RUN_DIR}/node-history.json`);
++} else
++	unlink(RUN_DIR + '/node-history.json');
++
+ /* For the init script and firewall_post.ut: the port sing-box listens on
+  * for LAN, then the port dnsmasq moves to, if it does */
+ if (lan_dns)
+diff --git a/root/etc/homeproxy/scripts/node_history.uc b/root/etc/homeproxy/scripts/node_history.uc
+new file mode 100755
+index 00000000..2773d3b3
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/node_history.uc
+@@ -0,0 +1,184 @@
++#!/usr/bin/ucode
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * config.node_history: when a URLTest or Fallback group goes over to another
++ * outbound, and why. sing-box writes no line about it: the choice of the
++ * groups comes from its Clash API (/proxies), the reason from the lines of
++ * the groups and of failed connections in its debug log (/logs?level=debug):
++ *   outbound/urltest[group]: outbound TAG unavailable: error
++ *   [id 5.0s] connection: open connection to ... using outbound/vless[TAG]: error
++ *   [id 5.0s] outbound/fallback[group]: error		(the next one follows)
++ *   [id 5.0s] outbound/urltest[group]: error		(older cores)
++ * No node is tested for it. generate_client.uc writes node-history.json with
++ * the controller, its secret and the groups. One JSON line per change goes to
++ * node-history.log, the last KEEP are kept; node-history.now has what the
++ * groups use now, and since when. Run by the init script while the option is
++ * on.
++ */
++
++'use strict';
++
++import { access, open, popen, readfile, rename, writefile } from 'fs';
++
++const RUN_DIR = '/var/run/homeproxy';
++const HISTORY = RUN_DIR + '/node-history.log', NOW = RUN_DIR + '/node-history.now';
++const KEEP = 500;
++
++function shq(s) {
++	return `'${replace(s, "'", "'\\''")}'`;
++}
++
++function read_json(path) {
++	try {
++		return json(readfile(path) || 'null');
++	} catch (e) {
++		return null;
++	}
++}
++
++const RE = {
++	color: /\x1b\[[0-9;]*m/g,
++	line: /^(\[([0-9]+) [^]]*\] )?outbound\/(urltest|fallback)\[([^]]+)\]: (.*)$/,
++	down: /^outbound (.+) unavailable: (.*)$/,
++	dial: /^\[[0-9]+ [^]]*\] connection: .* using outbound\/[^[]+\[([^]]+)\]: (.*)$/
++};
++
++let conf, fetch_cmd;
++function load_conf() {
++	conf = read_json(RUN_DIR + '/node-history.json');
++	if (!conf?.controller || !length(conf.groups))
++		return false;
++	const auth = conf.secret ? `Authorization: Bearer ${conf.secret}` : null;
++	fetch_cmd = access('/usr/bin/curl') ?
++		(path, limit) => `/usr/bin/curl -sN ${limit ? '-m 5' : ''} --noproxy '*' ${auth ? '-H ' + shq(auth) : ''} ${shq('http://' + conf.controller + path)}` :
++		(path, limit) => `/usr/bin/wget -q -O - ${limit ? '-T 5' : ''} ${auth ? '--header=' + shq(auth) : ''} ${shq('http://' + conf.controller + path)}`;
++	return true;
++}
++if (!load_conf())
++	exit(1);
++
++/* what the groups use: { group: { now, since } } */
++let state = {}, before = read_json(NOW) || {};
++/* the last error of an outbound, and of the connections of a group:
++ * a Fallback group writes one line for each outbound it has tried for the
++ * connection, the first one is about the first of them */
++let down = {}, failed = {};
++let count = length(split(trim(readfile(HISTORY) || ''), '\n'));
++
++function write_now() {
++	writefile(NOW + '.new', sprintf('%J\n', state));
++	rename(NOW + '.new', NOW);
++}
++
++function record(entry) {
++	const fd = open(HISTORY, 'a');
++	if (fd) {
++		fd.write(sprintf('%J\n', entry));
++		fd.close();
++	}
++	if (++count > KEEP + KEEP / 5) {
++		const all = filter(split(readfile(HISTORY) || '', '\n'), length);
++		writefile(HISTORY + '.new', join('\n', slice(all, -KEEP)) + '\n');
++		rename(HISTORY + '.new', HISTORY);
++		count = min(length(all), KEEP);
++	}
++}
++
++/* Why the group has left "from" for "to". delay: of the last test, null when
++ * it failed. */
++function reason(tag, group, from, to, delay) {
++	const recent = (e) => (e && time() - e.time < 120) ? e.text : null;
++	const a = index(group.outbounds, from), b = index(group.outbounds, to);
++	if (group.type === 'fallback')
++		return (b >= 0 && b < a) ? { why: 'back' } : { why: 'failed', error: recent(failed[tag]) };
++	if (delay(from) == null)
++		return { why: (delay(to) == null) ? 'none' : 'failed', error: recent(down[from]) || recent(failed[tag]) };
++	return (delay(to) != null) ? { why: 'faster', from_ms: delay(from), to_ms: delay(to) } : {};
++}
++
++let started, polled = 0, away = false;
++function poll() {
++	polled = time();
++	away = false;
++	const fd = popen(fetch_cmd('/proxies', true) + ' 2>/dev/null');
++	let all = null;
++	try {
++		all = json(fd?.read('all') || 'null')?.proxies;
++	} catch (e) { }
++	fd?.close();
++	if (!all)
++		return;
++
++	const delay = (t) => all[t]?.history?.[-1]?.delay;
++	let changed = false;
++	for (let tag, group in conf.groups) {
++		const now = all[tag]?.now;
++		if (!now)
++			continue;
++		if (group.type === 'fallback' && now !== group.outbounds[0])
++			away = true;
++		const last = state[tag];
++		if (last?.now === now)
++			continue;
++		if (!last) {
++			/* sing-box has just started: a URLTest group has chosen only after
++			 * its first test */
++			if (group.type === 'urltest' && delay(now) == null && time() - started < 30)
++				continue;
++			const old = before[tag];
++			state[tag] = { now: now, since: (old?.now === now) ? old.since : time() };
++			const was = old ? index(group.outbounds, old.now) : -1;
++			if (was >= 0 && old.now !== now) {
++				/* the one before has failed already, or it is just a new start */
++				const gone = (group.type === 'fallback') ? index(group.outbounds, now) > was : delay(old.now) == null;
++				record({ time: time(), group: tag, from: old.now, to: now,
++					...(gone ? reason(tag, group, old.now, now, delay) : { why: 'start' }) });
++			}
++		} else {
++			record({ time: time(), group: tag, from: last.now, to: now, ...reason(tag, group, last.now, now, delay) });
++			state[tag] = { now: now, since: time() };
++		}
++		changed = true;
++	}
++	if (changed)
++		write_now();
++}
++
++/* The log ends when sing-box restarts or takes new settings. An empty line
++ * comes every 3 s: after a line about a group the choice is read twice (the
++ * group makes it after the line); a Fallback group that is not on its first
++ * outbound goes back without a line. */
++while (true) {
++	const fd = popen(`( while sleep 3 >/dev/null 2>&1; do echo; done ) & T=$!; ${fetch_cmd('/logs?level=debug')} 2>/dev/null; kill $T`, 'r');
++	started = time();
++	let line, due = 2;
++	while ((line = fd?.read('line')) != null && length(line)) {
++		if (line === '\n') {
++			if (due > 0 || time() - polled >= (away ? 9 : 30)) {
++				due--;
++				poll();
++			}
++			continue;
++		}
++		if (index(line, 'outbound/urltest[') < 0 && index(line, 'outbound/fallback[') < 0 &&
++		    index(line, ' using outbound/') < 0)
++			continue;
++		let text = '';
++		try {
++			text = replace(json(line)?.payload || '', RE.color, '');
++		} catch (e) { }
++		const m = match(text, RE.line), one = (m && !m[1]) ? match(m[5], RE.down) : match(text, RE.dial);
++		if (one)
++			down[one[1]] = { time: time(), text: one[2] };
++		else if (m?.[1] && failed[m[4]]?.id !== m[2])
++			failed[m[4]] = { time: time(), id: m[2], text: m[5] };
++		if (m || one)
++			due = 2;
++	}
++	fd?.close();
++	before = { ...before, ...state };
++	state = {};
++	sleep(2000);
++	load_conf();
++}
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index fa86222d..f7b31eaa 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -394,6 +394,14 @@ start_service() {
+ 		procd_close_instance
+ 	fi
+ 
++	# History of node switches: the same way
++	if [ "$outbound_node" != "nil" ] && [ -s "$RUN_DIR/node-history.json" ]; then
++		procd_open_instance "node-history"
++		procd_set_param command ucode -S "$HP_DIR/scripts/node_history.uc"
++		procd_set_param respawn
++		procd_close_instance
++	fi
++
+ 	case "$routing_mode" in
+ 	"bypass_mainland_china")
+ 		# Prepare cache db
+@@ -516,7 +524,7 @@ stop_service() {
+ 	# there already, start_service takes them.
+ 	config_is_new "c" || rm -f "$RUN_DIR/sing-box-c.json" "$RUN_DIR/dns-journal.json" \
+ 		"$RUN_DIR/dns-rules.json" "$RUN_DIR/route-rules.json" "$RUN_DIR/lan-dns" \
+-		"$RUN_DIR/switched-off-c.json"
++		"$RUN_DIR/node-history.json" "$RUN_DIR/switched-off-c.json"
+ 	config_is_new "s" || rm -f "$RUN_DIR/sing-box-s.json" "$RUN_DIR/switched-off-s.json"
+ 	rm -f "$RUN_DIR/sing-box-c.log" "$RUN_DIR/sing-box-s.log" "$RUN_DIR/applied" \
+ 		"$RUN_DIR/direct_v4.nft" "$RUN_DIR/direct_v6.nft"
+@@ -555,7 +563,7 @@ service_stopped() {
+ # A configuration that passed is the one start_service takes: it is not
+ # generated again while the firewall rules are down.
+ CONFIG_FILES="sing-box-c.json dns-journal.json dns-rules.json route-rules.json lan-dns wan-dns \
+-	switched-off-c.json adguard/manifest.json adguard/aliases.json sing-box-s.json switched-off-s.json"
++	node-history.json switched-off-c.json adguard/manifest.json adguard/aliases.json sing-box-s.json switched-off-s.json"
+ # "c", "s": generated and checked in this run of the script
+ HP_NEW_CONFIG=""
+ 
+@@ -768,7 +776,8 @@ guard_clear() {
+ # not come back with the new configuration, the service restarts as before.
+ 
+ # What start_service sets up from the settings besides the client and the
+-# firewall rules: routing, the ports of dnsmasq, the server, the DNS journal.
++# firewall rules: routing, the ports of dnsmasq, the server, the DNS journal,
++# the history of node switches.
+ applied_state() {
+ 	local name value
+ 
+@@ -781,6 +790,7 @@ applied_state() {
+ 		done
+ 		cat "$RUN_DIR/lan-dns" "$RUN_DIR/sing-box-s.json" 2>"/dev/null"
+ 		[ ! -s "$RUN_DIR/dns-journal.json" ] || echo "journal"
++		[ ! -s "$RUN_DIR/node-history.json" ] || echo "history"
+ 	} | md5sum
+ }
+ 
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 140223d3..b121974a 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -581,7 +581,7 @@ const methods = {
+ 	log_clean: {
+ 		args: { type: 'type' },
+ 		call: function(req) {
+-			if (!(req.args?.type in ['homeproxy', 'sing-box-c', 'sing-box-s', 'dns-journal']))
++			if (!(req.args?.type in ['homeproxy', 'sing-box-c', 'sing-box-s', 'dns-journal', 'node-history']))
+ 				return { result: false, error: 'illegal type' };
+ 
+ 			const filestat = lstat(`${RUN_DIR}/${req.args?.type}.log`);
+@@ -591,6 +591,42 @@ const methods = {
+ 		}
+ 	},
+ 
++	/* config.node_history (node_history.uc): what the URLTest and Fallback
++	 * groups use now and their last switches, the newest first; day: the
++	 * switches of the last 24 hours that are kept */
++	node_history: {
++		call: function() {
++			const uci = cursor();
++			uci.load('homeproxy');
++			const name = (tag) => ({ 'direct-out': 'Direct', 'main-out': 'Main node', 'main-udp-out': 'Main UDP node',
++				'main-urltest-out': 'URLTest' })[tag] || uci.get('homeproxy', match(tag || '', /^cfg-(.+)-out$/)?.[1] || '', 'label') || tag;
++			const read = (file) => {
++				try {
++					return json(readfile(`${RUN_DIR}/${file}`) || 'null');
++				} catch (e) {
++					return null;
++				}
++			};
++			const conf = read('node-history.json'), state = read('node-history.now') || {}, since = time() - 86400;
++			let groups = {}, items = [];
++			for (let tag in keys(conf?.groups || {}))
++				groups[tag] = { name: name(tag), now: state[tag] ? name(state[tag].now) : null, since: state[tag]?.since, day: 0 };
++			for (let line in reverse(split(readfile(`${RUN_DIR}/node-history.log`) || '', '\n'))) {
++				let e = null;
++				try {
++					e = length(line) ? json(line) : null;
++				} catch (err) { }
++				if (!e)
++					continue;
++				if (groups[e.group] && e.time > since && e.why !== 'start')
++					groups[e.group].day++;
++				if (length(items) < 100)
++					push(items, { ...e, group: name(e.group), from: name(e.from), to: name(e.to) });
++			}
++			return { enabled: !!conf, groups: values(groups), items: items };
++		}
++	},
++
+ 	/* Buttons of the DNS journal: "allow" adds the exception
+ 	 * @@||domain^$important to the rule set of the type "inline" of the DNS
+ 	 * rule that blocked the query (a new one when the rule has none, then

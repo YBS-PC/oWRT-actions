@@ -80,10 +80,10 @@ index 09cfe8f1..63d273c3 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index f946a6a0..28a67fb3 100644
+index c0251f9f..d9914730 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -3704,6 +3704,21 @@ msgstr "без изменений"
+@@ -3682,6 +3682,21 @@ msgstr "без изменений"
  #: htdocs/luci-static/resources/view/homeproxy/client.js
  msgid "updated"
  msgstr "обновлён"
@@ -106,19 +106,19 @@ index f946a6a0..28a67fb3 100644
  msgid "Local DNS records"
  msgstr "Локальные DNS-записи"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 55c8d619..cedc84ef 100755
+index ec8f1d74..2606e926 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
-@@ -21,7 +21,7 @@ import {
- 	ADGUARD_MANIFEST, ALIAS_RUN
- } from 'adguard';
- import { list_build } from 'ruleset';
--import { core_has_xhttp, core_supports } from 'singbox';
-+import { core_has_reality_mlkem, core_has_xhttp, core_supports } from 'singbox';
+@@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
+ import {
+ 	drop_damaged, list_addressed, list_build, remote_sets, ruleset_links, set_addresses, set_file
+ } from 'ruleset';
+-import { core_check, core_has_xhttp, core_refused, core_supports } from 'singbox';
++import { core_check, core_has_reality_mlkem, core_has_xhttp, core_refused, core_supports } from 'singbox';
  
  const ubus = connect();
  
-@@ -568,6 +568,24 @@ function xhttp_transport(node) {
+@@ -571,6 +571,24 @@ function xhttp_transport(node) {
  }
  /* xhttp transport end */
  
@@ -143,7 +143,7 @@ index 55c8d619..cedc84ef 100755
  function generate_outbound(node) {
  	if (type(node) !== 'object' || isEmpty(node))
  		return null;
-@@ -667,7 +685,8 @@ function generate_outbound(node) {
+@@ -670,7 +688,8 @@ function generate_outbound(node) {
  			reality: (node.tls_reality === '1') ? {
  				enabled: true,
  				public_key: node.tls_reality_public_key,
@@ -154,10 +154,10 @@ index 55c8d619..cedc84ef 100755
  		} : null,
  		transport: (node.transport === 'xhttp') ? xhttp_transport(node) : !isEmpty(node.transport) ? {
 diff --git a/root/etc/homeproxy/scripts/singbox.uc b/root/etc/homeproxy/scripts/singbox.uc
-index 76d2fb6e..81009dfe 100644
+index 749b96d3..a9fcd89c 100644
 --- a/root/etc/homeproxy/scripts/singbox.uc
 +++ b/root/etc/homeproxy/scripts/singbox.uc
-@@ -43,3 +43,14 @@ export function core_has_xhttp() {
+@@ -74,3 +74,14 @@ export function core_has_xhttp() {
  	return core_supports('xhttp', '{"outbounds":[{"type":"vless","tag":"probe","server":"127.0.0.1","server_port":1,' +
  		'"uuid":"00000000-0000-0000-0000-000000000000","transport":{"type":"xhttp","x_padding_bytes":"100-1000"}}]}');
  };
@@ -173,7 +173,7 @@ index 76d2fb6e..81009dfe 100644
 +		'"public_key":"tqhSkeDR6jsqC-BYCnZWBrdL33g705ba8tV5-ZboWTM","support_x25519mlkem768":true}}}]}');
 +};
 diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
-index 2346f2c2..ad89c881 100755
+index 99d0191d..97da9ac6 100755
 --- a/root/etc/homeproxy/scripts/update_subscriptions.uc
 +++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
 @@ -436,6 +436,8 @@ function parse_uri(uri) {
@@ -186,19 +186,19 @@ index 2346f2c2..ad89c881 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 2b42bcb8..e8f5f5a2 100644
+index b6864ea4..7b5aaa7a 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
-@@ -10,7 +10,7 @@
- import { access, error, lsdir, lstat, popen, readfile, stat, unlink, writefile } from 'fs';
+@@ -11,7 +11,7 @@ import { access, error, glob, lsdir, lstat, open, popen, readfile, stat, unlink,
  import { cursor } from 'uci';
  import { adguard_find, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
+ import { set_status } from '/etc/homeproxy/scripts/ruleset.uc';
 -import { core_has_xhttp } from '/etc/homeproxy/scripts/singbox.uc';
 +import { core_has_reality_mlkem, core_has_xhttp } from '/etc/homeproxy/scripts/singbox.uc';
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1410,6 +1410,7 @@ const methods = {
+@@ -1510,6 +1510,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = core_has_xhttp();
