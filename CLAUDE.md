@@ -145,8 +145,8 @@
   Патч, который ставит свой код вместо файла автора, — заголовок
   `Supersedes: <путь> <хеши проверенных версий>`; зависимый патч —
   `Requires: <патч>`. Пакеты из фида LuCI (`luci-app-commands`,
-  `luci-app-filemanager`, `luci-theme-bootstrap`) берутся с коммита фида, их `BASE` только для
-  справки.
+  `luci-app-filemanager`, `luci-base`, `luci-theme-bootstrap`) берутся с коммита фида, их
+  `BASE` только для справки.
 - **Коммиты, даты и версии сторонних проектов** пишутся только в первой
   строке `BASE` и в `patches/README.md` (таблица и строка «Патчи сняты с
   коммита»). В справочнике (`docs/wrt-builder-reference.html`), других
