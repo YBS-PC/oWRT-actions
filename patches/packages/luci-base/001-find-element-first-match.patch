@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:11:38 +0000
+Subject: [PATCH] luci-base: form: stop at the first match in findElement()
+
+findElement() searched the whole map with querySelectorAll() and took the
+first node. querySelector() stops at this node.
+
+The same change is in LuCI master.
+---
+ htdocs/luci-static/resources/form.js | 30 +++++++++++++++++++---------
+ 1 file changed, 21 insertions(+), 9 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/form.js b/htdocs/luci-static/resources/form.js
+index 7e5c4a25..29793a24 100644
+--- a/htdocs/luci-static/resources/form.js
++++ b/htdocs/luci-static/resources/form.js
+@@ -441,16 +441,25 @@ const CBIMap = CBIAbstractElement.extend(/** @lends LuCI.form.Map.prototype */ {
+ 	 * Returns a (possibly empty) DOM `NodeList` containing the found DOM nodes.
+ 	 */
+ 	findElements(...args) /* ... */{
+-		let q = null;
++		return this.root.querySelectorAll(this.elementQuery('findElements', args));
++	},
+ 
++	/**
++	 * Build the selector expression of `findElements()` and `findElement()`.
++	 *
++	 * @private
++	 * @param {string} caller
++	 * @param {Array<string>} args
++	 * @returns {string}
++	 */
++	elementQuery(caller, args) {
+ 		if (args.length == 1)
+-			q = args[0];
+-		else if (args.length == 2)
+-			q = '[%s="%s"]'.format(args[0], args[1]);
+-		else
+-			L.error('InternalError', 'Expecting one or two arguments to findElements()');
++			return args[0];
++
++		if (args.length == 2)
++			return '[%s="%s"]'.format(args[0], args[1]);
+ 
+-		return this.root.querySelectorAll(q);
++		L.error('InternalError', `Expecting one or two arguments to ${caller}()`);
+ 	},
+ 
+ 	/**
+@@ -486,8 +495,11 @@ const CBIMap = CBIAbstractElement.extend(/** @lends LuCI.form.Map.prototype */ {
+ 	 * Returns the first found DOM node or `null` if no element matched.
+ 	 */
+ 	findElement(...args) /* ... */{
+-		const res = this.findElements(...args);
+-		return res.length ? res[0] : null;
++		/*
++		 * querySelector() stops at the first match, while
++		 * querySelectorAll() always searches the whole map.
++		 */
++		return this.root.querySelector(this.elementQuery('findElement', args));
+ 	},
+ 
+ 	/**

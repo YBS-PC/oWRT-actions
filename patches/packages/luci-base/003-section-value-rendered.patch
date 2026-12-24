@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:11:39 +0000
+Subject: [PATCH] luci-base: form: check SectionValue subsection only if rendered
+
+SectionValue.checkDepends() went through its subsection for every section of
+the parent, even when the field is not on the page, as with a modalonly
+option in the table of a GridSection.
+
+The same change is in LuCI master.
+---
+ htdocs/luci-static/resources/form.js | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/htdocs/luci-static/resources/form.js b/htdocs/luci-static/resources/form.js
+index 19cdcd93..1313cc9a 100644
+--- a/htdocs/luci-static/resources/form.js
++++ b/htdocs/luci-static/resources/form.js
+@@ -6119,7 +6119,15 @@ const CBISectionValue = CBIValue.extend(/** @lends LuCI.form.SectionValue.protot
+ 	 * @returns {null}
+ 	 */
+ 	checkDepends(section_id) {
+-		this.subsection.checkDepends(section_id);
++		/*
++		 * The subsection is only rendered within the field of this option,
++		 * e.g. not in the table of a grid section if the option is
++		 * modalonly. Checking all its sections without the field is
++		 * useless and very slow with many section instances.
++		 */
++		if (this.map.findElement('data-field', this.cbid(section_id)))
++			this.subsection.checkDepends(section_id);
++
+ 		return CBIValue.prototype.checkDepends.apply(this, [ section_id ]);
+ 	},
+ 

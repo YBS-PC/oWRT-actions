@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:11:39 +0000
+Subject: [PATCH] luci-base: form: query rendered sections once in checkDepends()
+
+A dependency check looked for every configured section in the page to skip
+the ones that are not rendered. One query collects the rendered ones now.
+
+The same change is in LuCI master.
+---
+ htdocs/luci-static/resources/form.js | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/htdocs/luci-static/resources/form.js b/htdocs/luci-static/resources/form.js
+index 29793a24..19cdcd93 100644
+--- a/htdocs/luci-static/resources/form.js
++++ b/htdocs/luci-static/resources/form.js
+@@ -1320,11 +1320,18 @@ const CBIAbstractSection = CBIAbstractElement.extend(/** @lends LuCI.form.Abstra
+ 		let changed = false;
+ 		const sids = this.cfgsections();
+ 
++		/*
++		 * Query the rendered sections once, instead of searching the
++		 * whole map for each section.
++		 */
++		const rendered = new Set(Array.from(this.map.findElements('[data-section-id]'),
++			(el) => el.getAttribute('data-section-id')));
++
+ 		for (let i = 0, sid = sids[0]; (sid = sids[i]) != null; i++) {
+ 			/*
+ 			 * do not remove elements that are not rendered yet
+ 			 */
+-			if (!this.map.findElement('data-section-id', sid))
++			if (!rendered.has(sid))
+ 				continue;
+ 
+ 			for (let j = 0, o = this.children[0]; (o = this.children[j]) != null; j++) {

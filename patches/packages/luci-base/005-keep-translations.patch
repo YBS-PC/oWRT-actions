@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:13:18 +0000
+Subject: [PATCH] luci-base: let the browser keep the translation catalog
+
+The catalog of the language (400 KB for Russian) is made by the router and
+sent on every page. When the theme asks for it with "?v=" and the time of
+the package database, as for luci.js, the browser keeps it until packages
+are installed, updated or removed, or the firmware is changed. Without "?v="
+or with another value the answer is as before: no-cache.
+
+The theme part is patch 004 of luci-theme-bootstrap.
+---
+ ucode/controller/admin/index.uc | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/ucode/controller/admin/index.uc b/ucode/controller/admin/index.uc
+index d433e116..c251fc5c 100644
+--- a/ucode/controller/admin/index.uc
++++ b/ucode/controller/admin/index.uc
+@@ -127,6 +127,11 @@ return {
+ 			change_catalog(reqlang);
+ 		}
+ 
++		/* The URL changes along with the installed packages, so the browser
++		 * may keep the catalog instead of fetching it on each page. */
++		if (pkgs_update_time && http.formvalue('v') == pkgs_update_time)
++			http.header('Cache-Control', 'private, max-age=31536000, immutable');
++
+ 		http.prepare_content('application/javascript; charset=UTF-8');
+ 		http.write('window.TR={');
+ 
