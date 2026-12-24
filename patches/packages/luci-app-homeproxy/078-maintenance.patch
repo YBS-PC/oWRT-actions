@@ -1,0 +1,911 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 14:43:56 +0000
+Subject: [PATCH] feat(view): section "Maintenance" of the page "Service
+ Status"
+Requires: 027-adguard-rule-sets 028-dns-journal 030-adguard-state-journal-view 032-dns-check-journal-stats 055-adguard-less-ram 067-rule-sets-local-copies 069-reload-in-place 070-own-list-links 071-direct-rule-sets 072-auto-rollback 074-self-check 075-adguard-links 077-dns-and-self-check-pages
+
+Buttons that do at once what took a console or a wait before: restart
+HomeProxy, restart only the sing-box client with the configuration it has
+(also "service homeproxy restart_core"), stop and start, download again all
+rule sets by URL or all lists in the AdGuard filter format the running
+configuration uses, clear the DNS cache of sing-box and of dnsmasq.
+
+The actions run in the background one at a time (maintenance.uc, rpcd
+"maintenance"), the page shows how far they are, how they ended and which
+downloads failed. After a start the result says whether DNS answers.
+
+The section "Resources management" is shown only in the routing modes that
+use its lists, and only with the lists the mode uses. The connection check
+asks github.com in place of baidu.com.
+---
+ .../resources/view/homeproxy/status.js        | 224 +++++++++++++++---
+ po/ru/homeproxy.po                            | 178 +++++++++++++-
+ root/etc/homeproxy/scripts/fetch.uc           |   6 +-
+ root/etc/homeproxy/scripts/maintenance.uc     | 167 +++++++++++++
+ root/etc/homeproxy/scripts/update_rulesets.uc |  41 +++-
+ root/etc/init.d/homeproxy                     |  19 ++
+ root/usr/share/rpcd/ucode/luci.homeproxy      |  71 +++++-
+ 7 files changed, 657 insertions(+), 49 deletions(-)
+ create mode 100755 root/etc/homeproxy/scripts/maintenance.uc
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index f8a61700..ee891f99 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -113,6 +113,133 @@ function getResVersion(o, type) {
+ 	});
+ }
+ 
++/* "Maintenance" (rpcd maintenance): the buttons begin an action in the
++ * background, the page asks how far it is until it has ended. Each row shows
++ * how its last action ended since the reboot. */
++const maintenance_buttons = {
++	restart: _('Restart HomeProxy'),
++	restart_core: _('Restart sing-box only'),
++	stop: _('Stop'),
++	start: _('Start'),
++	update_sets: _('Update all now'),
++	update_adguard: _('Update all now'),
++	flush_dns: _('Clear')
++};
++
++const maintenance_rows = {
++	service: {
++		title: _('Service'),
++		buttons: (st) => (st.uptime == null) ? [ 'start' ] : [ 'restart', 'restart_core', 'stop' ],
++		now: (st) => (st.uptime == null) ? _('sing-box %s does not run').format(st.version || '?') :
++			_('sing-box %s, runs for %t').format(st.version || '?', st.uptime),
++		description: _('Restart HomeProxy: the configuration is made anew, then sing-box, the firewall rules and DNS start again. Restart sing-box only: with the configuration it has, the firewall rules stay as they are. Open connections through sing-box end with both.')
++	},
++	sets: {
++		title: _('Rule sets by URL'),
++		links: true,
++		description: _('The .srs and .json files and own lists the rules use. Without the button each one is downloaded again when its update interval has passed.')
++	},
++	adguard: {
++		title: _('AdGuard lists by URL'),
++		links: true,
++		description: _('The lists in the AdGuard filter format the DNS rules use. When one has changed, their rule set is built again; sing-box takes it without a restart.')
++	},
++	dns: {
++		title: _('DNS cache'),
++		description: _('Of sing-box and of dnsmasq. The devices keep a cache of their own.')
++	}
++};
++
++/* How an action has ended: [ text, color ] */
++const maintenance_colors = { good: 'var(--success-color-medium, green)', bad: 'var(--error-color-medium, red)' };
++
++function maintenanceResult(row) {
++	const seconds = '%.1f'.format((row.took || 0) / 1000);
++	const errors = {
++		'refused': _('The new configuration failed the check, what has run goes on. The reason is in the HomeProxy log below.'),
++		'nothing': _('Nothing to run: no node is chosen and the server is off.'),
++		'down': _('sing-box does not answer. The reason is in the logs below.'),
++		'stopped': _('Only the cache of dnsmasq: sing-box does not run.'),
++		'no-api': _('Only the cache of dnsmasq: sing-box clears its own one with the DNS journal, the history of node switches or the Clash API on.'),
++		'broken': _('Broken off. Look into the HomeProxy log below.')
++	};
++	if (row.error)
++		return [ errors[row.error] || row.error, maintenance_colors.bad ];
++
++	switch (row.action) {
++	case 'restart':
++	case 'restart_core':
++	case 'start':
++		return (row.dns === null) ? [ _('Runs again after %s s, but its DNS does not answer.').format(seconds), maintenance_colors.bad ] :
++			[ _('Runs again after %s s.').format(seconds), maintenance_colors.good ];
++	case 'stop':
++		return row.ok ? [ _('Stopped.'), maintenance_colors.good ] : [ _('Could not be stopped.'), maintenance_colors.bad ];
++	case 'flush_dns':
++		return [ _('Cleared.'), maintenance_colors.good ];
++	default:
++		return [ row.total ? _('Links: %d, updated: %d, unchanged: %d, failed: %d.').format(row.total, row.updated, row.unchanged, row.failed.length) :
++			_('No links the running configuration uses.'), row.failed?.length ? maintenance_colors.bad : maintenance_colors.good ];
++	}
++}
++
++function getMaintenance() {
++	const callMaintenance = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'maintenance',
++		params: ['action'],
++		expect: { '': {} }
++	});
++
++	let els = {};
++	const run = (action) => {
++		if (action === 'stop' && !confirm(_('Stop HomeProxy? Until it is started again, by hand or by a reboot, the traffic of LAN goes straight to WAN and dnsmasq answers DNS.')))
++			return;
++		return L.resolveDefault(callMaintenance(action), {}).then(show);
++	};
++
++	const show = (st) => {
++		if (!st.rows)
++			return;
++		for (let name in maintenance_rows) {
++			const def = maintenance_rows[name], row = st.rows[name], links = def.links ? st.links?.[name] : null;
++			let state = [], failed = [];
++			if (links) {
++				state.push(E('span', {}, links.count ? _('Links: %d, the oldest copy: %s').format(links.count,
++					links.oldest ? new Date(links.oldest * 1000).toLocaleString() : _('none')) : _('No links the running configuration uses.')));
++				failed = links.failed;
++			} else if (def.now)
++				state.push(E('span', {}, [ def.now(st) ]));
++			if (row?.busy)
++				state.push(E('em', { 'class': 'spinning' }, row.total ? _('%d of %d').format(row.done, row.total) : _('In progress...')));
++			else if (row) {
++				const [ text, color ] = maintenanceResult(row);
++				state.push(E('strong', { 'style': 'color:' + color }, [ '%s: %s'.format(new Date(row.time * 1000).toLocaleString(), text) ]));
++			}
++			dom.content(els[name], [
++				...(def.buttons?.(st) || [ { sets: 'update_sets', adguard: 'update_adguard', dns: 'flush_dns' }[name] ]).map((action) => E('button', {
++					'class': 'btn cbi-button ' + ((action === 'stop') ? 'cbi-button-negative' : 'cbi-button-action'),
++					'style': 'margin: 0 4px 4px 0;',
++					'disabled': (st.busy || (links && !links.count)) ? true : null,
++					'click': ui.createHandlerFn(this, run, action)
++				}, [ maintenance_buttons[action] ])),
++				...state.map((s) => E('div', {}, s)),
++				...(failed.length ? [ E('div', { 'style': 'color:' + maintenance_colors.bad }, [ _('The last download failed:'),
++					E('ul', { 'style': 'margin: 0 0 0 1.5em;' }, failed.map((f) => E('li', {}, [ `${f.label}: ${f.result}; ${f.copy ? _('the copy before is used') : _('there is no copy, its rules do not apply')}` ]))) ]) ] : []),
++				E('div', { 'class': 'cbi-value-description' }, def.description)
++			]);
++		}
++		if (st.busy)
++			window.setTimeout(() => L.resolveDefault(callMaintenance(), { ...st }).then(show), 1000);
++	};
++
++	const nodes = Object.keys(maintenance_rows).map((name) => E('div', { 'class': 'cbi-value' }, [
++		E('label', { 'class': 'cbi-value-title' }, maintenance_rows[name].title),
++		els[name] = E('div', { 'class': 'cbi-value-field' }, E('em', {}, _('Collecting data...')))
++	]));
++	L.resolveDefault(callMaintenance(), {}).then(show);
++	return E(nodes);
++}
++
+ function getRuntimeLog(o, name, _option_index, section_id, _in_table) {
+ 	const filename = o.option.split('_')[1];
+ 
+@@ -223,7 +350,29 @@ function getRuntimeLog(o, name, _option_index, section_id, _in_table) {
+ 	]);
+ }
+ 
++/* The lists of update_resources.sh the routing mode uses */
++function usedResources() {
++	const mode = uci.get('homeproxy', 'config', 'routing_mode') || 'bypass_mainland_china';
++	switch (mode) {
++	case 'gfwlist':
++		return [ 'gfw_list' ];
++	case 'proxy_mainland_china':
++		return [ 'china_ip4', 'china_ip6', 'china_list' ];
++	case 'custom':
++		if (uci.get('homeproxy', 'routing', 'bypass_cn_traffic') !== '1')
++			return [];
++	case 'bypass_mainland_china':
++		return [ 'china_ip4', 'china_ip6' ];
++	default:
++		return [];
++	}
++}
++
+ return view.extend({
++	load() {
++		return uci.load('homeproxy');
++	},
++
+ 	render() {
+ 		let m, s, o;
+ 
+@@ -232,47 +381,52 @@ return view.extend({
+ 		s = m.section(form.NamedSection, 'config', 'homeproxy', _('Connection check'));
+ 		s.anonymous = true;
+ 
+-		o = s.option(form.DummyValue, '_check_baidu', _('BaiDu'));
+-		o.cfgvalue = L.bind(getConnStat, this, o, 'baidu');
++		o = s.option(form.DummyValue, '_check_github', _('GitHub'));
++		o.cfgvalue = L.bind(getConnStat, this, o, 'github');
+ 
+ 		o = s.option(form.DummyValue, '_check_google', _('Google'));
+ 		o.cfgvalue = L.bind(getConnStat, this, o, 'google');
+ 
+-		s = m.section(form.NamedSection, 'config', 'homeproxy', _('Resources management'));
++		s = m.section(form.NamedSection, 'config', 'homeproxy', _('Maintenance'));
+ 		s.anonymous = true;
+ 
+-		o = s.option(form.DummyValue, '_china_ip4_version', _('China IPv4 list version'));
+-		o.cfgvalue = L.bind(getResVersion, this, o, 'china_ip4');
+-		o.rawhtml = true;
+-
+-		o = s.option(form.DummyValue, '_china_ip6_version', _('China IPv6 list version'));
+-		o.cfgvalue = L.bind(getResVersion, this, o, 'china_ip6');
+-		o.rawhtml = true;
+-
+-		o = s.option(form.DummyValue, '_china_list_version', _('China list version'));
+-		o.cfgvalue = L.bind(getResVersion, this, o, 'china_list');
+-		o.rawhtml = true;
+-
+-		o = s.option(form.DummyValue, '_gfw_list_version', _('GFW list version'));
+-		o.cfgvalue = L.bind(getResVersion, this, o, 'gfw_list');
+-		o.rawhtml = true;
+-
+-		o = s.option(form.Value, 'github_token', _('GitHub token'));
+-		o.password = true;
+-		o.renderWidget = function() {
+-			let node = form.Value.prototype.renderWidget.apply(this, arguments);
+-
+-			(node.querySelector('.control-group') || node).appendChild(E('button', {
+-				'class': 'cbi-button cbi-button-apply',
+-				'title': _('Save'),
+-				'click': ui.createHandlerFn(this, () => {
+-					return this.map.save(null, true).then(() => {
+-						ui.changes.apply(true);
+-					});
+-				}, this.option)
+-			}, [ _('Save') ]));
+-
+-			return node;
++		o = s.option(form.DummyValue, '_maintenance');
++		o.render = L.bind(getMaintenance, this);
++
++		const resources = usedResources();
++		if (resources.length) {
++			s = m.section(form.NamedSection, 'config', 'homeproxy', _('Resources management'));
++			s.anonymous = true;
++
++			const titles = {
++				china_ip4: _('China IPv4 list version'),
++				china_ip6: _('China IPv6 list version'),
++				china_list: _('China list version'),
++				gfw_list: _('GFW list version')
++			};
++			resources.forEach((type) => {
++				o = s.option(form.DummyValue, `_${type}_version`, titles[type]);
++				o.cfgvalue = L.bind(getResVersion, this, o, type);
++				o.rawhtml = true;
++			});
++
++			o = s.option(form.Value, 'github_token', _('GitHub token'));
++			o.password = true;
++			o.renderWidget = function() {
++				let node = form.Value.prototype.renderWidget.apply(this, arguments);
++
++				(node.querySelector('.control-group') || node).appendChild(E('button', {
++					'class': 'cbi-button cbi-button-apply',
++					'title': _('Save'),
++					'click': ui.createHandlerFn(this, () => {
++						return this.map.save(null, true).then(() => {
++							ui.changes.apply(true);
++						});
++					}, this.option)
++				}, [ _('Save') ]));
++
++				return node;
++			}
+ 		}
+ 
+ 		s = m.section(form.NamedSection, 'config', 'homeproxy');
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 93ec5d08..2dd944cb 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -263,10 +263,6 @@ msgstr "Автоматически обновлять подписки и гео
+ msgid "BBR"
+ msgstr "BBR"
+ 
+-#: htdocs/luci-static/resources/view/homeproxy/status.js:235
+-msgid "BaiDu"
+-msgstr "BaiDu"
+-
+ #: htdocs/luci-static/resources/view/homeproxy/node.js:620
+ #: htdocs/luci-static/resources/view/homeproxy/server.js:277
+ msgid "Base64"
+@@ -5114,3 +5110,177 @@ msgstr ""
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "no file %s"
+ msgstr "нет файла %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Maintenance"
++msgstr "Обслуживание"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Restart HomeProxy"
++msgstr "Перезапустить HomeProxy"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Restart sing-box only"
++msgstr "Перезапустить только sing-box"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Stop"
++msgstr "Остановить"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Start"
++msgstr "Запустить"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Update all now"
++msgstr "Обновить все сейчас"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Clear"
++msgstr "Очистить"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "sing-box %s does not run"
++msgstr "sing-box %s не работает"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "sing-box %s, runs for %t"
++msgstr "sing-box %s, работает %t"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"Restart HomeProxy: the configuration is made anew, then sing-box, the "
++"firewall rules and DNS start again. Restart sing-box only: with the "
++"configuration it has, the firewall rules stay as they are. Open connections "
++"through sing-box end with both."
++msgstr ""
++"Перезапустить HomeProxy: конфигурация создаётся заново, затем заново "
++"запускаются sing-box, правила firewall и DNS. Перезапустить только sing-box: "
++"с той же конфигурацией, правила firewall остаются как есть. Открытые "
++"соединения через sing-box обрываются в обоих случаях."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Rule sets by URL"
++msgstr "Наборы правил по ссылкам"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"The .srs and .json files and own lists the rules use. Without the button "
++"each one is downloaded again when its update interval has passed."
++msgstr ""
++"Файлы .srs и .json и свои списки, которые стоят в правилах. Без кнопки "
++"каждый скачивается заново, когда проходит его интервал обновления."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "AdGuard lists by URL"
++msgstr "Списки AdGuard по ссылкам"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"The lists in the AdGuard filter format the DNS rules use. When one has "
++"changed, their rule set is built again; sing-box takes it without a restart."
++msgstr ""
++"Списки в формате фильтров AdGuard, которые стоят в DNS-правилах. Если "
++"какой-то изменился, их набор правил собирается заново; sing-box берёт его "
++"без перезапуска."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "DNS cache"
++msgstr "Кэш DNS"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Of sing-box and of dnsmasq. The devices keep a cache of their own."
++msgstr "У sing-box и у dnsmasq. У самих устройств есть ещё свой кэш."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"The new configuration failed the check, what has run goes on. The reason is "
++"in the HomeProxy log below."
++msgstr ""
++"Новая конфигурация не прошла проверку, продолжает работать прежняя. Причина "
++"— в журнале HomeProxy ниже."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Nothing to run: no node is chosen and the server is off."
++msgstr "Запускать нечего: узел не выбран, сервер выключен."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "sing-box does not answer. The reason is in the logs below."
++msgstr "sing-box не отвечает. Причина — в журналах ниже."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Only the cache of dnsmasq: sing-box does not run."
++msgstr "Очищен только кэш dnsmasq: sing-box не работает."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"Only the cache of dnsmasq: sing-box clears its own one with the DNS journal, "
++"the history of node switches or the Clash API on."
++msgstr ""
++"Очищен только кэш dnsmasq: у sing-box его можно очистить, когда включён "
++"журнал DNS, история переключений узлов или Clash API."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Broken off. Look into the HomeProxy log below."
++msgstr "Прервано. Посмотрите журнал HomeProxy ниже."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Runs again after %s s, but its DNS does not answer."
++msgstr "Снова работает, прошло %s с, но DNS не отвечает."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Runs again after %s s."
++msgstr "Снова работает, прошло %s с."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Stopped."
++msgstr "Остановлено."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Could not be stopped."
++msgstr "Остановить не удалось."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Cleared."
++msgstr "Очищено."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Links: %d, updated: %d, unchanged: %d, failed: %d."
++msgstr "Ссылок: %d, обновлено: %d, без изменений: %d, не скачалось: %d."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "No links the running configuration uses."
++msgstr "В работающей конфигурации таких ссылок нет."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"Stop HomeProxy? Until it is started again, by hand or by a reboot, the "
++"traffic of LAN goes straight to WAN and dnsmasq answers DNS."
++msgstr ""
++"Остановить HomeProxy? Пока он не будет запущен снова — вручную или "
++"перезагрузкой роутера, — трафик LAN идёт прямо в WAN, а на DNS-запросы "
++"отвечает dnsmasq."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Links: %d, the oldest copy: %s"
++msgstr "Ссылок: %d, самая старая копия: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%d of %d"
++msgstr "%d из %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "In progress..."
++msgstr "Выполняется..."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The last download failed:"
++msgstr "Последнее скачивание не удалось:"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "the copy before is used"
++msgstr "используется прежняя копия"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "there is no copy, its rules do not apply"
++msgstr "копии нет, его правила не действуют"
+diff --git a/root/etc/homeproxy/scripts/fetch.uc b/root/etc/homeproxy/scripts/fetch.uc
+index 7af65690..ded607f4 100644
+--- a/root/etc/homeproxy/scripts/fetch.uc
++++ b/root/etc/homeproxy/scripts/fetch.uc
+@@ -131,13 +131,15 @@ function install(file, path, suffix) {
+  * returns what is wrong with a file or null. take(file, job), if there is one,
+  * first leaves in the file only what is kept of it, and returns the same.
+  * When a way brings no good file, the next one is tried. until: the time to
+- * end at. Returns { <name>: "updated", "unchanged" or an error }. */
+-export function fetch_all(jobs, until) {
++ * end at. seen(job, result), if there is one, hears of each result at once.
++ * Returns { <name>: "updated", "unchanged" or an error }. */
++export function fetch_all(jobs, until, seen) {
+ 	const curl = !!access('/usr/bin/curl');
+ 	let res = {}, left = [];
+ 	const done = (job, result) => {
+ 		res[job.name] = result;
+ 		writefile(`${FETCH_RUN}/${job.name}.state`, sprintf('%J\n', { time: time(), result: result }));
++		seen?.(job, result);
+ 	};
+ 
+ 	if (!length(jobs))
+diff --git a/root/etc/homeproxy/scripts/maintenance.uc b/root/etc/homeproxy/scripts/maintenance.uc
+new file mode 100755
+index 00000000..fa2ddf14
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/maintenance.uc
+@@ -0,0 +1,167 @@
++#!/usr/bin/ucode
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * The buttons of "Maintenance" on the page "Service Status" (rpcd
++ * maintenance): maintenance.uc <action>, in the background and one at a time.
++ * What is done now and how it ended is in maintenance.json, by the row of the
++ * page: { <row>: { action, time, busy, ok, ... } }; the texts are on the page.
++ */
++
++'use strict';
++
++import { access, open, popen, readfile, rename, writefile } from 'fs';
++
++import { getTime, HP_DIR, RUN_DIR, shellQuote } from 'homeproxy';
++import { dns_ask, ubus_call } from 'probe';
++
++const INIT = '/etc/init.d/homeproxy', STATE = RUN_DIR + '/maintenance.json';
++
++const lock = open(RUN_DIR + '/maintenance.lock', 'ae');
++if (!lock?.lock('xn'))
++	exit(1);
++
++function read_json(file) {
++	try {
++		return json(readfile(file) || 'null');
++	} catch (e) {
++		return null;
++	}
++}
++
++const action = ARGV[0], ROWS = {
++	restart: 'service', restart_core: 'service', stop: 'service', start: 'service',
++	update_sets: 'sets', update_adguard: 'adguard', flush_dns: 'dns'
++};
++const row = ROWS[action];
++if (!row)
++	exit(1);
++
++const begin = clock(true);
++const took = () => {
++	const now = clock(true);
++	return int((now[0] - begin[0]) * 1000 + (now[1] - begin[1]) / 1000000);
++};
++
++/* The other rows keep how they ended */
++function show(state) {
++	const all = read_json(STATE);
++	writefile(STATE + '.new', sprintf('%J\n', {
++		...(type(all) === 'object' ? all : {}),
++		[row]: { action: action, time: time(), took: took(), ...state }
++	}));
++	rename(STATE + '.new', STATE);
++}
++
++function log(msg) {
++	const logfile = open(`${RUN_DIR}/homeproxy.log`, 'a');
++	if (logfile) {
++		logfile.write(`${getTime()} [DAEMON] ${msg}\n`);
++		logfile.close();
++	}
++}
++
++const init = (command) => system(`${INIT} ${command} >/dev/null 2>&1`);
++
++/* === the service === */
++
++const conf = (name) => `${RUN_DIR}/sing-box-${name}.json`;
++
++/* The instances that have a configuration, by pid: null for one that does not
++ * run */
++function pids() {
++	const instances = ubus_call('service', 'list', { name: 'homeproxy' })?.homeproxy?.instances || {};
++	let res = {};
++	for (let name in [ 'c', 's' ])
++		if (access(conf(name))) {
++			const i = instances[`sing-box-${name}`];
++			res[name] = i?.running ? i.pid : null;
++		}
++	return res;
++}
++
++/* Up to 15 s until sing-box runs and is the same one a second later, then up
++ * to 20 s until its DNS answers */
++function started() {
++	let before = null;
++	for (let i = 0; i < 15; i++) {
++		const now = pids();
++		if (!length(now))
++			return { ok: false, error: 'nothing' };
++		if (!length(filter(values(now), (pid) => !pid)) && sprintf('%J', now) === before) {
++			if (!('c' in now))
++				return { ok: true };
++			const port = filter(read_json(conf('c'))?.inbounds || [], (b) => b?.tag === 'dns-in')[0]?.listen_port;
++			for (let since = time(); port && time() - since < 20; sleep(500)) {
++				const ms = dns_ask([ { server: '127.0.0.1', port: port } ])[0];
++				if (ms != null)
++					return { ok: true, dns: ms };
++			}
++			return { ok: true, dns: null };
++		}
++		before = sprintf('%J', now);
++		sleep(1000);
++	}
++	return { ok: false, error: 'down' };
++}
++
++function service() {
++	if (action === 'stop') {
++		init('stop');
++		const left = ubus_call('service', 'list', { name: 'homeproxy' })?.homeproxy?.instances || {};
++		return { ok: !length(filter(values(left), (i) => i?.running)) };
++	}
++	/* the settings are refused, what has run goes on: the log says why */
++	if (init(action) !== 0)
++		return { ok: false, error: 'refused' };
++	return started();
++}
++
++/* === downloads === */
++
++function update(kind) {
++	const fd = popen(`ucode -S ${HP_DIR}/scripts/update_rulesets.uc all ${kind} 2>/dev/null`);
++	let state = { total: 0, done: 0, updated: 0, unchanged: 0, failed: [] }, ended = false;
++	for (let line = fd?.read('line'); length(line); line = fd.read('line')) {
++		let e = null;
++		try {
++			e = json(line);
++		} catch (err) { }
++		if (e?.total != null)
++			state.total = e.total;
++		else if (e?.end)
++			ended = true;
++		else if (e?.label) {
++			state.done++;
++			if (e.result in [ 'updated', 'unchanged' ])
++				state[e.result]++;
++			else
++				push(state.failed, { label: e.label, result: e.result });
++		}
++		show({ busy: true, ...state });
++	}
++	fd?.close();
++	return { ok: ended && !length(state.failed), ...state, error: ended ? null : 'broken' };
++}
++
++/* === DNS cache === */
++
++/* sing-box by its Clash API, which is there with the setting for it, the DNS
++ * journal or the history of node switches; dnsmasq by SIGHUP */
++function flush_dns() {
++	const dnsmasq = system('killall -HUP dnsmasq >/dev/null 2>&1') === 0;
++	const api = read_json(conf('c'))?.experimental?.clash_api;
++	const port = match(api?.external_controller || '', /:([0-9]+)$/)?.[1];
++	if (!port || !access('/usr/bin/curl'))
++		return { ok: false, error: access(conf('c')) ? 'no-api' : 'stopped', dnsmasq: dnsmasq };
++	const ok = system(`/usr/bin/curl -fs -m 5 --noproxy '*' -o /dev/null -X POST ` +
++		(api.secret ? '-H ' + shellQuote('Authorization: Bearer ' + api.secret) + ' ' : '') +
++		shellQuote(`http://127.0.0.1:${port}/cache/dns/flush`) + ' >/dev/null 2>&1') === 0;
++	return { ok: ok, error: ok ? null : 'down', dnsmasq: dnsmasq };
++}
++
++show({ busy: true });
++log(`"${replace(action, '_', ' ')}" of the page "Service Status".`);
++const res = (row === 'service') ? service() :
++	(row === 'dns') ? flush_dns() : update((action === 'update_adguard') ? 'adguard' : 'sets');
++show({ busy: false, ...res });
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index dbd1e4d4..1d71e1c5 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -14,6 +14,10 @@
+  * - "local": only rebuilds (after a rule was added from the DNS journal);
+  * - "force <section>": downloads that list now (the button in LuCI), then
+  *   rebuilds;
++ * - "all adguard", "all sets" (maintenance.uc): downloads all lists in the
++ *   AdGuard filter format, or all other rule sets, the running configuration
++ *   uses, then rebuilds; prints { total }, { label, result } for each link
++ *   and { end } as lines of JSON;
+  * - "prune" (the init script, after a start): deletes the built rule sets
+  *   the running configuration does not have;
+  * - "direct": writes the addresses of the rule sets that go past sing-box for
+@@ -28,7 +32,7 @@
+ 
+ 'use strict';
+ 
+-import { mkdir, open, popen, readfile, rename, rmdir, stat, unlink, writefile } from 'fs';
++import { mkdir, open, popen, readfile, rename, rmdir, stat, stdout, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+ 
+ import { getTime, RUN_DIR } from 'homeproxy';
+@@ -73,6 +77,11 @@ function refresh() {
+ }
+ const label = (s) => `"${uci.get('homeproxy', s, 'label') || s}"`;
+ 
++function tell(what) {
++	stdout.write(sprintf('%J\n', what));
++	stdout.flush();
++}
++
+ /* Only what the running configuration uses is downloaded, or the one list
+  * asked for */
+ function download(section) {
+@@ -87,6 +96,25 @@ function download(section) {
+ 			log(`${j.label}: ${res[j.name]}`);
+ }
+ 
++/* "all": the ones not due yet too */
++function download_all(kind) {
++	const jobs = filter(ruleset_links(uci, fetch_running(RUN_DIR + '/sing-box-c.json')),
++		(j) => j.section in (manifest.links || []) &&
++			adguard_is(uci.get_all('homeproxy', j.section)) === (kind === 'adguard'));
++	let updated = 0, failed = 0;
++	tell({ total: length(jobs) });
++	fetch_all(jobs, null, (j, result) => {
++		if (result === 'updated')
++			updated++;
++		else if (result !== 'unchanged')
++			failed++;
++		if (result !== 'unchanged')
++			log(`${j.label}: ${result}`);
++		tell({ label: j.label, result: result });
++	});
++	log(`all ${(kind === 'adguard') ? 'AdGuard lists' : 'rule sets'} by URL: ${length(jobs)}, updated: ${updated}, failed: ${failed}`);
++}
++
+ /* The rule sets left out because of their files: one can be used now. When it
+  * is left out after that reload too, the same file brings no other one. */
+ function files_there() {
+@@ -227,18 +255,19 @@ function aliases_moved() {
+  * The others do not wait for it (a rule added from the DNS journal, a list
+  * added while another one is downloaded): they leave adguard.pending, and
+  * the run with the lock goes over the lists once more, with the settings as
+- * they are then. "force" waits. */
++ * they are then. "force" and "all" wait. */
+ function run(mode) {
+ 	const lst = stat(lock);
+ 	if (lst && time() - lst.mtime > 1800)
+ 		rmdir(lock);
++	const waits = ({ force: 60, all: 600 })[mode] || 0;
+ 	let locked = mkdir(lock);
+-	if (!locked && mode !== 'force') {
++	if (!locked && !waits) {
+ 		writefile(pending, '');
+ 		/* the other run may have ended meanwhile */
+ 		locked = mkdir(lock);
+ 	}
+-	for (let i = 0; !locked && i < 60 && mode === 'force'; i++) {
++	for (let i = 0; !locked && i < waits; i++) {
+ 		system('sleep 1');
+ 		locked = mkdir(lock);
+ 	}
+@@ -250,6 +279,8 @@ function run(mode) {
+ 		refresh();
+ 		if (first && mode === 'force')
+ 			download(only || ' ');
++		else if (first && mode === 'all')
++			download_all(only);
+ 		else if (!first || mode === 'update')
+ 			download();
+ 
+@@ -264,6 +295,8 @@ function run(mode) {
+ 		if (reload)
+ 			system('/etc/init.d/homeproxy reload bg >/dev/null 2>&1');
+ 		rmdir(lock);
++		if (first && mode === 'all')
++			tell({ end: true });
+ 	}
+ }
+ 
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 7d9e02cf..f282b975 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -886,6 +886,25 @@ restart() {
+ 	trial_watch
+ }
+ 
++# sing-box closes and opens the configuration it runs with once more: the
++# firewall rules, the routing and dnsmasq stay as they are. Without a client
++# that takes it so, everything restarts.
++extra_command "restart_core" "Restart only the sing-box client, with the configuration it has"
++restart_core() {
++	local dns_port took
++
++	procd_lock
++	config_load "$CONF"
++	config_get dns_port "infra" "dns_port" "5333"
++	if [ -e "$RUN_DIR/sing-box-c.json" ] && \
++	   took="$(ucode -S "$HP_DIR/scripts/reload_client.uc" "$dns_port" 2>>"$LOG_PATH")"; then
++		log "sing-box started again with the same configuration ($took ms)."
++		return 0
++	fi
++	log "sing-box could not start again by itself, the service restarts."
++	restart
++}
++
+ service_triggers() {
+ 	procd_add_reload_trigger "$CONF"
+ 	# procd reads "interface.*.up" as "interface" and anything after it, so
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index fcd2f1fb..38fd885a 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -9,8 +9,9 @@
+ 
+ import { access, error, glob, lsdir, lstat, open, popen, readfile, stat, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+-import { adguard_find, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
+-import { set_status } from '/etc/homeproxy/scripts/ruleset.uc';
++import { adguard_find, adguard_is, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
++import { fetch_state } from '/etc/homeproxy/scripts/fetch.uc';
++import { ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
+ 
+ /* Kanged from ucode/luci */
+ function shellquote(s) {
+@@ -57,6 +58,9 @@ function singbox_version() {
+ 	return features;
+ }
+ 
++/* The actions of "Maintenance" (maintenance.uc) */
++const MAINTENANCE = [ 'restart', 'restart_core', 'stop', 'start', 'update_sets', 'update_adguard', 'flush_dns' ];
++
+ /* "Check a domain" (rpcd dns_check): the DNS rules of the running
+  * configuration for a domain and a query type, without a query. The client
+  * (address, port, inbound...), the answer (ip_cidr...) and remote rule sets
+@@ -596,8 +600,8 @@ const methods = {
+ 		call: function(req) {
+ 			let url;
+ 			switch(req.args?.site) {
+-			case 'baidu':
+-				url = 'https://www.baidu.com';
++			case 'github':
++				url = 'https://github.com';
+ 				break;
+ 			case 'google':
+ 				url = 'https://www.google.com';
+@@ -1469,6 +1473,65 @@ const methods = {
+ 		}
+ 	},
+ 
++	/* "Maintenance": { action } begins one in the background (maintenance.uc),
++	 * without it only the state is asked for: what runs, the links of the
++	 * running configuration and how the last actions ended */
++	maintenance: {
++		args: { action: 'action' },
++		call: function(req) {
++			const action = req.args?.action, parse = (text) => {
++				try {
++					return json(text || 'null');
++				} catch (e) {
++					return null;
++				}
++			};
++			if (action && !(action in MAINTENANCE))
++				return { error: 'illegal action' };
++
++			system(`mkdir -p ${RUN_DIR}`);
++			const lock = open(`${RUN_DIR}/maintenance.lock`, 'ae');
++			let busy = !lock?.lock('xn'), begun = false;
++			lock?.close();
++			let rows = parse(readfile(`${RUN_DIR}/maintenance.json`)) || {};
++			/* one that has ended without a word */
++			if (!busy)
++				for (let name, row in rows)
++					if (row?.busy)
++						rows[name] = { ...row, busy: false, ok: false, error: 'broken' };
++			if (action && !busy)
++				busy = begun = (system(`ucode -S ${HP_DIR}/scripts/maintenance.uc ${shellquote(action)} >/dev/null 2>&1 &`) === 0);
++
++			const fd = popen(`ubus call service list '{"name":"homeproxy"}' 2>/dev/null`);
++			const instances = parse(fd?.read('all'))?.homeproxy?.instances || {};
++			fd?.close();
++			const pid = filter([ instances['sing-box-c'], instances['sing-box-s'] ], (i) => i?.running)[0]?.pid;
++			const start = split(match(readfile(`/proc/${pid}/stat`) || '', /^.*\) (.*)$/)?.[1] || '', ' ')[19];
++
++			const uci = cursor();
++			uci.load('homeproxy');
++			const used = parse(readfile(`${RUN_DIR}/adguard/manifest.json`))?.links || [];
++			let links = { sets: { count: 0, failed: [] }, adguard: { count: 0, failed: [] } };
++			for (let j in ruleset_links(uci, {})) {
++				if (!(j.section in used))
++					continue;
++				const l = links[adguard_is(uci.get_all('homeproxy', j.section)) ? 'adguard' : 'sets'];
++				const got = stat(j.path), last = fetch_state(j.name)?.result;
++				l.count++;
++				if (got?.size && (l.oldest == null || got.mtime < l.oldest))
++					l.oldest = got.mtime;
++				if (!got?.size || (last && !(last in [ 'updated', 'unchanged' ])))
++					push(l.failed, { label: j.label, result: last || 'not downloaded yet', copy: !!got?.size });
++			}
++
++			return {
++				busy: busy, begun: begun, rows: rows, links: links, now: time(),
++				version: singbox_version().version,
++				uptime: start ? max(0, int(+split(readfile('/proc/uptime'), ' ')[0] - +start / 100)) : null
++			};
++		}
++	},
++
+ 	singbox_generator: {
+ 		args: { type: 'type', params: 'params' },
+ 		call: function(req) {

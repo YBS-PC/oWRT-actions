@@ -1,0 +1,847 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 14:43:56 +0000
+Subject: [PATCH] feat: update sing-box-extended from the page "Service Status"
+Requires: 067-rule-sets-local-copies 074-self-check 078-maintenance
+
+With sing-box-extended installed, the section "Maintenance" has a row for it:
+a check for the last release of its author, an update to it and the way back
+to the version before or to the one of the firmware. Nothing is checked or
+downloaded without a click.
+
+The archive has to have the SHA-256 sum GitHub gives for it; the new file has
+to run on the router and to take the running configurations before it takes
+the place of the installed one, in one step (core_update.uc). When homeproxy
+does not start with it, or DNS that answered before does not answer any more,
+the version before is put back. /usr/bin/sing-box.prev keeps the version
+before, the one in /rom needs no copy. Flash has to have room for the new
+file and for the way back, else nothing changes.
+
+The field "GitHub token" is in this section now: it is used for this check
+too.
+---
+ .../resources/view/homeproxy/status.js        | 143 ++++++---
+ po/ru/homeproxy.po                            | 158 ++++++++++
+ root/etc/homeproxy/scripts/core_update.uc     | 280 ++++++++++++++++++
+ root/etc/homeproxy/scripts/maintenance.uc     |  28 +-
+ root/usr/share/rpcd/ucode/luci.homeproxy      |  25 +-
+ 5 files changed, 591 insertions(+), 43 deletions(-)
+ create mode 100644 root/etc/homeproxy/scripts/core_update.uc
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index ee891f99..c797dfe7 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -116,7 +116,18 @@ function getResVersion(o, type) {
+ /* "Maintenance" (rpcd maintenance): the buttons begin an action in the
+  * background, the page asks how far it is until it has ended. Each row shows
+  * how its last action ended since the reboot. */
++const callMaintenance = rpc.declare({
++	object: 'luci.homeproxy',
++	method: 'maintenance',
++	params: ['action'],
++	expect: { '': {} }
++});
++
+ const maintenance_buttons = {
++	core_check: _('Check for a new version'),
++	core_update: _('Update to %s'),
++	core_back: _('Return to %s'),
++	core_rom: _('Return to %s of the firmware'),
+ 	restart: _('Restart HomeProxy'),
+ 	restart_core: _('Restart sing-box only'),
+ 	stop: _('Stop'),
+@@ -134,6 +145,21 @@ const maintenance_rows = {
+ 			_('sing-box %s, runs for %t').format(st.version || '?', st.uptime),
+ 		description: _('Restart HomeProxy: the configuration is made anew, then sing-box, the firewall rules and DNS start again. Restart sing-box only: with the configuration it has, the firewall rules stay as they are. Open connections through sing-box end with both.')
+ 	},
++	core: {
++		title: 'sing-box-extended',
++		/* another core is updated in its own way */
++		hidden: (st) => !st.core,
++		buttons: (st) => {
++			const row = st.rows.core, back = st.core?.back, rom = st.core?.rom;
++			return [
++				...(st.version ? [ 'core_check' ] : []),
++				...((row?.checked && row.newer && row.from === st.version) ? [ [ 'core_update', row.to ] ] : []),
++				...((back && back !== st.version) ? [ [ 'core_back', back ] ] : []),
++				...((rom && rom !== st.version && rom !== back) ? [ [ 'core_rom', rom ] ] : [])
++			];
++		},
++		description: _('A new version comes from the releases of its author, only with the SHA-256 sum GitHub gives for it and after it has taken the running configuration. When HomeProxy does not work with it, the version before is put back by itself. A new firmware brings its own version.')
++	},
+ 	sets: {
+ 		title: _('Rule sets by URL'),
+ 		links: true,
+@@ -150,6 +176,51 @@ const maintenance_rows = {
+ 	}
+ };
+ 
++/* What core_update.uc does now, and what went wrong with it */
++function coreStage(row) {
++	switch (row.stage) {
++	case 'download':
++		return _('%s is downloaded: %d%% of %1024.1mB').format(row.to, row.done * 100 / (row.total || 1), row.total || 0);
++	case 'check':
++		return _('%s is checked...').format(row.to);
++	case 'restart':
++		return _('HomeProxy restarts with %s...').format(row.to);
++	case 'back':
++		return _('It does not work with %s, the version before is put back...').format(row.to);
++	default:
++		return _('Asking GitHub...');
++	}
++}
++
++function coreResult(row) {
++	const errors = {
++		'no-curl': _('It needs curl.'),
++		'no-answer': _('GitHub does not answer.'),
++		'limit': _('GitHub takes no more requests from this address now. Try again in an hour or set a GitHub token.'),
++		'token': _('GitHub does not take the GitHub token.'),
++		'no-release': _('The last release has no version of the usual kind.'),
++		'no-build': _('The last release has no file for this router.'),
++		'no-sum': _('GitHub gives no SHA-256 sum for the file, it is not used.'),
++		'no-memory': _('Not enough free memory for the download.'),
++		'download': _('The download failed.'),
++		'sum': _('The SHA-256 sum of the download is wrong, it is not used.'),
++		'archive': _('There is no sing-box in the download.'),
++		'no-space': _('Not enough free space on flash.'),
++		'no-version': _('There is no version to return to.'),
++		'does-not-run': _('%s does not run on this router, nothing has changed: %s').format(row.to, row.message || '?'),
++		'config': _('%s does not take the running configuration, nothing has changed: %s').format(row.to, row.message || '?'),
++		'put-back': _('HomeProxy does not work with %s, %s is put back. The reason is in the logs below.').format(row.to, row.from),
++		'not-put-back': _('HomeProxy does not work with %s, and %s could not be put back. The reason is in the logs below.').format(row.to, row.from)
++	};
++	if (row.error)
++		return [ errors[row.error] || row.error, maintenance_colors.bad ];
++	if (row.checked)
++		return row.newer ? [ _('There is a new version: %s.').format(row.to), maintenance_colors.good ] :
++			[ _('%s is the last version.').format(row.from), maintenance_colors.good ];
++	return [ row.off ? _('%s is in place of %s. HomeProxy was off and stays so.').format(row.to, row.from) :
++		_('HomeProxy works with %s now, it had %s.').format(row.to, row.from), maintenance_colors.good ];
++}
++
+ /* How an action has ended: [ text, color ] */
+ const maintenance_colors = { good: 'var(--success-color-medium, green)', bad: 'var(--error-color-medium, red)' };
+ 
+@@ -163,6 +234,8 @@ function maintenanceResult(row) {
+ 		'no-api': _('Only the cache of dnsmasq: sing-box clears its own one with the DNS journal, the history of node switches or the Clash API on.'),
+ 		'broken': _('Broken off. Look into the HomeProxy log below.')
+ 	};
++	if (row.action.startsWith('core_') && row.error !== 'broken')
++		return coreResult(row);
+ 	if (row.error)
+ 		return [ errors[row.error] || row.error, maintenance_colors.bad ];
+ 
+@@ -182,18 +255,13 @@ function maintenanceResult(row) {
+ 	}
+ }
+ 
+-function getMaintenance() {
+-	const callMaintenance = rpc.declare({
+-		object: 'luci.homeproxy',
+-		method: 'maintenance',
+-		params: ['action'],
+-		expect: { '': {} }
+-	});
+-
++function getMaintenance(state) {
+ 	let els = {};
+-	const run = (action) => {
++	const run = (action, version) => {
+ 		if (action === 'stop' && !confirm(_('Stop HomeProxy? Until it is started again, by hand or by a reboot, the traffic of LAN goes straight to WAN and dnsmasq answers DNS.')))
+ 			return;
++		if (version && !confirm(_('Put sing-box %s in place of the installed one? HomeProxy restarts with it, the connections through it end.').format(version)))
++			return;
+ 		return L.resolveDefault(callMaintenance(action), {}).then(show);
+ 	};
+ 
+@@ -202,6 +270,7 @@ function getMaintenance() {
+ 			return;
+ 		for (let name in maintenance_rows) {
+ 			const def = maintenance_rows[name], row = st.rows[name], links = def.links ? st.links?.[name] : null;
++			els[name].parentNode.style.display = def.hidden?.(st) ? 'none' : '';
+ 			let state = [], failed = [];
+ 			if (links) {
+ 				state.push(E('span', {}, links.count ? _('Links: %d, the oldest copy: %s').format(links.count,
+@@ -210,18 +279,18 @@ function getMaintenance() {
+ 			} else if (def.now)
+ 				state.push(E('span', {}, [ def.now(st) ]));
+ 			if (row?.busy)
+-				state.push(E('em', { 'class': 'spinning' }, row.total ? _('%d of %d').format(row.done, row.total) : _('In progress...')));
++				state.push(E('em', { 'class': 'spinning' }, (name === 'core') ? coreStage(row) : row.total ? _('%d of %d').format(row.done, row.total) : _('In progress...')));
+ 			else if (row) {
+ 				const [ text, color ] = maintenanceResult(row);
+ 				state.push(E('strong', { 'style': 'color:' + color }, [ '%s: %s'.format(new Date(row.time * 1000).toLocaleString(), text) ]));
+ 			}
+ 			dom.content(els[name], [
+-				...(def.buttons?.(st) || [ { sets: 'update_sets', adguard: 'update_adguard', dns: 'flush_dns' }[name] ]).map((action) => E('button', {
++				...(def.buttons?.(st) || [ { sets: 'update_sets', adguard: 'update_adguard', dns: 'flush_dns' }[name] ]).map((b) => [].concat(b)).map(([ action, version ]) => E('button', {
+ 					'class': 'btn cbi-button ' + ((action === 'stop') ? 'cbi-button-negative' : 'cbi-button-action'),
+ 					'style': 'margin: 0 4px 4px 0;',
+ 					'disabled': (st.busy || (links && !links.count)) ? true : null,
+-					'click': ui.createHandlerFn(this, run, action)
+-				}, [ maintenance_buttons[action] ])),
++					'click': ui.createHandlerFn(this, run, action, version)
++				}, [ maintenance_buttons[action].format(version) ])),
+ 				...state.map((s) => E('div', {}, s)),
+ 				...(failed.length ? [ E('div', { 'style': 'color:' + maintenance_colors.bad }, [ _('The last download failed:'),
+ 					E('ul', { 'style': 'margin: 0 0 0 1.5em;' }, failed.map((f) => E('li', {}, [ `${f.label}: ${f.result}; ${f.copy ? _('the copy before is used') : _('there is no copy, its rules do not apply')}` ]))) ]) ] : []),
+@@ -236,7 +305,7 @@ function getMaintenance() {
+ 		E('label', { 'class': 'cbi-value-title' }, maintenance_rows[name].title),
+ 		els[name] = E('div', { 'class': 'cbi-value-field' }, E('em', {}, _('Collecting data...')))
+ 	]));
+-	L.resolveDefault(callMaintenance(), {}).then(show);
++	(state?.rows ? Promise.resolve(state) : L.resolveDefault(callMaintenance(), {})).then(show);
+ 	return E(nodes);
+ }
+ 
+@@ -370,10 +439,10 @@ function usedResources() {
+ 
+ return view.extend({
+ 	load() {
+-		return uci.load('homeproxy');
++		return Promise.all([ L.resolveDefault(callMaintenance(), {}), uci.load('homeproxy') ]);
+ 	},
+ 
+-	render() {
++	render([ state ]) {
+ 		let m, s, o;
+ 
+ 		m = new form.Map('homeproxy');
+@@ -391,26 +460,17 @@ return view.extend({
+ 		s.anonymous = true;
+ 
+ 		o = s.option(form.DummyValue, '_maintenance');
+-		o.render = L.bind(getMaintenance, this);
++		o.render = () => {
++			/* once: the map is made again after an update of a resource */
++			const first = state;
++			state = null;
++			return getMaintenance(first);
++		};
+ 
+ 		const resources = usedResources();
+-		if (resources.length) {
+-			s = m.section(form.NamedSection, 'config', 'homeproxy', _('Resources management'));
+-			s.anonymous = true;
+-
+-			const titles = {
+-				china_ip4: _('China IPv4 list version'),
+-				china_ip6: _('China IPv6 list version'),
+-				china_list: _('China list version'),
+-				gfw_list: _('GFW list version')
+-			};
+-			resources.forEach((type) => {
+-				o = s.option(form.DummyValue, `_${type}_version`, titles[type]);
+-				o.cfgvalue = L.bind(getResVersion, this, o, type);
+-				o.rawhtml = true;
+-			});
+-
++		if (resources.length || state?.core) {
+ 			o = s.option(form.Value, 'github_token', _('GitHub token'));
++			o.description = _('For api.github.com. Optional: without it GitHub takes 60 requests an hour from one address. A token without any rights is enough.');
+ 			o.password = true;
+ 			o.renderWidget = function() {
+ 				let node = form.Value.prototype.renderWidget.apply(this, arguments);
+@@ -429,6 +489,23 @@ return view.extend({
+ 			}
+ 		}
+ 
++		if (resources.length) {
++			s = m.section(form.NamedSection, 'config', 'homeproxy', _('Resources management'));
++			s.anonymous = true;
++
++			const titles = {
++				china_ip4: _('China IPv4 list version'),
++				china_ip6: _('China IPv6 list version'),
++				china_list: _('China list version'),
++				gfw_list: _('GFW list version')
++			};
++			resources.forEach((type) => {
++				o = s.option(form.DummyValue, `_${type}_version`, titles[type]);
++				o.cfgvalue = L.bind(getResVersion, this, o, type);
++				o.rawhtml = true;
++			});
++		}
++
+ 		s = m.section(form.NamedSection, 'config', 'homeproxy');
+ 		s.anonymous = true;
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 2dd944cb..fdd07568 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -5284,3 +5284,161 @@ msgstr "используется прежняя копия"
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "there is no copy, its rules do not apply"
+ msgstr "копии нет, его правила не действуют"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Check for a new version"
++msgstr "Проверить новую версию"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Update to %s"
++msgstr "Обновить до %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Return to %s"
++msgstr "Вернуть %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Return to %s of the firmware"
++msgstr "Вернуть %s из прошивки"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"A new version comes from the releases of its author, only with the SHA-256 "
++"sum GitHub gives for it and after it has taken the running configuration. "
++"When HomeProxy does not work with it, the version before is put back by "
++"itself. A new firmware brings its own version."
++msgstr ""
++"Новая версия берётся из релизов её автора — только с той суммой SHA-256, "
++"которую даёт для неё GitHub, и только если она принимает работающую "
++"конфигурацию. Если HomeProxy с ней не работает, прежняя версия возвращается "
++"сама. В новой прошивке будет своя версия."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%s is downloaded: %d%% of %1024.1mB"
++msgstr "%s скачивается: %d%% из %1024.1mB"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%s is checked..."
++msgstr "%s проверяется..."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "HomeProxy restarts with %s..."
++msgstr "HomeProxy перезапускается с %s..."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "It does not work with %s, the version before is put back..."
++msgstr "С %s не работает, возвращается прежняя версия..."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Asking GitHub..."
++msgstr "Запрос к GitHub..."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "It needs curl."
++msgstr "Для этого нужен curl."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "GitHub does not answer."
++msgstr "GitHub не отвечает."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"GitHub takes no more requests from this address now. Try again in an hour or "
++"set a GitHub token."
++msgstr ""
++"GitHub сейчас не принимает больше запросов с этого адреса. Повторите через "
++"час или укажите GitHub-токен."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "GitHub does not take the GitHub token."
++msgstr "GitHub не принимает указанный GitHub-токен."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The last release has no version of the usual kind."
++msgstr "У последнего релиза версия необычного вида."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The last release has no file for this router."
++msgstr "В последнем релизе нет файла для этого роутера."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "GitHub gives no SHA-256 sum for the file, it is not used."
++msgstr "GitHub не даёт суммы SHA-256 для этого файла, он не используется."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Not enough free memory for the download."
++msgstr "Для скачивания не хватает свободной памяти."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The download failed."
++msgstr "Скачать не удалось."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "The SHA-256 sum of the download is wrong, it is not used."
++msgstr "Сумма SHA-256 скачанного файла не совпала, он не используется."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "There is no sing-box in the download."
++msgstr "В скачанном файле нет sing-box."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "Not enough free space on flash."
++msgstr "На флеш-памяти не хватает свободного места."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "There is no version to return to."
++msgstr "Возвращаться не к чему: другой версии нет."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%s does not run on this router, nothing has changed: %s"
++msgstr "%s не запускается на этом роутере, ничего не изменено: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%s does not take the running configuration, nothing has changed: %s"
++msgstr "%s не принимает работающую конфигурацию, ничего не изменено: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"HomeProxy does not work with %s, %s is put back. The reason is in the logs "
++"below."
++msgstr "С %s HomeProxy не работает, возвращена %s. Причина — в журналах ниже."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"HomeProxy does not work with %s, and %s could not be put back. The reason is "
++"in the logs below."
++msgstr ""
++"С %s HomeProxy не работает, а вернуть %s не удалось. Причина — в журналах "
++"ниже."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "There is a new version: %s."
++msgstr "Есть новая версия: %s."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%s is the last version."
++msgstr "%s — последняя версия."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "%s is in place of %s. HomeProxy was off and stays so."
++msgstr "%s установлена вместо %s. HomeProxy был остановлен и не запускался."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid "HomeProxy works with %s now, it had %s."
++msgstr "HomeProxy теперь работает с %s, раньше была %s."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"Put sing-box %s in place of the installed one? HomeProxy restarts with it, "
++"the connections through it end."
++msgstr ""
++"Поставить sing-box %s вместо установленного? HomeProxy перезапустится с ним, "
++"соединения через него оборвутся."
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"For api.github.com. Optional: without it GitHub takes 60 requests an hour "
++"from one address. A token without any rights is enough."
++msgstr ""
++"Для api.github.com. Необязателен: без него GitHub принимает 60 запросов в "
++"час с одного адреса. Достаточно токена без каких-либо прав."
+diff --git a/root/etc/homeproxy/scripts/core_update.uc b/root/etc/homeproxy/scripts/core_update.uc
+new file mode 100644
+index 00000000..f89991c1
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/core_update.uc
+@@ -0,0 +1,280 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Another version of sing-box-extended in place of the installed one
++ * (maintenance.uc): the last release of its author, or back to the version
++ * before or to the one of the firmware. A new version has to have the SHA-256
++ * sum GitHub gives for it, to run on this router and to take the running
++ * configuration before it is put in place, in one step. When homeproxy does
++ * not start with it or its DNS does not answer, the one before is put back.
++ *
++ * /usr/bin/sing-box.prev is the version before; the one of the firmware is in
++ * /rom and needs no copy. A sysupgrade brings the version of the new firmware.
++ */
++
++'use strict';
++
++import { access, mkdtemp, popen, readfile, rename, stat, unlink, writefile } from 'fs';
++import { cursor } from 'uci';
++
++import { fetch_running, fetch_ways } from 'fetch';
++import { RUN_DIR, shellQuote } from 'homeproxy';
++
++const API = 'https://api.github.com/repos/shtorm-7/sing-box-extended/releases/latest';
++const CORE = '/usr/bin/sing-box', NEW = CORE + '.new', PREV = CORE + '.prev', ROM = '/rom' + CORE;
++const ARCHS = { aarch64: 'arm64', x86_64: 'amd64', armv7l: 'armv7', riscv64: 'riscv64' };
++/* Left free on flash, bytes */
++const RESERVE = 16 * 1024 * 1024;
++
++const run = (cmd) => system(cmd + ' >/dev/null 2>&1') === 0;
++
++function output(cmd) {
++	const fd = popen(cmd + ' 2>&1');
++	const text = fd?.read('all') || '', code = fd ? fd.close() : 1;
++	return { ok: code === 0, text: trim(replace(text, /\x1b\[[0-9;]*m/g, '')) };
++}
++
++const last_line = (text) => replace(split(text, '\n')[-1], /^FATAL\[[0-9]+\] */, '');
++
++function version_of(file) {
++	return access(file) ? match(output(`${file} version`).text, /sing-box version ([^\n]+)/)?.[1] : null;
++}
++
++/* "1.14.10-extended-2.7.6" as numbers, null for another kind of version */
++function numbers(version) {
++	const m = match(version || '', /^([0-9]+)\.([0-9]+)\.([0-9]+)-extended-([0-9]+)\.([0-9]+)\.([0-9]+)$/);
++	return m ? map(slice(m, 1), (n) => int(n)) : null;
++}
++
++function newer(a, b) {
++	a = numbers(a);
++	b = numbers(b);
++	for (let i = 0; a && b && i < length(a); i++)
++		if (a[i] !== b[i])
++			return a[i] > b[i];
++	return false;
++}
++
++function free_space(dir) {
++	const m = match(output(`df -k ${dir} | tail -n 1`).text, / ([0-9]+) +[0-9]+% /);
++	return m ? int(m[1]) * 1024 : 0;
++}
++
++/* The ways of the downloads of rule sets: by the routing rules, directly */
++const ways = () => fetch_ways(fetch_running(RUN_DIR + '/sing-box-c.json'));
++const through = (way) => way ? `--noproxy '' -x ${shellQuote(way)} ` : '';
++
++/* The last release: { version, name, url, size, sum }, or { error } */
++function release(dir) {
++	if (!access('/usr/bin/curl'))
++		return { error: 'no-curl' };
++	const arch = ARCHS[output('uname -m').text];
++	if (!arch)
++		return { error: 'no-build' };
++
++	const uci = cursor(), token = uci.get('homeproxy', 'config', 'github_token');
++	writefile(dir + '/headers', 'Accept: application/vnd.github+json\n' + (token ? `Authorization: Bearer ${token}\n` : ''));
++	let code = null, refused = null, res = null;
++	for (let way in ways()) {
++		code = output(`/usr/bin/curl -sL --connect-timeout 10 --max-time 30 --max-filesize 8000000 ${through(way)}` +
++			`-H @${dir}/headers -o ${dir}/release -w '%{http_code}' ${API}`).text;
++		if (code === '200')
++			break;
++		if (code in [ '401', '403', '429' ])
++			refused ??= (code === '401') ? 'token' : 'limit';
++	}
++	try {
++		res = (code === '200') ? json(readfile(dir + '/release')) : null;
++	} catch (e) {
++		res = null;
++	}
++	if (!res)
++		return { error: refused || 'no-answer' };
++
++	/* made of its numbers: nothing else of the tag gets into commands */
++	const n = numbers(replace(res.tag_name || '', /^v/, ''));
++	if (!n || res.draft || res.prerelease)
++		return { error: 'no-release' };
++	const version = sprintf('%d.%d.%d-extended-%d.%d.%d', ...n);
++	const name = `sing-box-${version}-linux-${arch}`;
++	const asset = filter(res.assets || [], (a) => a?.name === name + '.tar.gz')[0];
++	const sum = match(asset?.digest || '', /^sha256:([0-9a-f]{64})$/)?.[1];
++	if (!asset || index(asset.browser_download_url || '', 'https://github.com/') !== 0)
++		return { error: 'no-build', version: version };
++	return { version: version, name: name, url: asset.browser_download_url, size: asset.size, sum: sum };
++}
++
++/* Downloads the archive, the page sees how far it is */
++function download(rel, dir, show) {
++	const file = dir + '/archive';
++	for (let way in ways()) {
++		for (let f in [ 'archive', 'code' ])
++			unlink(`${dir}/${f}`);
++		system(`( /usr/bin/curl -fsSL --connect-timeout 10 --max-time 900 --speed-limit 1000 --speed-time 30 ${through(way)}` +
++			`-o ${file} ${shellQuote(rel.url)}; echo $? > ${dir}/code ) >/dev/null 2>&1 & echo $! > ${dir}/pid`);
++		/* its shell writes how curl has ended, or it has been killed */
++		const shell = `/proc/${int(readfile(dir + '/pid'))}`;
++		for (let i = 0; i < 1900 && access(shell) && !access(dir + '/code'); i++) {
++			sleep(500);
++			show({ busy: true, stage: 'download', done: stat(file)?.size || 0, total: rel.size, to: rel.version });
++		}
++		sleep(100);
++		if (trim(readfile(dir + '/code') || '') === '0')
++			return true;
++	}
++	return false;
++}
++
++/* The new file runs here and takes the configurations homeproxy runs with */
++function wrong_with(version) {
++	const v = output(`${NEW} version`);
++	if (match(v.text, /sing-box version ([^\n]+)/)?.[1] !== version)
++		return { error: 'does-not-run', message: last_line(v.text) };
++	for (let name in [ 'c', 's' ]) {
++		const conf = `${RUN_DIR}/sing-box-${name}.json`;
++		const check = access(conf) ? output(`${NEW} --disable-color check --config ${conf}`) : null;
++		if (check && !check.ok)
++			return { error: 'config', message: last_line(check.text) };
++	}
++	return null;
++}
++
++const is_rom = () => access(ROM) && run(`cmp -s ${CORE} ${ROM}`);
++
++/* Bytes a new file of this size needs on flash. Without a copy of the version
++ * before, the way back is a copy of the one of the firmware: next to the new
++ * file, which runs until then and keeps its place. */
++const needs = (size) => size + RESERVE + (is_rom() ? stat(ROM).size : 0);
++
++/* The version before the installed one is deleted when that is enough */
++function make_room(size) {
++	const need = needs(size), free = free_space('/usr/bin');
++	if (free >= need)
++		return true;
++	if (free + (stat(PREV)?.size || 0) < need)
++		return false;
++	unlink(PREV);
++	return free_space('/usr/bin') >= need;
++}
++
++/* The new file takes the place of the installed one, which becomes the one
++ * before; there is a whole sing-box at any moment. */
++function put() {
++	let moved = false;
++	run(`{ fsync ${NEW} || sync; }`);
++	if (is_rom())
++		unlink(PREV);
++	else if (!run(`ln -f ${CORE} ${PREV}`) && !(moved = rename(CORE, PREV)))
++		return false;
++	if (rename(NEW, CORE))
++		return true;
++	if (moved)
++		rename(PREV, CORE);
++	return false;
++}
++
++function put_back() {
++	if (access(PREV))
++		return !!rename(PREV, CORE);
++	return run(`cp ${ROM} ${NEW} && cmp -s ${ROM} ${NEW} && { fsync ${NEW} || sync; }`) && !!rename(NEW, CORE);
++}
++
++/* The file NEW in place and homeproxy with it, or everything as before */
++function change(from, to, ctx) {
++	const wrong = wrong_with(to);
++	if (wrong)
++		return { ok: false, ...wrong };
++
++	const running = ctx.running(), answered = running && ctx.answers();
++	ctx.show({ busy: true, stage: 'restart', to: to });
++	if (!put())
++		return { ok: false, error: 'no-space' };
++	ctx.log(`sing-box ${from} is replaced with ${to}.`);
++	if (!running)
++		return { ok: true, off: true };
++
++	const res = ctx.restart('restart');
++	/* DNS that has not answered before is not the fault of the new one */
++	if (res.ok && (res.dns != null || !answered))
++		return res;
++
++	ctx.show({ busy: true, stage: 'back', to: to });
++	const back = put_back();
++	ctx.log(`Error: homeproxy does not work with sing-box ${to} (${res.error || 'DNS does not answer'}), ${from} is ${back ? '' : 'not '}put back.`);
++	/* a refused configuration has not stopped the old one */
++	if (back)
++		ctx.restart((res.error === 'refused') ? 'reload' : 'restart');
++	return { ok: false, error: back ? 'put-back' : 'not-put-back', message: res.error || 'dns' };
++}
++
++function update(dir, ctx) {
++	const from = version_of(CORE);
++	ctx.show({ busy: true, stage: 'ask' });
++	if (!numbers(from))
++		return { ok: false, error: 'other-core' };
++	const rel = release(dir);
++	if (rel.error)
++		return { ok: false, ...rel };
++	const about = { from: from, to: rel.version, newer: newer(rel.version, from) };
++	if (ctx.action === 'core_check' || !about.newer)
++		return { ok: true, checked: true, ...about };
++	if (!rel.sum)
++		return { ok: false, error: 'no-sum', ...about };
++
++	if (free_space(dir) < rel.size + RESERVE)
++		return { ok: false, error: 'no-memory', ...about };
++	if (!download(rel, dir, ctx.show))
++		return { ok: false, error: 'download', ...about };
++	ctx.show({ busy: true, stage: 'check', to: rel.version });
++	const archive = dir + '/archive', member = `${rel.name}/sing-box`;
++	if (split(output(`sha256sum ${archive}`).text, ' ')[0] !== rel.sum)
++		return { ok: false, error: 'sum', ...about };
++
++	/* -rwxr-xr-x user/group 100343932 2026-01-31 12:00 name */
++	const size = int(match(output(`tar -tvzf ${archive} ${shellQuote(member)}`).text, /^-[^ ]+ +[^ ]+ +([0-9]+) /)?.[1]);
++	if (!size)
++		return { ok: false, error: 'archive', ...about };
++	unlink(NEW);
++	if (!make_room(size))
++		return { ok: false, error: 'no-space', ...about };
++	if (!run(`{ tar -xzOf ${archive} ${shellQuote(member)} > ${NEW}; } 2>/dev/null && chmod 755 ${NEW}`) || stat(NEW)?.size !== size)
++		return { ok: false, error: 'no-space', ...about };
++	unlink(archive);
++	return { ...change(from, rel.version, ctx), ...about };
++}
++
++/* back: the version before, which changes places with the installed one.
++ * rom: the one of the firmware, the other ones make room after that. */
++function go_back(kind, ctx) {
++	const from = version_of(CORE) || '?', file = (kind === 'rom') ? ROM : PREV, to = version_of(file);
++	if (!to)
++		return { ok: false, error: 'no-version' };
++	ctx.show({ busy: true, stage: 'check', to: to });
++	unlink(NEW);
++	if (kind === 'rom') {
++		if (!make_room(stat(ROM).size) || !run(`cp ${ROM} ${NEW} && cmp -s ${ROM} ${NEW}`))
++			return { ok: false, error: 'no-space', from: from, to: to };
++	} else if (!rename(PREV, NEW))
++		return { ok: false, error: 'no-space', from: from, to: to };
++	const res = { ...change(from, to, ctx), from: from, to: to };
++	if (kind === 'rom' && res.ok)
++		unlink(PREV);
++	else if (kind !== 'rom' && access(NEW))
++		rename(NEW, PREV);
++	return res;
++}
++
++/* ctx: action, show(state), log(message), running(), answers(),
++ * restart(command of the init script) */
++export function core_action(ctx) {
++	/* what a killed one has left; only one runs at a time */
++	run('rm -rf /tmp/homeproxy-core.*');
++	/* only for root, the token is there */
++	const dir = mkdtemp('/tmp/homeproxy-core.XXXXXX');
++	if (!dir)
++		return { ok: false, error: 'no-memory' };
++	const res = (ctx.action === 'core_back') ? go_back('prev', ctx) : (ctx.action === 'core_rom') ? go_back('rom', ctx) : update(dir, ctx);
++	run(`rm -rf ${dir}`);
++	unlink(NEW);
++	return res;
++};
+diff --git a/root/etc/homeproxy/scripts/maintenance.uc b/root/etc/homeproxy/scripts/maintenance.uc
+index fa2ddf14..3760293e 100755
+--- a/root/etc/homeproxy/scripts/maintenance.uc
++++ b/root/etc/homeproxy/scripts/maintenance.uc
+@@ -12,6 +12,7 @@
+ 
+ import { access, open, popen, readfile, rename, writefile } from 'fs';
+ 
++import { core_action } from 'core_update';
+ import { getTime, HP_DIR, RUN_DIR, shellQuote } from 'homeproxy';
+ import { dns_ask, ubus_call } from 'probe';
+ 
+@@ -31,7 +32,8 @@ function read_json(file) {
+ 
+ const action = ARGV[0], ROWS = {
+ 	restart: 'service', restart_core: 'service', stop: 'service', start: 'service',
+-	update_sets: 'sets', update_adguard: 'adguard', flush_dns: 'dns'
++	update_sets: 'sets', update_adguard: 'adguard', flush_dns: 'dns',
++	core_check: 'core', core_update: 'core', core_back: 'core', core_rom: 'core'
+ };
+ const row = ROWS[action];
+ if (!row)
+@@ -80,6 +82,12 @@ function pids() {
+ 	return res;
+ }
+ 
++/* The answer of the DNS of sing-box itself, in ms */
++function answers() {
++	const port = filter(read_json(conf('c'))?.inbounds || [], (b) => b?.tag === 'dns-in')[0]?.listen_port;
++	return port ? dns_ask([ { server: '127.0.0.1', port: port } ])[0] : null;
++}
++
+ /* Up to 15 s until sing-box runs and is the same one a second later, then up
+  * to 20 s until its DNS answers */
+ function started() {
+@@ -91,9 +99,8 @@ function started() {
+ 		if (!length(filter(values(now), (pid) => !pid)) && sprintf('%J', now) === before) {
+ 			if (!('c' in now))
+ 				return { ok: true };
+-			const port = filter(read_json(conf('c'))?.inbounds || [], (b) => b?.tag === 'dns-in')[0]?.listen_port;
+-			for (let since = time(); port && time() - since < 20; sleep(500)) {
+-				const ms = dns_ask([ { server: '127.0.0.1', port: port } ])[0];
++			for (let since = time(); time() - since < 20; sleep(500)) {
++				const ms = answers();
+ 				if (ms != null)
+ 					return { ok: true, dns: ms };
+ 			}
+@@ -105,16 +112,16 @@ function started() {
+ 	return { ok: false, error: 'down' };
+ }
+ 
++/* When the settings are refused, what has run goes on: the log says why */
++const again = (command) => (init(command) === 0) ? started() : { ok: false, error: 'refused' };
++
+ function service() {
+ 	if (action === 'stop') {
+ 		init('stop');
+ 		const left = ubus_call('service', 'list', { name: 'homeproxy' })?.homeproxy?.instances || {};
+ 		return { ok: !length(filter(values(left), (i) => i?.running)) };
+ 	}
+-	/* the settings are refused, what has run goes on: the log says why */
+-	if (init(action) !== 0)
+-		return { ok: false, error: 'refused' };
+-	return started();
++	return again(action);
+ }
+ 
+ /* === downloads === */
+@@ -163,5 +170,10 @@ function flush_dns() {
+ show({ busy: true });
+ log(`"${replace(action, '_', ' ')}" of the page "Service Status".`);
+ const res = (row === 'service') ? service() :
++	(row === 'core') ? core_action({
++		action: action, show: show, log: log, restart: again,
++		running: () => length(filter(values(pids()), (pid) => pid)) > 0,
++		answers: () => answers() != null
++	}) :
+ 	(row === 'dns') ? flush_dns() : update((action === 'update_adguard') ? 'adguard' : 'sets');
+ show({ busy: false, ...res });
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 38fd885a..e06aab44 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -59,7 +59,23 @@ function singbox_version() {
+ }
+ 
+ /* The actions of "Maintenance" (maintenance.uc) */
+-const MAINTENANCE = [ 'restart', 'restart_core', 'stop', 'start', 'update_sets', 'update_adguard', 'flush_dns' ];
++const MAINTENANCE = [ 'restart', 'restart_core', 'stop', 'start', 'update_sets', 'update_adguard', 'flush_dns',
++	'core_check', 'core_update', 'core_back', 'core_rom' ];
++
++/* The version of another sing-box, kept the same way */
++let core_known = {};
++
++function core_version(path) {
++	const st = stat(path), file = st ? join(' ', [ st.inode, st.size, st.mtime ]) : null;
++	if (!file)
++		return null;
++	if (core_known[path]?.file !== file) {
++		const fd = popen(`${path} version 2>/dev/null`);
++		core_known[path] = { file: file, version: match(fd?.read('all') || '', /sing-box version ([^\n]+)/)?.[1] };
++		fd?.close();
++	}
++	return core_known[path].version;
++}
+ 
+ /* "Check a domain" (rpcd dns_check): the DNS rules of the running
+  * configuration for a domain and a query type, without a query. The client
+@@ -1524,9 +1540,14 @@ const methods = {
+ 					push(l.failed, { label: j.label, result: last || 'not downloaded yet', copy: !!got?.size });
+ 			}
+ 
++			const version = singbox_version().version;
++			const back = core_version('/usr/bin/sing-box.prev'), rom = core_version('/rom/usr/bin/sing-box');
+ 			return {
+ 				busy: busy, begun: begun, rows: rows, links: links, now: time(),
+-				version: singbox_version().version,
++				version: version,
++				/* the versions sing-box-extended can go back to (core_update.uc),
++				 * also from a file that does not run */
++				core: match(version || back || rom || '', /-extended-/) ? { back: back, rom: rom } : null,
+ 				uptime: start ? max(0, int(+split(readfile('/proc/uptime'), ' ')[0] - +start / 100)) : null
+ 			};
+ 		}

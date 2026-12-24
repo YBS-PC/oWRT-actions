@@ -4,7 +4,7 @@ Date: Mon, 12 Oct 2026 13:10:35 +0000
 Subject: [PATCH] feat(client): xhttp transport with sing-box-extended
 
 Build-If: variant=homeproxy sb=extended
-Requires: 056-core-probe 068-skip-broken-entries
+Requires: 056-core-probe 068-skip-broken-entries 078-maintenance
 
 The xhttp transport of Xray is in sing-box-extended and podkop-engine,
 not in the official sing-box. Support it where the core has it:
@@ -699,18 +699,18 @@ index 9e7a3ea6..99d0191d 100755
  				config.ws_host = uri.host;
  				config.ws_path = uri.path;
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index fcd2f1fb..01628ca2 100644
+index e06aab44..24e50208 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
-@@ -11,6 +11,7 @@ import { access, error, glob, lsdir, lstat, open, popen, readfile, stat, unlink,
- import { cursor } from 'uci';
- import { adguard_find, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
- import { set_status } from '/etc/homeproxy/scripts/ruleset.uc';
+@@ -12,6 +12,7 @@ import { cursor } from 'uci';
+ import { adguard_find, adguard_is, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
+ import { fetch_state } from '/etc/homeproxy/scripts/fetch.uc';
+ import { ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
 +import { core_has_xhttp } from '/etc/homeproxy/scripts/singbox.uc';
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1526,6 +1527,7 @@ const methods = {
+@@ -1610,6 +1611,7 @@ const methods = {
  			features.hp_has_tcp_brutal = hasKernelModule('brutal.ko');
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
