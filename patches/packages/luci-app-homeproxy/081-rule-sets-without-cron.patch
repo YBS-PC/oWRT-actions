@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 16:02:49 +0000
+Subject: [PATCH] feat: check the rule sets by URL without cron
+Requires: 021-log-keep-tail 027-adguard-rule-sets 067-rule-sets-local-copies 069-reload-in-place 070-own-list-links
+
+The hourly run of update_rulesets.uc had a line in the crontab of the
+router. Now clean_log.sh starts it, a process homeproxy has anyway: every
+twentieth round of three minutes. It ends with homeproxy, and a run is not
+started when the running configuration has nothing to update.
+
+The line of before is deleted at the next start. The crontab holds a line of
+homeproxy only while the automatic update of the subscriptions is on, and
+cron is left alone when there is none.
+
+update_rulesets.uc may restart homeproxy. It leaves the cgroup of the
+instance it is started from: newer versions of procd end all processes of
+the cgroup with the instance, and homeproxy would stay stopped. The same
+for the update of the subscriptions, started by cron: homeproxy restarts
+cron, and the update would end halfway.
+---
+ root/etc/homeproxy/scripts/clean_log.sh       | 21 ++++++++
+ root/etc/homeproxy/scripts/update_crond.sh    |  4 ++
+ root/etc/homeproxy/scripts/update_rulesets.uc |  8 +--
+ root/etc/init.d/homeproxy                     | 49 ++++++++++---------
+ 4 files changed, 55 insertions(+), 27 deletions(-)
+
+diff --git a/root/etc/homeproxy/scripts/clean_log.sh b/root/etc/homeproxy/scripts/clean_log.sh
+index f0cae464..838587ae 100755
+--- a/root/etc/homeproxy/scripts/clean_log.sh
++++ b/root/etc/homeproxy/scripts/clean_log.sh
+@@ -14,8 +14,29 @@ main_log_file="/var/run/$NAME/$NAME.log"
+ singc_log_file="/var/run/$NAME/sing-box-c.log"
+ sings_log_file="/var/run/$NAME/sing-box-s.log"
+ 
++# Rule sets and lists by URL, if the running configuration has any: which of
++# them are due (update_rulesets.uc). It may restart homeproxy, and procd may
++# end all that is in the cgroup of this instance then, so it leaves that one.
++update_rulesets() {
++	[ -e "/var/run/$NAME/sing-box-c.json" ] || return 0
++	grep -qsE '"(active|aliases)": true' "/var/run/$NAME/adguard/manifest.json" || return 0
++	(
++		[ ! -e "/sys/fs/cgroup/cgroup.procs" ] || echo 0 > "/sys/fs/cgroup/cgroup.procs"
++		exec ucode -S "/etc/$NAME/scripts/update_rulesets.uc"
++	) >"/dev/null" 2>&1 &
++}
++
++rounds=0
+ while true; do
+ 	sleep 180
++
++	# once an hour
++	rounds="$((rounds + 1))"
++	if [ "$rounds" -ge 20 ]; then
++		rounds=0
++		update_rulesets
++	fi
++
+ 	for i in "$main_log_file" "$singc_log_file" "$sings_log_file"; do
+ 		[ -s "$i" ] || continue
+ 		[ "$(( $(ls -l "$i" | awk -F ' ' '{print $5}') / 1024 >= log_max_size))" -eq "0" ] && continue
+diff --git a/root/etc/homeproxy/scripts/update_crond.sh b/root/etc/homeproxy/scripts/update_crond.sh
+index d3c608ab..90caceb0 100755
+--- a/root/etc/homeproxy/scripts/update_crond.sh
++++ b/root/etc/homeproxy/scripts/update_crond.sh
+@@ -5,6 +5,10 @@
+ 
+ SCRIPTS_DIR="/etc/homeproxy/scripts"
+ 
++# The update restarts homeproxy, homeproxy restarts cron, and procd may end
++# all that is in the cgroup of cron then: this script leaves that one
++[ ! -e "/sys/fs/cgroup/cgroup.procs" ] || echo 0 > "/sys/fs/cgroup/cgroup.procs"
++
+ for i in "china_ip4" "china_ip6" "gfw_list" "china_list"; do
+ 	"$SCRIPTS_DIR"/update_resources.sh "$i"
+ done
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index 1d71e1c5..272e627e 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -4,10 +4,10 @@
+  *
+  * Rule sets with files (ruleset.uc) and in the AdGuard filter format
+  * (adguard.uc):
+- * - without an argument (cron): downloads the rule sets and lists by URL
+- *   whose update interval has passed, then rebuilds the AdGuard rule sets and
+- *   the own lists of the running configuration whose text changed. sing-box
+- *   takes a changed file by itself;
++ * - without an argument (clean_log.sh, once an hour): downloads the rule sets
++ *   and lists by URL whose update interval has passed, then rebuilds the
++ *   AdGuard rule sets and the own lists of the running configuration whose
++ *   text changed. sing-box takes a changed file by itself;
+  * - "start" (the init script, after a start): the same after 30 s. When
+  *   something is left out of the running configuration, after 5 s and then
+  *   again and again for 40 minutes, with growing pauses, until it is there;
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index f282b975..dfe473e1 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -65,35 +65,34 @@ restart_dnsmasq_if_changed() {
+ 	fi
+ }
+ 
+-# The cron jobs of the settings, cron restarts only when they changed.
+-set_cron_jobs() {
+-	local jobs="" auto_update auto_update_time
++# The cron job of the settings, cron restarts only when it changed. The line
++# "_rulesets" is one of before: clean_log.sh does its work now.
++CRON_LINES="#${CONF}_(autosetup|rulesets)"
++set_cron_job() {
++	local job="" auto_update auto_update_time
+ 
+ 	# Auto update
+ 	config_get_bool auto_update "subscription" "auto_update" "0"
+ 	if [ "$auto_update" = "1" ]; then
+ 		config_get auto_update_time "subscription" "auto_update_time" "2"
+-		jobs="0 $auto_update_time * * * $HP_DIR/scripts/update_crond.sh #${CONF}_autosetup"
++		job="0 $auto_update_time * * * $HP_DIR/scripts/update_crond.sh #${CONF}_autosetup"
+ 	fi
+ 
+-	# Rule sets and lists by URL: update_rulesets.uc downloads them and
+-	# rebuilds the AdGuard rule sets whose text changed; hourly, and after
+-	# the start, sooner when something is left out of the configuration.
+-	# The same for local DNS records naming another name: their addresses.
+-	if grep -qsE '"(active|aliases)": true' "$RUN_DIR/adguard/manifest.json"; then
+-		jobs="${jobs:+$jobs\n}17 * * * * ucode -S $HP_DIR/scripts/update_rulesets.uc #${CONF}_rulesets"
+-		if grep -qsE '"(remote|aliases)": true' "$RUN_DIR/adguard/manifest.json"; then
+-			ucode -S "$HP_DIR/scripts/update_rulesets.uc" start 1000>&- >"/dev/null" 2>&1 &
+-		fi
+-	fi
+-
+-	jobs="$(echo -e "$jobs")"
+-	[ "$jobs" != "$(grep -sE "#${CONF}_(autosetup|rulesets)" "/etc/crontabs/root")" ] || return 0
+-	sed -i -e "/#${CONF}_autosetup/d" -e "/#${CONF}_rulesets/d" "/etc/crontabs/root" 2>"/dev/null"
+-	[ -z "$jobs" ] || echo "$jobs" >> "/etc/crontabs/root"
++	[ "$job" != "$(grep -sE "$CRON_LINES" "/etc/crontabs/root")" ] || return 0
++	sed -i -E "/$CRON_LINES/d" "/etc/crontabs/root" 2>"/dev/null"
++	[ -z "$job" ] || echo "$job" >> "/etc/crontabs/root"
+ 	/etc/init.d/cron restart >"/dev/null" 2>&1
+ }
+ 
++# Rule sets and lists by URL: update_rulesets.uc downloads them and rebuilds
++# the AdGuard rule sets whose text changed; hourly (clean_log.sh), and after
++# the start, sooner when something is left out of the configuration. The same
++# for local DNS records naming another name: their addresses.
++update_after_start() {
++	grep -qsE '"(remote|aliases)": true' "$RUN_DIR/adguard/manifest.json" || return 0
++	ucode -S "$HP_DIR/scripts/update_rulesets.uc" start 1000>&- >"/dev/null" 2>&1 &
++}
++
+ # The addresses of rule sets that go past sing-box (ruleset.uc): the firewall
+ # rules include the files. "apply": into the running rules too.
+ direct_addresses() {
+@@ -213,7 +212,8 @@ start_service() {
+ 			return 1
+ 		fi
+ 
+-		set_cron_jobs
++		set_cron_job
++		update_after_start
+ 
+ 		# DNSMasq rules
+ 		local ipv6_support dns_port
+@@ -479,8 +479,10 @@ start_service() {
+ }
+ 
+ stop_service() {
+-	sed -i -e "/#${CONF}_autosetup/d" -e "/#${CONF}_rulesets/d" "/etc/crontabs/root" 2>"/dev/null"
+-	/etc/init.d/cron restart >"/dev/null" 2>&1
++	if grep -qsE "$CRON_LINES" "/etc/crontabs/root"; then
++		sed -i -E "/$CRON_LINES/d" "/etc/crontabs/root"
++		/etc/init.d/cron restart >"/dev/null" 2>&1
++	fi
+ 
+ 	# Setup firewall
+ 	# Load config
+@@ -848,7 +850,8 @@ reload_in_place() {
+ 	direct_addresses apply
+ 	trial_settings
+ 
+-	set_cron_jobs
++	set_cron_job
++	update_after_start
+ 	service_started
+ 	snapshot_take "auto"
+ 	return 0
