@@ -1,0 +1,2412 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 13:19:04 +0000
+Subject: [PATCH] feat(view): pages "DNS Status" and "Self-check"
+Requires: 028-dns-journal 030-adguard-state-journal-view 032-dns-check-journal-stats 036-journal-client-names 042-dns-sd-local 043-route-check 044-config-snapshots 045-dns-journal-options 049-dns-speed-test 050-journal-buttons-background 051-journal-own-rules 053-domain-check-in-time 054-restart-once 057-journal-and-checks-faster 062-text-not-html 065-own-rule-set 066-journal-layout 071-direct-rule-sets 072-auto-rollback 073-node-history 074-self-check
+
+The page "Service Status" had nine sections. "DNS Status" now has the speed
+of the DNS servers and the DNS journal, "Self-check" has the self-check, the
+check of a domain or an address, the snapshots of the settings and the
+history of node switches. The connection check, the resources and the logs
+stay on "Service Status". Each page asks only for what it shows.
+
+The sections themselves are the same. The check of a domain is a module of
+its own (homeproxy/domain_check.js): a click on a domain in the DNS journal
+opens it in a window over the journal, which keeps its filter.
+---
+ .../resources/homeproxy/domain_check.js       |  292 +++++
+ .../resources/view/homeproxy/check.js         |  404 +++++++
+ .../resources/view/homeproxy/client.js        |   10 +-
+ .../resources/view/homeproxy/dns.js           |  396 +++++++
+ .../resources/view/homeproxy/status.js        | 1019 -----------------
+ po/ru/homeproxy.po                            |   47 +-
+ root/etc/homeproxy/scripts/self_check.uc      |    2 +-
+ root/etc/init.d/homeproxy                     |    2 +-
+ .../share/luci/menu.d/luci-app-homeproxy.json |   16 +
+ 9 files changed, 1138 insertions(+), 1050 deletions(-)
+ create mode 100644 htdocs/luci-static/resources/homeproxy/domain_check.js
+ create mode 100644 htdocs/luci-static/resources/view/homeproxy/check.js
+ create mode 100644 htdocs/luci-static/resources/view/homeproxy/dns.js
+
+diff --git a/htdocs/luci-static/resources/homeproxy/domain_check.js b/htdocs/luci-static/resources/homeproxy/domain_check.js
+new file mode 100644
+index 00000000..c3d6953a
+--- /dev/null
++++ b/htdocs/luci-static/resources/homeproxy/domain_check.js
+@@ -0,0 +1,292 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * "Check a domain or an address" (rpcd dns_check, route_check): the DNS rules
++ * and the routing rules of the running configuration that apply to it. The
++ * page "Self-check" has it, the DNS journal opens it for one of its domains.
++ */
++
++'use strict';
++'require baseclass';
++'require dom';
++'require rpc';
++'require uci';
++'require ui';
++'require validation';
++
++/* The fields, the button and the answer; with a domain it is checked at once */
++function checkForm(domain, type) {
++	const callDnsCheck = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'dns_check',
++		params: ['domain', 'type'],
++		expect: { '': {} }
++	});
++	const callRouteCheck = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'route_check',
++		params: ['target', 'network', 'port'],
++		expect: { '': {} }
++	});
++
++	const domain_el = E('input', {
++		'type': 'text',
++		'class': 'cbi-input-text',
++		'style': 'width: 20em;',
++		'placeholder': 'www.example.com'
++	});
++	const type_el = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto; margin-left: 4px;' },
++		['A', 'AAAA', 'HTTPS'].map((t) => E('option', { 'value': t }, t)));
++	const net_el = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto; margin-left: 4px;' },
++		['tcp', 'udp'].map((t) => E('option', { 'value': t }, t.toUpperCase())));
++	const port_el = E('input', {
++		'type': 'number',
++		'class': 'cbi-input-text',
++		'style': 'width: 6em; margin-left: 4px;',
++		'min': '1',
++		'max': '65535',
++		'value': '443',
++		'title': _('Port')
++	});
++	const result_el = E('div', { 'style': 'margin-top: 8px;' });
++	const route_el = E('div', { 'style': 'margin-top: 8px;' });
++
++	const deps = {
++		'client': _('the client'),
++		'answer': _('the answer of the DNS server'),
++		'regex': _('a regex sing-box takes and this check does not'),
++		'other': _('other conditions')
++	};
++	const setText = (rs) => {
++		const state = (rs[1] === true) ? _('matches') : (rs[1] === false) ? _('does not match') :
++			(rs[2] === 'remote') ? _('remote, not checked') : (rs[2] === 'time') ? _('not checked: no time left') :
++			(rs[2] === 'client') ? _('depends on the client') : _('no file');
++		return '%s (%s)'.format(rs[0], state);
++	};
++	const marks = {
++		'exception': _('exception'),
++		'answer': _('answer'),
++		'unused': _('left out by sing-box')
++	};
++	const actionText = (s) => {
++		switch (s.action) {
++		case 'route':
++			return _('DNS server %s').format(s.server || '?') +
++				((s.section && uci.get('homeproxy', s.section, 'fallback_server')) ? ' ' + _('(with backup DNS servers)') : '');
++		case 'route-options':
++			return _('options only, the next rules decide');
++		case 'reject':
++			return _('rejected');
++		case 'predefined':
++			if (s.kind === 'answer')
++				return (s.answer && s.answer.length) ? _('local answer: %s').format(s.answer.join(', ')) :
++					_('local answer (%s)').format(s.rcode || 'NOERROR');
++			return _('blocked (%s)').format(s.rcode || 'NOERROR');
++		}
++		return s.action;
++	};
++	const stepName = (s) => {
++		if (s.section)
++			return _('DNS rule "%s"').format(s.label || s.section);
++		if (s.kind === 'answer')
++			return s.label ? _('Answers of "%s"').format(s.label) : _('Local DNS records');
++		if (s.label === 'dnsmasq')
++			return _('Names of LAN (dnsmasq)');
++		return _('DNS rule');
++	};
++
++	const errorText = (e) => ({
++		'not running': _('HomeProxy is not running with the routing mode "Custom routing".'),
++		'bad domain': _('Not a domain name.'),
++		'bad target': _('Not a domain name or an address.'),
++		'bad port': _('Not a port.'),
++		'rpc': _('No answer from the router in time.')
++	}[e] || _('Unknown error: %s').format(e || ''));
++
++	const show = (res) => {
++		if (!res) {
++			dom.content(result_el, '');
++			return;
++		}
++		if (!res.result) {
++			dom.content(result_el, E('p', { 'style': 'color: red;' }, [ errorText(res.error) ]));
++			return;
++		}
++
++		let items = [];
++		if (res.dnsmasq)
++			items.push(E('li', { 'style': 'color: #c60;' }, [ _('dnsmasq answers names of its domain (%s) and names without a dot itself: such a query of LAN does not reach sing-box unless "DNS server of LAN" is on.').format(res.dnsmasq) ]));
++		for (let s of res.steps) {
++			let head;
++			if (s.status === true)
++				head = [ E('strong', {}, [ stepName(s) ]), ': ', actionText(s) ];
++			else if (s.status === false)
++				head = [ stepName(s), ': ', _('does not match') ];
++			else
++				head = [ stepName(s), ': ', actionText(s), ' ', E('em', {},
++					_('if it matches, it depends on: %s').format([...new Set((s.depends || []).map((d) => deps[d] ||
++						(/^time:/.test(d) ? routeDeps.time : null)).filter((d) => d))].join(', ') || _('a rule set'))) ];
++
++			let more = [];
++			if (s.rule_sets && s.rule_sets.length)
++				more.push(E('div', {}, [ _('Rule sets: %s').format(s.rule_sets.map(setText).join(', ')) ]));
++			for (let l of (s.lists || [])) {
++				more.push(E('div', {}, [ _('Lines of "%s":').format(l.label) ]));
++				more.push(E('ul', { 'style': 'margin: 0 0 0 1.5em;' }, [
++					...l.lines.map((x) => E('li', {}, [ E('code', {}, [ x[0] ]), marks[x[1]] ? ' (' + marks[x[1]] + ')' : '' ])),
++					...(l.unchecked ? [ E('li', {}, E('em', {}, _('%d regex lines not checked').format(l.unchecked))) ] : [])
++				]));
++			}
++			if (s.lists_time)
++				more.push(E('div', {}, E('em', {}, _('Not all of its lists were searched for the domain: no time left.'))));
++			items.push(E('li', {}, [ ...head, ...more ]));
++		}
++		if (res.final)
++			items.push(E('li', {}, [ E('strong', {}, _('No DNS rule decides')), ': ', _('the default DNS server %s.').format(res.final) ]));
++
++		dom.content(result_el, [
++			E('p', {}, [ _('%s, type %s:').format(res.domain, res.type) ]),
++			E('ol', { 'style': 'margin-left: 1.5em;' }, items)
++		]);
++	};
++
++	/* the routing part (rpcd route_check) */
++	const routeDeps = {
++		'client': _('the client'),
++		'protocol': _('the protocol of the traffic'),
++		'sniff': _('the name sniffed from the traffic'),
++		'time': _('a rule set not checked: no time left'),
++		'regex': _('a regex sing-box takes and this check does not'),
++		'other': _('other conditions')
++	};
++	const outLabel = (o) => o ? (o.now ? _('%s (now %s)').format(o.label, o.now) : o.label) : '?';
++	const routeAction = (s) => {
++		switch (s.action) {
++		case 'route':
++			return _('outbound %s').format(outLabel(s.outbound));
++		case 'route-options':
++			return _('options only, the next rules decide');
++		case 'reject':
++			return _('rejected');
++		case 'resolve':
++			return _('the domain is resolved to its address');
++		}
++		return s.action;
++	};
++	/* why the firewall sends an address past sing-box */
++	const pastWhy = {
++		'ipv6': _('IPv6 support is off'),
++		'local_addr': _('a reserved address'),
++		'wan_direct_addr': _('in the direct IP-s'),
++		'direct_sets': _('in the direct IP-s of rule sets'),
++		'mainland_addr': _('in the mainland China IP-s'),
++		'port': _('the port is not in the routing ports')
++	};
++	const showRoute = (res) => {
++		if (!res.result) {
++			dom.content(route_el, E('p', { 'style': 'color: red;' }, [ errorText(res.error) ]));
++			return;
++		}
++		let items = [];
++		for (let s of res.steps) {
++			const name = s.section ? _('Routing rule "%s"').format(s.label || s.section) : _('Resolving');
++			let head;
++			if (s.status === true)
++				head = [ E('strong', {}, [ name ]), ': ', routeAction(s) ];
++			else
++				head = [ name, ': ', routeAction(s), ' ', E('em', {},
++					_('if it matches, it depends on: %s').format([...new Set((s.depends || []).map((d) => routeDeps[d] ||
++						(/^(missing|remote):/.test(d) ? _('a rule set') : /^time:/.test(d) ? routeDeps.time : null)).filter((d) => d))].join(', ') || _('a rule set'))) ];
++			let more = [];
++			if (s.rule_sets && s.rule_sets.length)
++				more.push(E('div', {}, [ _('Rule sets: %s').format(s.rule_sets.map(setText).join(', ')) ]));
++			items.push(E('li', {}, [ ...head, ...more ]));
++		}
++		if (res.final)
++			items.push(E('li', {}, [ E('strong', {}, _('No routing rule decides')), ': ', _('the default outbound %s.').format(outLabel(res.final)) ]));
++
++		dom.content(route_el, [
++			E('p', {}, [
++				_('Routing of %s, %s port %d').format(res.target, res.network.toUpperCase(), res.port),
++				res.protocol ? ' (%s)'.format(res.protocol.toUpperCase()) : '',
++				': ',
++				res.addresses.length ? _('addresses %s').format(res.addresses.join(', ')) : _('no address from the DNS of the router')
++			]),
++			(res.past || []).length ? E('p', { 'style': 'color: #c60;' }, [ _('Past sing-box, straight from the firewall, whatever the rules below say: %s.').format(
++				res.past.map((p) => '%s (%s)'.format(p[0], pastWhy[p[1]] || p[1])).join(', ')) ]) : '',
++			E('ol', { 'style': 'margin-left: 1.5em;' }, items)
++		]);
++	};
++
++	const run = () => {
++		const d = domain_el.value.trim();
++		if (!d)
++			return Promise.resolve();
++		/* an address: no DNS part */
++		const is_ip = !!(validation.parseIPv4(d) || validation.parseIPv6(d));
++		dom.content(result_el, is_ip ? '' : E('em', {}, _('Checking...')));
++		dom.content(route_el, E('em', {}, _('Checking...')));
++		/* one after the other: rpcd answers one call at a time, and the
++		 * DNS part is there before the routing part */
++		return (is_ip ? Promise.resolve(null) :
++			L.resolveDefault(callDnsCheck(d, type_el.value), { result: false, error: 'rpc' })).then((r) => {
++			show(r);
++			return L.resolveDefault(callRouteCheck(d, net_el.value, parseInt(port_el.value) || 443), { result: false, error: 'rpc' });
++		}).then(showRoute);
++	};
++
++	domain_el.addEventListener('keydown', (ev) => {
++		if (ev.key === 'Enter')
++			run();
++	});
++	if (domain) {
++		domain_el.value = domain;
++		if (['A', 'AAAA', 'HTTPS'].includes(type))
++			type_el.value = type;
++		run();
++	}
++
++	return [
++		E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap;' }, [
++			domain_el,
++			type_el,
++			net_el,
++			port_el,
++			E('button', {
++				'class': 'btn cbi-button cbi-button-action',
++				'style': 'margin-left: 4px;',
++				'click': ui.createHandlerFn(this, run)
++			}, [ _('Check') ])
++		]),
++		result_el,
++		route_el
++	];
++}
++
++return baseclass.extend({
++	/* a part of a page; the rules are there in the custom routing mode only */
++	section() {
++		if (uci.get('homeproxy', 'config', 'routing_mode') !== 'custom')
++			return E([]);
++
++		const [ fields, ...answer ] = checkForm();
++		return E('div', { 'class': 'cbi-map' }, [
++			E('h3', { 'name': 'content' }, _('Check a domain or an address')),
++			E('div', { 'class': 'cbi-section' }, [
++				fields,
++				E('small', {}, _('Which DNS rules of the running configuration apply to the domain, without a query. The client and the answer of a DNS server are not known here: a rule with conditions on them may match. A click on a domain in the DNS journal checks it.')),
++				E('br'),
++				E('small', {}, _('Then the routing rules for a connection to it with the network and port: which rule and outbound take it. The addresses of the domain are asked from the DNS of the router (a real query); an address can be checked too. The protocol is taken from the port; the client is not known.')),
++				...answer
++			])
++		]);
++	},
++
++	/* a window over the page */
++	open(domain, type) {
++		ui.showModal(_('Check a domain or an address'), [
++			...checkForm(domain, type),
++			E('div', { 'class': 'right' }, E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, _('Close')))
++		], 'cbi-modal');
++	}
++});
+diff --git a/htdocs/luci-static/resources/view/homeproxy/check.js b/htdocs/luci-static/resources/view/homeproxy/check.js
+new file mode 100644
+index 00000000..47b10222
+--- /dev/null
++++ b/htdocs/luci-static/resources/view/homeproxy/check.js
+@@ -0,0 +1,404 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * The page "Self-check": the self-check, the check of a domain, snapshots of
++ * the settings and the history of node switches
++ */
++
++'use strict';
++'require dom';
++'require poll';
++'require rpc';
++'require uci';
++'require ui';
++'require view';
++'require homeproxy.domain_check as domain_check';
++
++/* Self-check (rpcd self_check, self_check.uc): the findings as they come and
++ * the report, which has other names for the sections and no addresses */
++function getSelfCheck() {
++	const callSelfCheck = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'self_check',
++		params: ['start'],
++		expect: { '': {} }
++	});
++
++	const own = { 'Direct': _('Direct'), 'Main node': _('Main node'), 'Main UDP node': _('Main UDP node'), 'URLTest': _('URLTest'),
++		'default-dns': _('Default DNS (issued by WAN)'), 'system-dns': _('System DNS') };
++	/* what homeproxy says itself is translated, the errors of sing-box are not */
++	const error = (text) => String(text).split(', ').map((p) => {
++		const file = p.match(/^no file (.*)$/), wrong = p.match(/^(.*) is (not a rule set of sing-box)$/),
++			less = p.match(/^(\d+) subnets instead of (\d+)$/);
++		return file ? _('no file %s').format(file[1]) : wrong ? '%s: %s'.format(wrong[1], _(wrong[2])) : less ? _('%d subnets instead of %d').format(+less[1], +less[2]) :
++			(p === 'no space') ? _('no space left') : _(p);
++	}).join(', ');
++	const value = (a, masked) => {
++		if (Array.isArray(a))
++			return a.map((x) => value(x, masked)).join(', ');
++		if (a === null || typeof a !== 'object')
++			return String(a ?? '?');
++		const time = (a.ms == null) ? null : (a.ms < 10) ? _('less than 10 ms') : _('%d ms').format(a.ms);
++		if (a.name != null)
++			return (masked ? a.masked : (own[a.name] || a.name)) + (time ? ' (' + time + ')' : '') + (a.error ? ' (' + error(masked ? a.error.masked : a.error.name) + ')' : '');
++		return time ?? ((a.seconds != null) ? '%t'.format(a.seconds) : (a.bytes != null) ? '%1024.1mB'.format(a.bytes) : '?');
++	};
++
++	const texts = {
++		client: {
++			ok: _('sing-box %s works, time since its start: %s'),
++			bad: _('sing-box does not run.'),
++			info: _('The client is switched off in the settings.')
++		},
++		server: {
++			ok: _('The sing-box server works (%s), time since its start: %s'),
++			bad: _('The sing-box server does not run.')
++		},
++		applied: { bad: _('The last settings are not applied, sing-box works with the ones before. The reason is in the HomeProxy log on the page "Service Status".') },
++		switched_off: { warn: _('Switched off because of a mistake in them: %s') },
++		rolled_back: { warn: _('The last settings were taken back: DNS did not answer with them.') },
++		errors: {
++			ok: _('No errors in the log of the sing-box client in the last hour.'),
++			info: _('Errors in the log of the sing-box client in the last hour: %d. The most frequent ones:')
++		},
++		wan: {
++			ok: _('WAN is up: there is a default route.'),
++			bad: _('WAN is down: there is no default route.')
++		},
++		rules: {
++			ok: _('The firewall rules and routes are in place.'),
++			bad: _('The traffic of LAN does not get to sing-box, there is no %s. Restart HomeProxy.')
++		},
++		interfaces: { warn: _('There is no such network interface, though it is chosen in the settings: %s') },
++		ipv6: { warn: _('LAN has public IPv6 addresses, but IPv6 support is off in the settings: IPv6 goes past sing-box.') },
++		dns_router: {
++			ok: _('DNS of the router answers: %s'),
++			bad: _('DNS of the router does not answer: devices of LAN open nothing by name.')
++		},
++		dns_client: {
++			ok: _('DNS of sing-box answers: %s'),
++			bad: _('DNS of sing-box does not answer. Look at the DNS servers and their outbounds.')
++		},
++		dns_wan: {
++			ok: _('The DNS servers of WAN answer past sing-box: %s'),
++			bad: _('The DNS servers of WAN do not answer past sing-box: perhaps the provider has a failure.')
++		},
++		dns_servers: {
++			ok: _('All DNS servers of the settings answer: %d'),
++			warn: _('Some of the %d DNS servers of the settings do not answer: %s'),
++			bad: _('None of the %d DNS servers of the settings answers: %s')
++		},
++		direct: {
++			ok: _('The direct connection works: %s'),
++			warn: _('The direct connection does not work: %s')
++		},
++		nodes: {
++			ok: _('Nodes that work: %s'),
++			warn: _('Nodes that do not work: %s'),
++			bad: _('No node works: %s'),
++			info: _('The nodes are not checked: %s')
++		},
++		sets: { ok: _('Rule sets, all in place: %d') },
++		sets_missing: { bad: _('Rule sets that are not used, there is no good file: %s') },
++		sets_download: { warn: _('The last download failed, the copy before it is used: %s') },
++		clock: {
++			ok: _('The clock is right.'),
++			bad: _('The clock is wrong by %s: encrypted connections fail.')
++		},
++		memory: {
++			ok: _('Free memory: %s, sing-box takes %s'),
++			warn: _('Little free memory: %s, sing-box takes %s')
++		},
++		flash: {
++			ok: _('Free flash: %s'),
++			warn: _('Little free flash: %s')
++		},
++		conntrack: { warn: _('The table of connections is nearly full: %d of %d') }
++	};
++	const groups = [
++		[ _('Service'), [ 'client', 'server', 'applied', 'switched_off', 'rolled_back', 'errors' ] ],
++		[ _('Network'), [ 'wan', 'rules', 'interfaces', 'ipv6' ] ],
++		[ _('DNS'), [ 'dns_router', 'dns_client', 'dns_wan', 'dns_servers' ] ],
++		[ _('Nodes'), [ 'direct', 'nodes' ] ],
++		[ _('Rule sets'), [ 'sets', 'sets_missing', 'sets_download' ] ],
++		[ _('Router'), [ 'clock', 'memory', 'flash', 'conntrack' ] ]
++	];
++	/* the text of a finding and the lines below it */
++	const describe = (i, masked) => {
++		const lines = i.args.find((a) => a?.lines)?.lines || [];
++		return [
++			(texts[i.id]?.[i.status] || i.id + ': ' + i.status).format(...i.args.map((a) => (typeof a === 'number') ? a : value(a, masked))),
++			lines.map((l) => (l.count ? '%d × '.format(l.count) : '') + (masked ? l.masked : l.name))
++		];
++	};
++	const in_order = (items) => groups.map(([ title, ids ]) => [ title, items.filter((i) => ids.includes(i.id))
++		.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id)) ]).filter((g) => g[1].length);
++	const marks = { ok: [ '✔', 'green', '[+]' ], info: [ 'ℹ', 'gray', '[i]' ], warn: [ '⚠', '#c60', '[!]' ], bad: [ '✖', 'red', '[x]' ] };
++
++	const result_el = E('div', { 'style': 'margin-top: 8px;' });
++	const show = (res, state) => {
++		const items = (res.items || []).filter((i) => i.id !== 'report');
++		const count = (s) => items.filter((i) => i.status === s).length;
++		const report = (res.items || []).find((i) => i.id === 'report');
++		dom.content(result_el, [
++			E('p', {}, (state === 'running') ? E('em', { 'class': 'spinning' }, [ _('Checking...') ]) :
++				(state === 'broken') ? E('strong', { 'style': 'color: red;' }, [ _('The check has not come to its end.') ]) :
++				E('strong', { 'style': 'color: ' + (count('bad') ? 'red' : count('warn') ? '#c60' : 'green') + ';' }, [
++					(count('bad') || count('warn')) ? _('Problems: %d, warnings: %d').format(count('bad'), count('warn')) : _('No problems found.') ])),
++			E('table', { 'class': 'table', 'style': 'overflow-wrap: anywhere;' }, in_order(items).map(([ title, list ]) => E('tr', { 'class': 'tr' }, [
++				E('td', { 'class': 'td', 'style': 'width: 9em; vertical-align: top;' }, [ E('strong', {}, [ title ]) ]),
++				E('td', { 'class': 'td' }, list.map((i) => {
++					const [ text, lines ] = describe(i, false), mark = marks[i.status] || marks.info;
++					return E('div', {}, [
++						E('span', { 'style': 'color: ' + mark[1] + ';' }, [ mark[0] ]), ' ', text,
++						...lines.map((l) => E('div', { 'style': 'margin-left: 1.5em; font-size: smaller;' }, [ l ]))
++					]);
++				}))
++			]))),
++			report ? render_report(items, report) : ''
++		]);
++	};
++
++	const render_report = (items, report) => {
++		const text = [
++			_('Self-check of HomeProxy, %s').format(new Date(report.time * 1000).toLocaleString()), ...report.router, '',
++			...in_order(items).flatMap(([ title, list ]) => list.flatMap((i) => {
++				const [ line, lines ] = describe(i, true);
++				return [ '%s %s: %s'.format((marks[i.status] || marks.info)[2], title, line), ...lines.map((l) => '    ' + l) ];
++			})), '',
++			'== ' + _('Settings') + ' ==', ...report.settings, '',
++			'== ' + _('Errors in the log of the sing-box client') + ' ==', ...report.errors, '',
++			'== ' + _('Last lines of the HomeProxy log') + ' ==', ...report.log, ''
++		].join('\n');
++		const area = E('textarea', { 'readonly': '', 'wrap': 'off', 'rows': 20, 'style': 'width: 100%; font-family: monospace; font-size: 12px;' }, [ text ]);
++		const button = (title, click) => E('button', { 'class': 'btn cbi-button cbi-button-action', 'style': 'margin-right: 4px;',
++			'click': (ev) => { ev.preventDefault(); click(ev.currentTarget); } }, [ title ]);
++		return E('details', {}, [
++			E('summary', { 'style': 'cursor: pointer;' }, [ _('Report for sending') ]),
++			E('p', {}, _('Without names, passwords, keys, links, domains and addresses, only the names of network interfaces stay. "node 3" is the third node of the settings, "&lt;address 2&gt;" is the same address everywhere. Look it through all the same before you send it.')),
++			E('p', {}, [
++				/* navigator.clipboard needs https, which a router seldom has */
++				button(_('Copy'), (b) => {
++					area.select();
++					b.textContent = document.execCommand('copy') ? _('Copied') : _('Copy');
++				}),
++				button(_('Download'), () => E('a', { 'download': 'homeproxy-self-check.txt',
++					'href': URL.createObjectURL(new Blob([ text ], { type: 'text/plain' })) }).click())
++			]),
++			area
++		]);
++	};
++
++	const run = () => {
++		let polls = 0;
++		const next = (res) => {
++			const done = res.items?.some((i) => i.id === 'report');
++			/* a slow router takes a moment to begin */
++			const going = !done && (res.running || (polls < 5 && !res.items?.length)) && polls < 180;
++			show(res, done ? 'done' : going ? 'running' : 'broken');
++			polls++;
++			return going ? new Promise((resolve) => window.setTimeout(resolve, 1000))
++				.then(() => L.resolveDefault(callSelfCheck(false), { running: true, items: res.items })).then(next) : null;
++		};
++		return L.resolveDefault(callSelfCheck(true), {}).then(() => next({ running: true, items: [] }));
++	};
++
++	return E('div', { 'class': 'cbi-map' }, [
++		E('h3', { 'name': 'content' }, _('Self-check')),
++		E('div', { 'class': 'cbi-section' }, [
++			E('button', {
++				'class': 'btn cbi-button cbi-button-action',
++				'click': ui.createHandlerFn(this, run)
++			}, [ _('Check everything') ]),
++			' ',
++			E('small', {}, _('The service, WAN and the firewall rules, DNS, the nodes, the rule sets and the router itself. It changes nothing and takes up to half a minute.')),
++			result_el
++		])
++	]);
++}
++
++/* Snapshots of the settings (/etc/config/homeproxy): the init script takes
++ * one after a start, on demand and before a snapshot is put back */
++function getSnapshots() {
++	const callList = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_list', expect: { '': {} } });
++	const callSettings = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_settings', params: ['enabled', 'keep'], expect: { '': {} } });
++	const callTake = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_take', expect: { '': {} } });
++	const callDelete = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_delete', params: ['id'], expect: { '': {} } });
++	const callRestore = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_restore', params: ['id'], expect: { '': {} } });
++
++	const labels = {
++		'auto': _('after a start'),
++		'manual': _('by hand'),
++		'before-restore': _('before a restore'),
++		'rolled-back': _('taken back: no DNS')
++	};
++	const enabled_el = E('input', { 'type': 'checkbox' });
++	const keep_el = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'style': 'width: 5em;', 'min': '1', 'max': '50' });
++	const table_el = E('table', { 'class': 'table' });
++	const map_el = E('div', { 'class': 'cbi-map' });
++
++	const fill = (st) => {
++		if (!st || !st.items)
++			return;
++		enabled_el.checked = !!st.enabled;
++		keep_el.value = st.keep || 10;
++		const td = (c) => E('td', { 'class': 'td' }, [].concat(c));
++		const rows = st.items.map((i) => E('tr', { 'class': 'tr' }, [
++			td(new Date(i.time * 1000).toLocaleString()),
++			td(labels[i.label] || i.label),
++			td('%1024mB'.format(i.size || 0)),
++			td(i.current ? E('strong', {}, _('as now')) : ''),
++			td([
++				E('button', {
++					'class': 'btn cbi-button cbi-button-apply',
++					'disabled': i.current ? true : null,
++					'click': ui.createHandlerFn(this, () => {
++						if (!confirm(_('Put back the settings of %s? The settings as they are now are kept as a snapshot first, HomeProxy reloads.').format(new Date(i.time * 1000).toLocaleString())))
++							return;
++						return L.resolveDefault(callRestore(i.id), {}).then((r) => {
++							if (r.result) {
++								ui.addNotification(null, E('p', _('The settings are put back, HomeProxy reloads.')), 'info');
++								fill(r);
++							} else
++								ui.addNotification(null, E('p', [ _('Unknown error: %s').format(r.error || '') ]));
++						});
++					})
++				}, [ _('Restore') ]),
++				' ',
++				E('button', {
++					'class': 'btn cbi-button cbi-button-remove',
++					'click': ui.createHandlerFn(this, () => L.resolveDefault(callDelete(i.id), {}).then(fill))
++				}, [ _('Delete') ])
++			])
++		]));
++		dom.content(table_el, [ titles, ...(rows.length ? rows :
++			[ E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': 5 }, E('em', {}, _('No snapshots yet.')))) ]) ]);
++	};
++
++	const titles = E('tr', { 'class': 'tr table-titles' }, [
++		E('th', { 'class': 'th' }, _('Time')),
++		E('th', { 'class': 'th' }, _('Taken')),
++		E('th', { 'class': 'th' }, _('Size')),
++		E('th', { 'class': 'th' }, ''),
++		E('th', { 'class': 'th' }, '')
++	]);
++	dom.content(table_el, [ titles, E('tr', { 'class': 'tr placeholder' },
++		E('td', { 'class': 'td', 'colspan': 5 }, E('em', {}, _('Collecting data...')))) ]);
++
++	dom.content(map_el, [
++		E('h3', { 'name': 'content' }, _('Snapshots of the settings')),
++		E('div', { 'class': 'cbi-section' }, [
++			E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap; gap: 4px;' }, [
++				E('label', {}, [ enabled_el, ' ', _('After a start') ]),
++				E('span', { 'style': 'margin-left: 1em;' }, _('Keep')),
++				keep_el,
++				E('button', {
++					'class': 'btn cbi-button cbi-button-save',
++					'click': ui.createHandlerFn(this, () => L.resolveDefault(callSettings(enabled_el.checked, parseInt(keep_el.value) || 10), {}).then((r) => {
++						if (r.result)
++							fill(r);
++						else
++							ui.addNotification(null, E('p', _('Expecting: %s').format(_('1 to 50 snapshots'))));
++					}))
++				}, [ _('Save') ]),
++				E('button', {
++					'class': 'btn cbi-button cbi-button-action',
++					'click': ui.createHandlerFn(this, () => L.resolveDefault(callTake(), {}).then(fill))
++				}, [ _('Take a snapshot now') ])
++			]),
++			E('small', {}, _('A copy of /etc/config/homeproxy on flash, kept over a sysupgrade: after every start with settings sing-box took (with "After a start"), on the button and before a restore; settings as in the newest snapshot make none. Rule set files and certificates are not in it. Restore puts the settings back and reloads HomeProxy; changes not applied in LuCI are dropped.')),
++			table_el
++		])
++	]);
++	L.resolveDefault(callList(), {}).then(fill);
++	return map_el;
++}
++
++/* config.node_history: switches of the URLTest and Fallback groups (rpcd
++ * node_history) */
++function getNodeHistory() {
++	if (uci.get('homeproxy', 'config', 'node_history') !== '1')
++		return E([]);
++
++	const callHistory = rpc.declare({ object: 'luci.homeproxy', method: 'node_history', expect: { '': {} } });
++	const callClean = rpc.declare({ object: 'luci.homeproxy', method: 'log_clean', params: ['type'], expect: { '': {} } });
++
++	const names = { 'Direct': _('Direct'), 'Main node': _('Main node'), 'Main UDP node': _('Main UDP node'), 'URLTest': _('URLTest') };
++	const name = (n) => names[n] || n || '?';
++	const when = (t) => t ? new Date(t * 1000).toLocaleString() : '?';
++	const reason = (e) => {
++		switch (e.why) {
++		case 'failed':
++			return [ _('%s does not answer').format(name(e.from)), ...(e.error ? [ ': ', E('em', {}, [ e.error ]) ] : []) ];
++		case 'none':
++			return [ _('no node answers'), ...(e.error ? [ ': ', E('em', {}, [ e.error ]) ] : []) ];
++		case 'faster':
++			return [ _('faster: %d ms instead of %d ms').format(e.to_ms, e.from_ms) ];
++		case 'back':
++			return [ _('%s works again').format(name(e.to)) ];
++		case 'start':
++			return [ _('sing-box started anew') ];
++		default:
++			return [ _('unknown') ];
++		}
++	};
++	const td = (c) => E('td', { 'class': 'td' }, [].concat(c));
++	const row = (titles) => E('tr', { 'class': 'tr table-titles' }, titles.map((t) => E('th', { 'class': 'th' }, [ t ])));
++	const empty = (cols, text) => E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': cols }, E('em', {}, [ text ])));
++	const now_el = E('table', { 'class': 'table' }), list_el = E('table', { 'class': 'table', 'style': 'overflow-wrap: anywhere;' });
++	let shown = null;
++
++	poll.add(() => L.resolveDefault(callHistory(), {}).then((res) => {
++		const text = JSON.stringify(res);
++		if (text === shown)
++			return;
++		shown = text;
++		dom.content(now_el, [
++			row([ _('Group'), _('Now'), _('Since'), _('Switches in 24 hours') ]),
++			...((res.groups || []).length ? res.groups.map((g) => E('tr', { 'class': 'tr' }, [
++				td(name(g.name)), td(g.now ? name(g.now) : '…'), td(g.since ? when(g.since) : ''), td(String(g.day || 0))
++			])) : [ empty(4, _('No groups in the running configuration.')) ])
++		]);
++		dom.content(list_el, [
++			row([ _('Time'), _('Group'), _('From node'), _('To node'), _('Reason') ]),
++			...((res.items || []).length ? res.items.map((e) => E('tr', { 'class': 'tr' }, [
++				td(when(e.time)), td(name(e.group)), td(name(e.from)), td(name(e.to)), td(reason(e))
++			])) : [ empty(5, _('No switches yet.')) ])
++		]);
++	}));
++
++	return E('div', { 'class': 'cbi-map' }, [
++		E('h3', { 'name': 'content', 'style': 'align-items: center; display: flex;' }, [
++			_('History of node switches'),
++			E('button', {
++				'class': 'btn cbi-button cbi-button-action',
++				'style': 'margin-left: 4px;',
++				'click': ui.createHandlerFn(this, () => L.resolveDefault(callClean('node-history'), {}))
++			}, [ _('Clean log') ])
++		]),
++		E('div', { 'class': 'cbi-section' }, [
++			now_el,
++			E('div', { 'style': 'margin-top: 1em; max-height: 400px; overflow-y: auto;' }, list_el),
++			E('small', {}, _('A Fallback group shows the node of its last connection. The last 100 switches are shown.'))
++		])
++	]);
++}
++
++return view.extend({
++	load() {
++		return uci.load('homeproxy');
++	},
++
++	render() {
++		return E([
++			getSelfCheck.call(this),
++			domain_check.section(),
++			getSnapshots.call(this),
++			getNodeHistory.call(this)
++		]);
++	},
++
++	handleSaveApply: null,
++	handleSave: null,
++	handleReset: null
++});
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index b81b9f5f..b9198f3e 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -217,7 +217,7 @@ function renderSwitchedOff(res) {
+ 	};
+ 
+ 	return [
+-		...(back ? [ E('p', { style: 'color:red' }, _('The new settings are taken back (%s): DNS did not answer for %d s with them. The ones before work again; the new ones are a snapshot on the page "Service Status". Reload this page to see the settings as they are.').format(
++		...(back ? [ E('p', { style: 'color:red' }, _('The new settings are taken back (%s): DNS did not answer for %d s with them. The ones before work again; the new ones are a snapshot on the page "Self-check". Reload this page to see the settings as they are.').format(
+ 			new Date(back.time * 1000).toLocaleString(), back.seconds)) ] : []),
+ 		...(list.length ? [
+ 			E('strong', { style: 'color:red' }, _('Switched off, sing-box refuses it:')),
+@@ -611,7 +611,7 @@ return view.extend({
+ 		o.rmempty = false;
+ 
+ 		o = s.taboption('routing', form.Flag, 'auto_rollback', _('Take back settings without DNS'),
+-			_('Once changed settings are applied, the DNS of the router has to answer. When it did so before and does not for the time below, the settings before are put back and HomeProxy reloads; the new ones stay as a snapshot (page "Service Status"). While the DNS servers of WAN do not answer either, the time does not count. Only DNS is checked, not every node and rule. Works from the next change of the settings on.'));
++			_('Once changed settings are applied, the DNS of the router has to answer. When it did so before and does not for the time below, the settings before are put back and HomeProxy reloads; the new ones stay as a snapshot (page "Self-check"). While the DNS servers of WAN do not answer either, the time does not count. Only DNS is checked, not every node and rule. Works from the next change of the settings on.'));
+ 
+ 		o = s.taboption('routing', form.Value, 'auto_rollback_time', _('Time for an answer'),
+ 			_('In seconds.'));
+@@ -620,7 +620,7 @@ return view.extend({
+ 		o.depends('auto_rollback', '1');
+ 
+ 		o = s.taboption('routing', form.Flag, 'node_history', _('History of node switches'),
+-			_('Keep when a URLTest or Fallback group (a backup node too) went over to another node, and why: the last 500 switches, in RAM, on the page "Service Status". No extra tests of the nodes: the choice and the errors come from sing-box through its Clash API (on 127.0.0.1 when it is not set).'));
++			_('Keep when a URLTest or Fallback group (a backup node too) went over to another node, and why: the last 500 switches, in RAM, on the page "Self-check". No extra tests of the nodes: the choice and the errors come from sing-box through its Clash API (on 127.0.0.1 when it is not set).'));
+ 
+ 		/* Custom routing settings start */
+ 		/* Routing settings start */
+@@ -1401,7 +1401,7 @@ return view.extend({
+ 			_('Queries of DNS service discovery (<code>b._dns-sd._udp.</code>, <code>lb._dns-sd._udp.</code> and the like, also for the reverse zones of the addresses of a device) get NXDOMAIN at once, before all DNS rules. Devices ask them for every domain and address they have, and the DNS servers have nothing for them. Service discovery in LAN (mDNS) does not use the DNS server and is not affected. Reverse lookups of LAN addresses go to dnsmasq anyway when the DNS server of LAN is on.'));
+ 
+ 		so = ss.option(form.Flag, 'journal', _('DNS journal'),
+-			_('Keep the last 1000 DNS queries of the clients with the DNS rule that decided, on the page Service Status, with buttons that add a rule for the domain. sing-box then writes its debug log for it (through the Clash API, on 127.0.0.1 when it is not set), which costs some CPU. Through dnsmasq every query comes from the router; the clients are seen when sing-box is the DNS server of LAN.'));
++			_('Keep the last 1000 DNS queries of the clients with the DNS rule that decided, on the page DNS Status, with buttons that add a rule for the domain. sing-box then writes its debug log for it (through the Clash API, on 127.0.0.1 when it is not set), which costs some CPU. Through dnsmasq every query comes from the router; the clients are seen when sing-box is the DNS server of LAN.'));
+ 
+ 		so = ss.option(form.ListValue, 'journal_ruleset', _('Rule set for blocking'),
+ 			_('The button "Block" of the DNS journal adds the domain here. By default: the first rule set of the type "Rules in the settings" of a DNS rule that blocks.'));
+@@ -1421,7 +1421,7 @@ return view.extend({
+ 		so.depends('journal', '1');
+ 
+ 		so = ss.option(form.Value, 'journal_size', _('Size of the DNS journal'),
+-			_('How many queries the journal keeps (in RAM, about 150 bytes each). The statistics take the queries the journal has. The page Service Status reads the whole journal every few seconds: a big one makes it slower.'));
++			_('How many queries the journal keeps (in RAM, about 150 bytes each). The statistics take the queries the journal has. The page DNS Status reads the whole journal every few seconds: a big one makes it slower.'));
+ 		so.datatype = 'range(100, 10000)';
+ 		so.placeholder = '1000';
+ 		so.depends('journal', '1');
+diff --git a/htdocs/luci-static/resources/view/homeproxy/dns.js b/htdocs/luci-static/resources/view/homeproxy/dns.js
+new file mode 100644
+index 00000000..3034099b
+--- /dev/null
++++ b/htdocs/luci-static/resources/view/homeproxy/dns.js
+@@ -0,0 +1,396 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * The page "DNS Status": the speed of the DNS servers and the DNS journal
++ */
++
++'use strict';
++'require dom';
++'require fs';
++'require poll';
++'require rpc';
++'require uci';
++'require ui';
++'require view';
++'require homeproxy.domain_check as domain_check';
++
++const hp_dir = '/var/run/homeproxy';
++
++/* Speed test of the DNS servers of the running configuration (rpcd dns_test) */
++function getDnsTest() {
++	const callDnsTest = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'dns_test',
++		params: ['names'],
++		expect: { '': {} }
++	});
++
++	const names_el = E('input', {
++		'type': 'text',
++		'class': 'cbi-input-text',
++		'style': 'width: 24em;',
++		'value': 'example.com example.org example.net'
++	});
++	const result_el = E('div', { 'style': 'margin-top: 8px;' });
++	const builtin = {
++		'default-dns': _('Default DNS (issued by WAN)'),
++		'system-dns': _('System DNS')
++	};
++	const ms = (v) => {
++		if (v == null)
++			return '—';
++		const color = (v < 50) ? 'green' : (v < 200) ? '#c60' : 'red';
++		return E('span', { 'style': 'color: ' + color + ';' }, '%d ms'.format(v));
++	};
++
++	const show = (res) => {
++		if (!res.result) {
++			dom.content(result_el, E('p', { 'style': 'color: red;' }, [ {
++				'not running': _('HomeProxy is not running.'),
++				'busy': _('Another test is running, try again in a minute.'),
++				'bad names': _('Expecting: %s').format(_('1 to 10 domain names')),
++				'no servers': _('No DNS servers to test.'),
++				'no ports': _('No free ports for the test.'),
++				'config': _('sing-box does not take the test configuration: %s').format(res.message || ''),
++				'no queries': _('The test sing-box got no queries (it did not start?)') + (res.message ? ': ' + res.message : '.'),
++				'rpc': _('No answer from the router in time.')
++			}[res.error] || _('Unknown error: %s').format(res.error || '') ]));
++			return;
++		}
++		const td = (c) => E('td', { 'class': 'td' }, [].concat(c));
++		const servers = res.servers.slice().sort((a, b) => (a.avg ?? 1e9) - (b.avg ?? 1e9));
++		dom.content(result_el, E('table', { 'class': 'table' }, [
++			E('tr', { 'class': 'tr table-titles' }, [
++				E('th', { 'class': 'th' }, _('DNS server')),
++				E('th', { 'class': 'th' }, _('Address')),
++				E('th', { 'class': 'th' }, _('Average')),
++				E('th', { 'class': 'th' }, _('Min')),
++				E('th', { 'class': 'th' }, _('Max')),
++				E('th', { 'class': 'th' }, _('No answer'))
++			]),
++			...servers.map((s) => E('tr', { 'class': 'tr' }, [
++				td([ builtin[s.tag] || s.label, ...(s.also || []).map((l) => E('div', { 'style': 'font-size: smaller;' }, [ builtin[l] || l ])) ]),
++				td('%s://%s'.format(s.type, s.server)),
++				td(ms(s.avg)),
++				td(ms(s.min)),
++				td(ms(s.max)),
++				td(s.failed ? E('span', { 'style': 'color: red;' }, '%d / %d'.format(s.failed, s.failed + s.ok)) : '0')
++			]))
++		]));
++	};
++
++	const run = () => {
++		dom.content(result_el, E('em', {}, _('Testing...')));
++		return L.resolveDefault(callDnsTest(names_el.value), { result: false, error: 'rpc' }).then(show);
++	};
++
++	return E('div', { 'class': 'cbi-map' }, [
++		E('h3', { 'name': 'content' }, _('Speed of the DNS servers')),
++		E('div', { 'class': 'cbi-section' }, [
++			E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap;' }, [
++				names_el,
++				E('button', {
++					'class': 'btn cbi-button cbi-button-action',
++					'style': 'margin-left: 4px;',
++					'click': ui.createHandlerFn(this, run)
++				}, [ _('Test') ])
++			]),
++			E('small', {}, _('Each DNS server of the running configuration gets these names one after another, without the cache, through the route it has there (direct or through a node). The time is the one sing-box measures for the answer. Some seconds; servers that do not answer take up to 3 s a name.')),
++			result_el
++		])
++	]);
++}
++
++/* DNS journal (dns_journal.uc): the last DNS queries, newest first, with
++ * buttons that add a rule for the domain (rpcd dns_journal_rule) */
++function getDnsJournal() {
++	if (uci.get('homeproxy', 'config', 'routing_mode') !== 'custom' ||
++	    uci.get('homeproxy', 'dns', 'journal') !== '1')
++		return E([]);
++
++	const callJournalRule = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'dns_journal_rule',
++		params: ['domain', 'action', 'rule'],
++		expect: { '': {} }
++	});
++	const callJournalClean = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'log_clean',
++		params: ['type'],
++		expect: { '': {} }
++	});
++	/* Names of clients as everywhere in LuCI: static leases, /etc/ethers,
++	 * DHCP leases, reverse lookups (DHCP leases alone miss clients that
++	 * send no name and those with a static address) */
++	const callHostHints = rpc.declare({
++		object: 'luci-rpc',
++		method: 'getHostHints',
++		expect: { '': {} }
++	});
++
++	let names = {}, entries = [], journal = null, paused = false;
++	const filter_el = E('input', {
++		'type': 'text',
++		'class': 'cbi-input-text',
++		'style': 'margin: 0; min-width: 0; width: 20em;',
++		'placeholder': _('Domain, client or rule')
++	});
++	const blocked_el = E('input', { 'type': 'checkbox' });
++	const stats_el = E('input', { 'type': 'checkbox' });
++	/* how much of the journal is shown: the last seconds, or, below 0, the
++	 * last queries (0: all) */
++	const period_el = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto; margin: 0;' }, [
++		E('option', { 'value': '0' }, _('all the journal keeps')),
++		E('option', { 'value': '-25' }, _('last 25 queries')),
++		E('option', { 'value': '-100' }, _('last 100 queries')),
++		E('option', { 'value': '3600' }, _('last hour')),
++		E('option', { 'value': '86400' }, _('last 24 hours')),
++		E('option', { 'value': '604800' }, _('last 7 days'))
++	]);
++	const stats_div = E('div', { 'style': 'align-items: flex-start; display: flex; flex-wrap: wrap; gap: 1em; margin-bottom: 1em;' });
++	/* The widths of the columns do not depend on what is in them: the table
++	 * stays as it is when queries come, the domain has the rest. (The theme
++	 * shows the rows as blocks on a phone, the widths are not used there.) */
++	const TABLE = 'table-layout: fixed; overflow-wrap: anywhere;';
++	const table = E('table', { 'class': 'table', 'style': TABLE });
++	const counts_el = E('small');
++	const pause_el = E('small', { 'style': 'visibility: hidden;' }, _('Paused while the pointer is over the table.'));
++
++	/* AdGuard rule sets of a DNS rule, for the hint of its cell */
++	const ruleSets = (rule) => {
++		const sets = uci.get('homeproxy', rule || '', 'rule_set');
++		return (Array.isArray(sets) ? sets : (sets ? [ sets ] : [])).map((s) =>
++			uci.get('homeproxy', s, 'label') || s).join(', ');
++	};
++	const when = (t) => {
++		const d = new Date(t * 1000), time = d.toLocaleTimeString([], { hourCycle: 'h23' });
++		return (d.toDateString() === new Date().toDateString()) ? time :
++			d.toLocaleDateString([], { day: '2-digit', month: '2-digit' }) + ' ' + time;
++	};
++
++	const addRule = (e, action) => {
++		return L.resolveDefault(callJournalRule(e.domain, action, e.rule || ''), {}).then((res) => {
++			if (res.result)
++				ui.addNotification(null, E('p', [
++					res.removed ? _('%s: the rule is removed from the rule set "%s".').format(e.domain, res.ruleset) :
++						_('%s: the rule is added to the rule set "%s".').format(e.domain, res.ruleset),
++					res.rule ? ' ' + _('It is in the DNS rule "%s", the first of the DNS rules.').format(res.rule) : '',
++					res.reload ? ' ' + _('HomeProxy reloads to take the new rule set.') : '',
++					res.building ? ' ' + _('The rule set is built anew in the background: with big lists it takes effect in up to a minute.') : ''
++				]), 'info');
++			else
++				ui.addNotification(null, E('p', [ _('Unknown error: %s').format(res.error || '') ]), 'warning');
++		});
++	};
++
++	const clientName = (a) => (a === '127.0.0.1' || a === '::1') ? _('this router') :
++		(names[a] ? '%s (%s)'.format(names[a], a) : a);
++	const ruleName = (e) => e.label || (e.result === 'blocked' ? e.rule :
++		(e.result === 'answered') ? _('Local DNS records') : _('DNS server')) || '';
++	const cell = (content, attr) => E('td', Object.assign({ 'class': 'td' }, attr), [ content ]);
++	const link = (content, title, click) => cell(content, { 'style': 'cursor: pointer;', 'title': title, 'click': click });
++	/* a domain is checked on a click, in a window over the journal */
++	const domainCell = (domain, type) => link(domain, _('Check this domain'), () => domain_check.open(domain, type));
++	/* a click on a client is a filter for its queries, the next one clears it */
++	const clientCell = (a) => {
++		const name = clientName(a), on = (filter_el.value === name);
++		return link(on ? E('strong', {}, [ name ]) : name, on ? _('Show the queries of all clients') : _('Show only the queries of this client'), () => {
++			filter_el.value = on ? '' : name;
++			draw();
++			if (bar.getBoundingClientRect().top < 0)
++				bar.scrollIntoView({ block: 'start' });
++		});
++	};
++
++	/* Statistics: the most frequent of the queries shown */
++	const drawStats = (queries, all) => {
++		if (!stats_el.checked) {
++			dom.content(stats_div, []);
++			return;
++		}
++		const tableOf = (title, from, key, keyCell) => {
++			let c = {};
++			for (let e of from)
++				c[e[key]] = (c[e[key]] || 0) + 1;
++			const rows = Object.entries(c).sort((a, b) => b[1] - a[1]).slice(0, 10);
++			return E('table', { 'class': 'table', 'style': TABLE + ' flex: 1; min-width: 16em; width: auto;' }, [
++				/* not .table-titles: the theme hides those on a phone */
++				E('tr', { 'class': 'tr', 'style': 'background: var(--background-color-medium);' }, [
++					E('th', { 'class': 'th' }, title),
++					E('th', { 'class': 'th', 'style': 'width: 7em;' }, _('Queries'))
++				]),
++				...(rows.length ? rows.map((r) => E('tr', { 'class': 'tr' }, [ keyCell(r[0]), cell(r[1]) ])) :
++					[ E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': 2 }, _('No queries.'))) ])
++			]);
++		};
++		dom.content(stats_div, [
++			tableOf(_('Blocked domains'), queries.filter((e) => e.result === 'blocked'), 'domain', (d) => domainCell(d)),
++			tableOf(_('Domains'), queries, 'domain', (d) => domainCell(d)),
++			tableOf(_('Clients'), all, 'client', clientCell)
++		]);
++	};
++
++	const draw = () => {
++		/* The filter is one client when it is the address or the name of one
++		 * as a whole (a click on it), else a part of a domain, client or rule */
++		const q = filter_el.value.trim().toLowerCase();
++		const is_client = (e) => e.client === q || clientName(e.client).toLowerCase() === q;
++		const one_client = !!q && entries.some(is_client);
++		const found = !q ? () => true : one_client ? is_client :
++			(e) => [ e.domain, clientName(e.client), ruleName(e) ].some((v) => String(v).toLowerCase().includes(q));
++		/* the last queries are counted among those the filter leaves */
++		const shown = (accept) => {
++			const list = entries.filter(accept), n = parseInt(period_el.value), since = Date.now() / 1000 - n;
++			return (n < 0) ? list.slice(n) : n ? list.filter((e) => e.time >= since) : list;
++		};
++
++		const queries = shown((e) => found(e) && (!blocked_el.checked || e.result === 'blocked')),
++		      rows = queries.slice(-300).reverse();
++		dom.content(counts_el, (journal == null) ? [] : [
++			_('%d queries, %d blocked').format(queries.length, queries.filter((e) => e.result === 'blocked').length),
++			(rows.length < queries.length) ? '; ' + _('the last %d are shown').format(rows.length) : '',
++			'. ',
++			/* the oldest one it has */
++			entries.length ? _('The journal has queries since %s.').format(when(entries[0].time)) : ''
++		]);
++		clear_el.disabled = !filter_el.value;
++		drawStats(shown(found), shown(one_client ? () => true : found));
++
++		dom.content(table, [
++			E('tr', { 'class': 'tr table-titles' }, [
++				[ _('Time'), '6em' ],
++				[ _('Client'), 'clamp(9.5em, 20vw - 2.7em, 17em)' ],
++				[ _('Domain'), 'auto' ],
++				[ _('Type'), '5.5em' ],
++				[ _('Result'), 'clamp(8.5em, 17vw - 1.5em, 15.5em)' ],
++				[ _('DNS rule'), 'clamp(7.5em, 11vw, 11em)' ],
++				[ '', '9.5em' ]
++			].map((c) => E('th', { 'class': 'th', 'style': 'width: %s;'.format(c[1]) }, c[0]))),
++			...(rows.length ? rows.map((e) => {
++				const blocked = (e.result === 'blocked');
++				return E('tr', { 'class': 'tr' }, [
++					cell(when(e.time)),
++					clientCell(e.client),
++					domainCell(e.domain, e.type),
++					cell(e.type),
++					cell(blocked ? _('blocked (%s)').format(e.rcode) :
++						(e.result === 'answered') ? (e.answer ? _('local answer: %s').format(e.answer.join(', ')) :
++							_('local answer (%s)').format(e.rcode)) :
++						(e.result === 'cached') ? _('%s (cache)').format(e.rcode) : e.rcode,
++						{ 'style': (blocked || e.result === 'error') ? 'color: red;' : null }),
++					cell(ruleName(e), { 'title': e.rule ? ruleSets(e.rule) : null }),
++					cell((e.result === 'answered') ? '' : E('button', {
++						'class': 'btn cbi-button ' + (blocked ? 'cbi-button-positive' : 'cbi-button-negative'),
++						/* both of the same width */
++						'style': 'max-width: 12em; padding: 0 .5em; width: 100%;',
++						'title': blocked ? _('Add the exception %s').format('@@||' + e.domain + '^$important') :
++							_('Add the rule %s').format('||' + e.domain + '^'),
++						'click': ui.createHandlerFn(this, addRule, e, blocked ? 'allow' : 'block')
++					}, blocked ? _('Allow') : _('Block')))
++				]);
++			}) : [ E('tr', { 'class': 'tr placeholder' },
++				E('td', { 'class': 'td', 'colspan': 7 },
++					(journal != null) ? _('No queries.') : _('Collecting data...'))) ])
++		]);
++	};
++
++	const clear_el = E('button', {
++		'class': 'btn cbi-button',
++		'style': 'flex: none;',
++		'title': _('Clear the filter'),
++		'click': () => {
++			filter_el.value = '';
++			draw();
++		}
++	}, '\u00d7');
++	const bar = E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap; gap: .5em 1em; margin-bottom: .5em;' }, [
++		E('span', { 'style': 'display: flex; gap: .25em; min-width: 0;' }, [ filter_el, clear_el ]),
++		period_el,
++		E('label', { 'style': 'white-space: nowrap;' }, [ blocked_el, ' ', _('Blocked only') ]),
++		E('label', { 'style': 'white-space: nowrap;' }, [ stats_el, ' ', _('Statistics') ])
++	]);
++
++	filter_el.addEventListener('input', draw);
++	blocked_el.addEventListener('change', draw);
++	stats_el.addEventListener('change', draw);
++	period_el.addEventListener('change', draw);
++	/* new rows move the others down: no refresh under the pointer */
++	table.addEventListener('mouseenter', () => {
++		paused = true;
++		pause_el.style.visibility = 'visible';
++	});
++	table.addEventListener('mouseleave', () => {
++		paused = false;
++		pause_el.style.visibility = 'hidden';
++		draw();
++	});
++
++	L.resolveDefault(callHostHints(), {}).then((res) => {
++		for (let mac in res) {
++			const h = res[mac];
++			if (!h?.name)
++				continue;
++			for (let a of [ ...(h.ipaddrs || []), ...(h.ip6addrs || []) ])
++				names[a.replace(/\/\d+$/, '')] ??= h.name;
++		}
++		draw();
++	});
++
++	poll.add(L.bind(() => {
++		return fs.read_direct(hp_dir + '/dns-journal.log', 'text').catch(() => '').then((res) => {
++			/* nothing new: the page stays as it is, but for a period */
++			if (res === journal && !(period_el.value > 0))
++				return;
++			journal = res;
++			entries = res.split('\n').map((l) => {
++				try {
++					return l ? JSON.parse(l) : null;
++				} catch (e) {
++					return null;
++				}
++			}).filter((e) => e && e.domain);
++			if (!paused)
++				draw();
++		});
++	}));
++	draw();
++
++	return E('div', { 'class': 'cbi-map' }, [
++		E('h3', { 'name': 'content', 'style': 'align-items: center; display: flex;' }, [
++			_('DNS journal'),
++			E('button', {
++				'class': 'btn cbi-button cbi-button-action',
++				'style': 'margin-left: 4px;',
++				'click': ui.createHandlerFn(this, () => {
++					return L.resolveDefault(callJournalClean('dns-journal'), {});
++				})
++			}, [ _('Clean log') ])
++		]),
++		E('div', { 'class': 'cbi-section' }, [
++			bar,
++			E('div', { 'style': 'display: flex; flex-wrap: wrap; gap: 0 1em; justify-content: space-between; margin-bottom: .5em;' }, [
++				counts_el,
++				pause_el
++			]),
++			stats_div,
++			table,
++			E('div', { 'style': 'text-align: right;' },
++				E('small', {}, _('Refresh every %s seconds.').format(L.env.pollinterval)))
++		])
++	]);
++}
++
++return view.extend({
++	load() {
++		return uci.load('homeproxy');
++	},
++
++	render() {
++		return E([ getDnsTest.call(this), getDnsJournal.call(this) ]);
++	},
++
++	handleSaveApply: null,
++	handleSave: null,
++	handleReset: null
++});
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index d8585586..f8a61700 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -12,7 +12,6 @@
+ 'require rpc';
+ 'require uci';
+ 'require ui';
+-'require validation';
+ 'require view';
+ 
+ /* Thanks to luci-app-aria2 */
+@@ -224,1006 +223,6 @@ function getRuntimeLog(o, name, _option_index, section_id, _in_table) {
+ 	]);
+ }
+ 
+-/* "Check a domain" fills its field and runs; the journal and its statistics
+- * call it on a click on a domain */
+-let dnsCheck = null;
+-
+-function getDnsCheck() {
+-	if (uci.get('homeproxy', 'config', 'routing_mode') !== 'custom')
+-		return E([]);
+-
+-	const callDnsCheck = rpc.declare({
+-		object: 'luci.homeproxy',
+-		method: 'dns_check',
+-		params: ['domain', 'type'],
+-		expect: { '': {} }
+-	});
+-	const callRouteCheck = rpc.declare({
+-		object: 'luci.homeproxy',
+-		method: 'route_check',
+-		params: ['target', 'network', 'port'],
+-		expect: { '': {} }
+-	});
+-
+-	const domain_el = E('input', {
+-		'type': 'text',
+-		'class': 'cbi-input-text',
+-		'style': 'width: 20em;',
+-		'placeholder': 'www.example.com'
+-	});
+-	const type_el = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto; margin-left: 4px;' },
+-		['A', 'AAAA', 'HTTPS'].map((t) => E('option', { 'value': t }, t)));
+-	const net_el = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto; margin-left: 4px;' },
+-		['tcp', 'udp'].map((t) => E('option', { 'value': t }, t.toUpperCase())));
+-	const port_el = E('input', {
+-		'type': 'number',
+-		'class': 'cbi-input-text',
+-		'style': 'width: 6em; margin-left: 4px;',
+-		'min': '1',
+-		'max': '65535',
+-		'value': '443',
+-		'title': _('Port')
+-	});
+-	const result_el = E('div', { 'style': 'margin-top: 8px;' });
+-	const route_el = E('div', { 'style': 'margin-top: 8px;' });
+-	const map_el = E('div', { 'class': 'cbi-map' });
+-
+-	const deps = {
+-		'client': _('the client'),
+-		'answer': _('the answer of the DNS server'),
+-		'regex': _('a regex sing-box takes and this check does not'),
+-		'other': _('other conditions')
+-	};
+-	const setText = (rs) => {
+-		const state = (rs[1] === true) ? _('matches') : (rs[1] === false) ? _('does not match') :
+-			(rs[2] === 'remote') ? _('remote, not checked') : (rs[2] === 'time') ? _('not checked: no time left') :
+-			(rs[2] === 'client') ? _('depends on the client') : _('no file');
+-		return '%s (%s)'.format(rs[0], state);
+-	};
+-	const marks = {
+-		'exception': _('exception'),
+-		'answer': _('answer'),
+-		'unused': _('left out by sing-box')
+-	};
+-	const actionText = (s) => {
+-		switch (s.action) {
+-		case 'route':
+-			return _('DNS server %s').format(s.server || '?') +
+-				((s.section && uci.get('homeproxy', s.section, 'fallback_server')) ? ' ' + _('(with backup DNS servers)') : '');
+-		case 'route-options':
+-			return _('options only, the next rules decide');
+-		case 'reject':
+-			return _('rejected');
+-		case 'predefined':
+-			if (s.kind === 'answer')
+-				return (s.answer && s.answer.length) ? _('local answer: %s').format(s.answer.join(', ')) :
+-					_('local answer (%s)').format(s.rcode || 'NOERROR');
+-			return _('blocked (%s)').format(s.rcode || 'NOERROR');
+-		}
+-		return s.action;
+-	};
+-	const stepName = (s) => {
+-		if (s.section)
+-			return _('DNS rule "%s"').format(s.label || s.section);
+-		if (s.kind === 'answer')
+-			return s.label ? _('Answers of "%s"').format(s.label) : _('Local DNS records');
+-		if (s.label === 'dnsmasq')
+-			return _('Names of LAN (dnsmasq)');
+-		return _('DNS rule');
+-	};
+-
+-	const errorText = (e) => ({
+-		'not running': _('HomeProxy is not running with the routing mode "Custom routing".'),
+-		'bad domain': _('Not a domain name.'),
+-		'bad target': _('Not a domain name or an address.'),
+-		'bad port': _('Not a port.'),
+-		'rpc': _('No answer from the router in time.')
+-	}[e] || _('Unknown error: %s').format(e || ''));
+-
+-	const show = (res) => {
+-		if (!res) {
+-			dom.content(result_el, '');
+-			return;
+-		}
+-		if (!res.result) {
+-			dom.content(result_el, E('p', { 'style': 'color: red;' }, [ errorText(res.error) ]));
+-			return;
+-		}
+-
+-		let items = [];
+-		if (res.dnsmasq)
+-			items.push(E('li', { 'style': 'color: #c60;' }, [ _('dnsmasq answers names of its domain (%s) and names without a dot itself: such a query of LAN does not reach sing-box unless "DNS server of LAN" is on.').format(res.dnsmasq) ]));
+-		for (let s of res.steps) {
+-			let head;
+-			if (s.status === true)
+-				head = [ E('strong', {}, [ stepName(s) ]), ': ', actionText(s) ];
+-			else if (s.status === false)
+-				head = [ stepName(s), ': ', _('does not match') ];
+-			else
+-				head = [ stepName(s), ': ', actionText(s), ' ', E('em', {},
+-					_('if it matches, it depends on: %s').format([...new Set((s.depends || []).map((d) => deps[d] ||
+-						(/^time:/.test(d) ? routeDeps.time : null)).filter((d) => d))].join(', ') || _('a rule set'))) ];
+-
+-			let more = [];
+-			if (s.rule_sets && s.rule_sets.length)
+-				more.push(E('div', {}, [ _('Rule sets: %s').format(s.rule_sets.map(setText).join(', ')) ]));
+-			for (let l of (s.lists || [])) {
+-				more.push(E('div', {}, [ _('Lines of "%s":').format(l.label) ]));
+-				more.push(E('ul', { 'style': 'margin: 0 0 0 1.5em;' }, [
+-					...l.lines.map((x) => E('li', {}, [ E('code', {}, [ x[0] ]), marks[x[1]] ? ' (' + marks[x[1]] + ')' : '' ])),
+-					...(l.unchecked ? [ E('li', {}, E('em', {}, _('%d regex lines not checked').format(l.unchecked))) ] : [])
+-				]));
+-			}
+-			if (s.lists_time)
+-				more.push(E('div', {}, E('em', {}, _('Not all of its lists were searched for the domain: no time left.'))));
+-			items.push(E('li', {}, [ ...head, ...more ]));
+-		}
+-		if (res.final)
+-			items.push(E('li', {}, [ E('strong', {}, _('No DNS rule decides')), ': ', _('the default DNS server %s.').format(res.final) ]));
+-
+-		dom.content(result_el, [
+-			E('p', {}, [ _('%s, type %s:').format(res.domain, res.type) ]),
+-			E('ol', { 'style': 'margin-left: 1.5em;' }, items)
+-		]);
+-	};
+-
+-	/* the routing part (rpcd route_check) */
+-	const routeDeps = {
+-		'client': _('the client'),
+-		'protocol': _('the protocol of the traffic'),
+-		'sniff': _('the name sniffed from the traffic'),
+-		'time': _('a rule set not checked: no time left'),
+-		'regex': _('a regex sing-box takes and this check does not'),
+-		'other': _('other conditions')
+-	};
+-	const outLabel = (o) => o ? (o.now ? _('%s (now %s)').format(o.label, o.now) : o.label) : '?';
+-	const routeAction = (s) => {
+-		switch (s.action) {
+-		case 'route':
+-			return _('outbound %s').format(outLabel(s.outbound));
+-		case 'route-options':
+-			return _('options only, the next rules decide');
+-		case 'reject':
+-			return _('rejected');
+-		case 'resolve':
+-			return _('the domain is resolved to its address');
+-		}
+-		return s.action;
+-	};
+-	/* why the firewall sends an address past sing-box */
+-	const pastWhy = {
+-		'ipv6': _('IPv6 support is off'),
+-		'local_addr': _('a reserved address'),
+-		'wan_direct_addr': _('in the direct IP-s'),
+-		'direct_sets': _('in the direct IP-s of rule sets'),
+-		'mainland_addr': _('in the mainland China IP-s'),
+-		'port': _('the port is not in the routing ports')
+-	};
+-	const showRoute = (res) => {
+-		if (!res.result) {
+-			dom.content(route_el, E('p', { 'style': 'color: red;' }, [ errorText(res.error) ]));
+-			return;
+-		}
+-		let items = [];
+-		for (let s of res.steps) {
+-			const name = s.section ? _('Routing rule "%s"').format(s.label || s.section) : _('Resolving');
+-			let head;
+-			if (s.status === true)
+-				head = [ E('strong', {}, [ name ]), ': ', routeAction(s) ];
+-			else
+-				head = [ name, ': ', routeAction(s), ' ', E('em', {},
+-					_('if it matches, it depends on: %s').format([...new Set((s.depends || []).map((d) => routeDeps[d] ||
+-						(/^(missing|remote):/.test(d) ? _('a rule set') : /^time:/.test(d) ? routeDeps.time : null)).filter((d) => d))].join(', ') || _('a rule set'))) ];
+-			let more = [];
+-			if (s.rule_sets && s.rule_sets.length)
+-				more.push(E('div', {}, [ _('Rule sets: %s').format(s.rule_sets.map(setText).join(', ')) ]));
+-			items.push(E('li', {}, [ ...head, ...more ]));
+-		}
+-		if (res.final)
+-			items.push(E('li', {}, [ E('strong', {}, _('No routing rule decides')), ': ', _('the default outbound %s.').format(outLabel(res.final)) ]));
+-
+-		dom.content(route_el, [
+-			E('p', {}, [
+-				_('Routing of %s, %s port %d').format(res.target, res.network.toUpperCase(), res.port),
+-				res.protocol ? ' (%s)'.format(res.protocol.toUpperCase()) : '',
+-				': ',
+-				res.addresses.length ? _('addresses %s').format(res.addresses.join(', ')) : _('no address from the DNS of the router')
+-			]),
+-			(res.past || []).length ? E('p', { 'style': 'color: #c60;' }, [ _('Past sing-box, straight from the firewall, whatever the rules below say: %s.').format(
+-				res.past.map((p) => '%s (%s)'.format(p[0], pastWhy[p[1]] || p[1])).join(', ')) ]) : '',
+-			E('ol', { 'style': 'margin-left: 1.5em;' }, items)
+-		]);
+-	};
+-
+-	const run = () => {
+-		const d = domain_el.value.trim();
+-		if (!d)
+-			return Promise.resolve();
+-		/* an address: no DNS part */
+-		const is_ip = !!(validation.parseIPv4(d) || validation.parseIPv6(d));
+-		dom.content(result_el, is_ip ? '' : E('em', {}, _('Checking...')));
+-		dom.content(route_el, E('em', {}, _('Checking...')));
+-		/* one after the other: rpcd answers one call at a time, and the
+-		 * DNS part is there before the routing part */
+-		return (is_ip ? Promise.resolve(null) :
+-			L.resolveDefault(callDnsCheck(d, type_el.value), { result: false, error: 'rpc' })).then((r) => {
+-			show(r);
+-			return L.resolveDefault(callRouteCheck(d, net_el.value, parseInt(port_el.value) || 443), { result: false, error: 'rpc' });
+-		}).then(showRoute);
+-	};
+-
+-	domain_el.addEventListener('keydown', (ev) => {
+-		if (ev.key === 'Enter')
+-			run();
+-	});
+-	dnsCheck = (domain, type) => {
+-		domain_el.value = domain;
+-		if (['A', 'AAAA', 'HTTPS'].includes(type))
+-			type_el.value = type;
+-		map_el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+-		return run();
+-	};
+-
+-	dom.content(map_el, [
+-		E('h3', { 'name': 'content' }, _('Check a domain or an address')),
+-		E('div', { 'class': 'cbi-section' }, [
+-			E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap;' }, [
+-				domain_el,
+-				type_el,
+-				net_el,
+-				port_el,
+-				E('button', {
+-					'class': 'btn cbi-button cbi-button-action',
+-					'style': 'margin-left: 4px;',
+-					'click': ui.createHandlerFn(this, run)
+-				}, [ _('Check') ])
+-			]),
+-			E('small', {}, _('Which DNS rules of the running configuration apply to the domain, without a query. The client and the answer of a DNS server are not known here: a rule with conditions on them may match. A click on a domain in the DNS journal checks it.')),
+-			E('br'),
+-			E('small', {}, _('Then the routing rules for a connection to it with the network and port: which rule and outbound take it. The addresses of the domain are asked from the DNS of the router (a real query); an address can be checked too. The protocol is taken from the port; the client is not known.')),
+-			result_el,
+-			route_el
+-		])
+-	]);
+-	return map_el;
+-}
+-
+-/* DNS journal (dns_journal.uc): the last DNS queries, newest first, with
+- * buttons that add a rule for the domain (rpcd dns_journal_rule) */
+-function getDnsJournal() {
+-	if (uci.get('homeproxy', 'config', 'routing_mode') !== 'custom' ||
+-	    uci.get('homeproxy', 'dns', 'journal') !== '1')
+-		return E([]);
+-
+-	const callJournalRule = rpc.declare({
+-		object: 'luci.homeproxy',
+-		method: 'dns_journal_rule',
+-		params: ['domain', 'action', 'rule'],
+-		expect: { '': {} }
+-	});
+-	const callJournalClean = rpc.declare({
+-		object: 'luci.homeproxy',
+-		method: 'log_clean',
+-		params: ['type'],
+-		expect: { '': {} }
+-	});
+-	/* Names of clients as everywhere in LuCI: static leases, /etc/ethers,
+-	 * DHCP leases, reverse lookups (DHCP leases alone miss clients that
+-	 * send no name and those with a static address) */
+-	const callHostHints = rpc.declare({
+-		object: 'luci-rpc',
+-		method: 'getHostHints',
+-		expect: { '': {} }
+-	});
+-
+-	let names = {}, entries = [], journal = null, paused = false;
+-	const filter_el = E('input', {
+-		'type': 'text',
+-		'class': 'cbi-input-text',
+-		'style': 'margin: 0; min-width: 0; width: 20em;',
+-		'placeholder': _('Domain, client or rule')
+-	});
+-	const blocked_el = E('input', { 'type': 'checkbox' });
+-	const stats_el = E('input', { 'type': 'checkbox' });
+-	/* how much of the journal is shown: the last seconds, or, below 0, the
+-	 * last queries (0: all) */
+-	const period_el = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto; margin: 0;' }, [
+-		E('option', { 'value': '0' }, _('all the journal keeps')),
+-		E('option', { 'value': '-25' }, _('last 25 queries')),
+-		E('option', { 'value': '-100' }, _('last 100 queries')),
+-		E('option', { 'value': '3600' }, _('last hour')),
+-		E('option', { 'value': '86400' }, _('last 24 hours')),
+-		E('option', { 'value': '604800' }, _('last 7 days'))
+-	]);
+-	const stats_div = E('div', { 'style': 'align-items: flex-start; display: flex; flex-wrap: wrap; gap: 1em; margin-bottom: 1em;' });
+-	/* The widths of the columns do not depend on what is in them: the table
+-	 * stays as it is when queries come, the domain has the rest. (The theme
+-	 * shows the rows as blocks on a phone, the widths are not used there.) */
+-	const TABLE = 'table-layout: fixed; overflow-wrap: anywhere;';
+-	const table = E('table', { 'class': 'table', 'style': TABLE });
+-	const counts_el = E('small');
+-	const pause_el = E('small', { 'style': 'visibility: hidden;' }, _('Paused while the pointer is over the table.'));
+-
+-	/* AdGuard rule sets of a DNS rule, for the hint of its cell */
+-	const ruleSets = (rule) => {
+-		const sets = uci.get('homeproxy', rule || '', 'rule_set');
+-		return (Array.isArray(sets) ? sets : (sets ? [ sets ] : [])).map((s) =>
+-			uci.get('homeproxy', s, 'label') || s).join(', ');
+-	};
+-	const when = (t) => {
+-		const d = new Date(t * 1000), time = d.toLocaleTimeString([], { hourCycle: 'h23' });
+-		return (d.toDateString() === new Date().toDateString()) ? time :
+-			d.toLocaleDateString([], { day: '2-digit', month: '2-digit' }) + ' ' + time;
+-	};
+-
+-	const addRule = (e, action) => {
+-		return L.resolveDefault(callJournalRule(e.domain, action, e.rule || ''), {}).then((res) => {
+-			if (res.result)
+-				ui.addNotification(null, E('p', [
+-					res.removed ? _('%s: the rule is removed from the rule set "%s".').format(e.domain, res.ruleset) :
+-						_('%s: the rule is added to the rule set "%s".').format(e.domain, res.ruleset),
+-					res.rule ? ' ' + _('It is in the DNS rule "%s", the first of the DNS rules.').format(res.rule) : '',
+-					res.reload ? ' ' + _('HomeProxy reloads to take the new rule set.') : '',
+-					res.building ? ' ' + _('The rule set is built anew in the background: with big lists it takes effect in up to a minute.') : ''
+-				]), 'info');
+-			else
+-				ui.addNotification(null, E('p', [ _('Unknown error: %s').format(res.error || '') ]), 'warning');
+-		});
+-	};
+-
+-	const clientName = (a) => (a === '127.0.0.1' || a === '::1') ? _('this router') :
+-		(names[a] ? '%s (%s)'.format(names[a], a) : a);
+-	const ruleName = (e) => e.label || (e.result === 'blocked' ? e.rule :
+-		(e.result === 'answered') ? _('Local DNS records') : _('DNS server')) || '';
+-	const cell = (content, attr) => E('td', Object.assign({ 'class': 'td' }, attr), [ content ]);
+-	const link = (content, title, click) => cell(content, { 'style': 'cursor: pointer;', 'title': title, 'click': click });
+-	/* a domain checked on a click (Check a domain) */
+-	const domainCell = (domain, type) => dnsCheck ?
+-		link(domain, _('Check this domain'), () => dnsCheck(domain, type)) : cell(domain);
+-	/* a click on a client is a filter for its queries, the next one clears it */
+-	const clientCell = (a) => {
+-		const name = clientName(a), on = (filter_el.value === name);
+-		return link(on ? E('strong', {}, [ name ]) : name, on ? _('Show the queries of all clients') : _('Show only the queries of this client'), () => {
+-			filter_el.value = on ? '' : name;
+-			draw();
+-			if (bar.getBoundingClientRect().top < 0)
+-				bar.scrollIntoView({ block: 'start' });
+-		});
+-	};
+-
+-	/* Statistics: the most frequent of the queries shown */
+-	const drawStats = (queries, all) => {
+-		if (!stats_el.checked) {
+-			dom.content(stats_div, []);
+-			return;
+-		}
+-		const tableOf = (title, from, key, keyCell) => {
+-			let c = {};
+-			for (let e of from)
+-				c[e[key]] = (c[e[key]] || 0) + 1;
+-			const rows = Object.entries(c).sort((a, b) => b[1] - a[1]).slice(0, 10);
+-			return E('table', { 'class': 'table', 'style': TABLE + ' flex: 1; min-width: 16em; width: auto;' }, [
+-				/* not .table-titles: the theme hides those on a phone */
+-				E('tr', { 'class': 'tr', 'style': 'background: var(--background-color-medium);' }, [
+-					E('th', { 'class': 'th' }, title),
+-					E('th', { 'class': 'th', 'style': 'width: 7em;' }, _('Queries'))
+-				]),
+-				...(rows.length ? rows.map((r) => E('tr', { 'class': 'tr' }, [ keyCell(r[0]), cell(r[1]) ])) :
+-					[ E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': 2 }, _('No queries.'))) ])
+-			]);
+-		};
+-		dom.content(stats_div, [
+-			tableOf(_('Blocked domains'), queries.filter((e) => e.result === 'blocked'), 'domain', (d) => domainCell(d)),
+-			tableOf(_('Domains'), queries, 'domain', (d) => domainCell(d)),
+-			tableOf(_('Clients'), all, 'client', clientCell)
+-		]);
+-	};
+-
+-	const draw = () => {
+-		/* The filter is one client when it is the address or the name of one
+-		 * as a whole (a click on it), else a part of a domain, client or rule */
+-		const q = filter_el.value.trim().toLowerCase();
+-		const is_client = (e) => e.client === q || clientName(e.client).toLowerCase() === q;
+-		const one_client = !!q && entries.some(is_client);
+-		const found = !q ? () => true : one_client ? is_client :
+-			(e) => [ e.domain, clientName(e.client), ruleName(e) ].some((v) => String(v).toLowerCase().includes(q));
+-		/* the last queries are counted among those the filter leaves */
+-		const shown = (accept) => {
+-			const list = entries.filter(accept), n = parseInt(period_el.value), since = Date.now() / 1000 - n;
+-			return (n < 0) ? list.slice(n) : n ? list.filter((e) => e.time >= since) : list;
+-		};
+-
+-		const queries = shown((e) => found(e) && (!blocked_el.checked || e.result === 'blocked')),
+-		      rows = queries.slice(-300).reverse();
+-		dom.content(counts_el, (journal == null) ? [] : [
+-			_('%d queries, %d blocked').format(queries.length, queries.filter((e) => e.result === 'blocked').length),
+-			(rows.length < queries.length) ? '; ' + _('the last %d are shown').format(rows.length) : '',
+-			'. ',
+-			/* the oldest one it has */
+-			entries.length ? _('The journal has queries since %s.').format(when(entries[0].time)) : ''
+-		]);
+-		clear_el.disabled = !filter_el.value;
+-		drawStats(shown(found), shown(one_client ? () => true : found));
+-
+-		dom.content(table, [
+-			E('tr', { 'class': 'tr table-titles' }, [
+-				[ _('Time'), '6em' ],
+-				[ _('Client'), 'clamp(9.5em, 20vw - 2.7em, 17em)' ],
+-				[ _('Domain'), 'auto' ],
+-				[ _('Type'), '5.5em' ],
+-				[ _('Result'), 'clamp(8.5em, 17vw - 1.5em, 15.5em)' ],
+-				[ _('DNS rule'), 'clamp(7.5em, 11vw, 11em)' ],
+-				[ '', '9.5em' ]
+-			].map((c) => E('th', { 'class': 'th', 'style': 'width: %s;'.format(c[1]) }, c[0]))),
+-			...(rows.length ? rows.map((e) => {
+-				const blocked = (e.result === 'blocked');
+-				return E('tr', { 'class': 'tr' }, [
+-					cell(when(e.time)),
+-					clientCell(e.client),
+-					domainCell(e.domain, e.type),
+-					cell(e.type),
+-					cell(blocked ? _('blocked (%s)').format(e.rcode) :
+-						(e.result === 'answered') ? (e.answer ? _('local answer: %s').format(e.answer.join(', ')) :
+-							_('local answer (%s)').format(e.rcode)) :
+-						(e.result === 'cached') ? _('%s (cache)').format(e.rcode) : e.rcode,
+-						{ 'style': (blocked || e.result === 'error') ? 'color: red;' : null }),
+-					cell(ruleName(e), { 'title': e.rule ? ruleSets(e.rule) : null }),
+-					cell((e.result === 'answered') ? '' : E('button', {
+-						'class': 'btn cbi-button ' + (blocked ? 'cbi-button-positive' : 'cbi-button-negative'),
+-						/* both of the same width */
+-						'style': 'max-width: 12em; padding: 0 .5em; width: 100%;',
+-						'title': blocked ? _('Add the exception %s').format('@@||' + e.domain + '^$important') :
+-							_('Add the rule %s').format('||' + e.domain + '^'),
+-						'click': ui.createHandlerFn(this, addRule, e, blocked ? 'allow' : 'block')
+-					}, blocked ? _('Allow') : _('Block')))
+-				]);
+-			}) : [ E('tr', { 'class': 'tr placeholder' },
+-				E('td', { 'class': 'td', 'colspan': 7 },
+-					(journal != null) ? _('No queries.') : _('Collecting data...'))) ])
+-		]);
+-	};
+-
+-	const clear_el = E('button', {
+-		'class': 'btn cbi-button',
+-		'style': 'flex: none;',
+-		'title': _('Clear the filter'),
+-		'click': () => {
+-			filter_el.value = '';
+-			draw();
+-		}
+-	}, '\u00d7');
+-	const bar = E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap; gap: .5em 1em; margin-bottom: .5em;' }, [
+-		E('span', { 'style': 'display: flex; gap: .25em; min-width: 0;' }, [ filter_el, clear_el ]),
+-		period_el,
+-		E('label', { 'style': 'white-space: nowrap;' }, [ blocked_el, ' ', _('Blocked only') ]),
+-		E('label', { 'style': 'white-space: nowrap;' }, [ stats_el, ' ', _('Statistics') ])
+-	]);
+-
+-	filter_el.addEventListener('input', draw);
+-	blocked_el.addEventListener('change', draw);
+-	stats_el.addEventListener('change', draw);
+-	period_el.addEventListener('change', draw);
+-	/* new rows move the others down: no refresh under the pointer */
+-	table.addEventListener('mouseenter', () => {
+-		paused = true;
+-		pause_el.style.visibility = 'visible';
+-	});
+-	table.addEventListener('mouseleave', () => {
+-		paused = false;
+-		pause_el.style.visibility = 'hidden';
+-		draw();
+-	});
+-
+-	L.resolveDefault(callHostHints(), {}).then((res) => {
+-		for (let mac in res) {
+-			const h = res[mac];
+-			if (!h?.name)
+-				continue;
+-			for (let a of [ ...(h.ipaddrs || []), ...(h.ip6addrs || []) ])
+-				names[a.replace(/\/\d+$/, '')] ??= h.name;
+-		}
+-		draw();
+-	});
+-
+-	poll.add(L.bind(() => {
+-		return fs.read_direct(hp_dir + '/dns-journal.log', 'text').catch(() => '').then((res) => {
+-			/* nothing new: the page stays as it is, but for a period */
+-			if (res === journal && !(period_el.value > 0))
+-				return;
+-			journal = res;
+-			entries = res.split('\n').map((l) => {
+-				try {
+-					return l ? JSON.parse(l) : null;
+-				} catch (e) {
+-					return null;
+-				}
+-			}).filter((e) => e && e.domain);
+-			if (!paused)
+-				draw();
+-		});
+-	}));
+-	draw();
+-
+-	return E('div', { 'class': 'cbi-map' }, [
+-		E('h3', { 'name': 'content', 'style': 'align-items: center; display: flex;' }, [
+-			_('DNS journal'),
+-			E('button', {
+-				'class': 'btn cbi-button cbi-button-action',
+-				'style': 'margin-left: 4px;',
+-				'click': ui.createHandlerFn(this, () => {
+-					return L.resolveDefault(callJournalClean('dns-journal'), {});
+-				})
+-			}, [ _('Clean log') ])
+-		]),
+-		E('div', { 'class': 'cbi-section' }, [
+-			bar,
+-			E('div', { 'style': 'display: flex; flex-wrap: wrap; gap: 0 1em; justify-content: space-between; margin-bottom: .5em;' }, [
+-				counts_el,
+-				pause_el
+-			]),
+-			stats_div,
+-			table,
+-			E('div', { 'style': 'text-align: right;' },
+-				E('small', {}, _('Refresh every %s seconds.').format(L.env.pollinterval)))
+-		])
+-	]);
+-}
+-
+-/* Snapshots of the settings (/etc/config/homeproxy): the init script takes
+- * one after a start, on demand and before a snapshot is put back */
+-function getSnapshots() {
+-	const callList = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_list', expect: { '': {} } });
+-	const callSettings = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_settings', params: ['enabled', 'keep'], expect: { '': {} } });
+-	const callTake = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_take', expect: { '': {} } });
+-	const callDelete = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_delete', params: ['id'], expect: { '': {} } });
+-	const callRestore = rpc.declare({ object: 'luci.homeproxy', method: 'snapshot_restore', params: ['id'], expect: { '': {} } });
+-
+-	const labels = {
+-		'auto': _('after a start'),
+-		'manual': _('by hand'),
+-		'before-restore': _('before a restore'),
+-		'rolled-back': _('taken back: no DNS')
+-	};
+-	const enabled_el = E('input', { 'type': 'checkbox' });
+-	const keep_el = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'style': 'width: 5em;', 'min': '1', 'max': '50' });
+-	const table_el = E('table', { 'class': 'table' });
+-	const map_el = E('div', { 'class': 'cbi-map' });
+-
+-	const fill = (st) => {
+-		if (!st || !st.items)
+-			return;
+-		enabled_el.checked = !!st.enabled;
+-		keep_el.value = st.keep || 10;
+-		const td = (c) => E('td', { 'class': 'td' }, [].concat(c));
+-		const rows = st.items.map((i) => E('tr', { 'class': 'tr' }, [
+-			td(new Date(i.time * 1000).toLocaleString()),
+-			td(labels[i.label] || i.label),
+-			td('%1024mB'.format(i.size || 0)),
+-			td(i.current ? E('strong', {}, _('as now')) : ''),
+-			td([
+-				E('button', {
+-					'class': 'btn cbi-button cbi-button-apply',
+-					'disabled': i.current ? true : null,
+-					'click': ui.createHandlerFn(this, () => {
+-						if (!confirm(_('Put back the settings of %s? The settings as they are now are kept as a snapshot first, HomeProxy reloads.').format(new Date(i.time * 1000).toLocaleString())))
+-							return;
+-						return L.resolveDefault(callRestore(i.id), {}).then((r) => {
+-							if (r.result) {
+-								ui.addNotification(null, E('p', _('The settings are put back, HomeProxy reloads. Reload this page to see them in the forms.')), 'info');
+-								fill(r);
+-							} else
+-								ui.addNotification(null, E('p', [ _('Unknown error: %s').format(r.error || '') ]));
+-						});
+-					})
+-				}, [ _('Restore') ]),
+-				' ',
+-				E('button', {
+-					'class': 'btn cbi-button cbi-button-remove',
+-					'click': ui.createHandlerFn(this, () => L.resolveDefault(callDelete(i.id), {}).then(fill))
+-				}, [ _('Delete') ])
+-			])
+-		]));
+-		dom.content(table_el, [ titles, ...(rows.length ? rows :
+-			[ E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': 5 }, E('em', {}, _('No snapshots yet.')))) ]) ]);
+-	};
+-
+-	const titles = E('tr', { 'class': 'tr table-titles' }, [
+-		E('th', { 'class': 'th' }, _('Time')),
+-		E('th', { 'class': 'th' }, _('Taken')),
+-		E('th', { 'class': 'th' }, _('Size')),
+-		E('th', { 'class': 'th' }, ''),
+-		E('th', { 'class': 'th' }, '')
+-	]);
+-	dom.content(table_el, [ titles, E('tr', { 'class': 'tr placeholder' },
+-		E('td', { 'class': 'td', 'colspan': 5 }, E('em', {}, _('Collecting data...')))) ]);
+-
+-	dom.content(map_el, [
+-		E('h3', { 'name': 'content' }, _('Snapshots of the settings')),
+-		E('div', { 'class': 'cbi-section' }, [
+-			E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap; gap: 4px;' }, [
+-				E('label', {}, [ enabled_el, ' ', _('After a start') ]),
+-				E('span', { 'style': 'margin-left: 1em;' }, _('Keep')),
+-				keep_el,
+-				E('button', {
+-					'class': 'btn cbi-button cbi-button-save',
+-					'click': ui.createHandlerFn(this, () => L.resolveDefault(callSettings(enabled_el.checked, parseInt(keep_el.value) || 10), {}).then((r) => {
+-						if (r.result)
+-							fill(r);
+-						else
+-							ui.addNotification(null, E('p', _('Expecting: %s').format(_('1 to 50 snapshots'))));
+-					}))
+-				}, [ _('Save') ]),
+-				E('button', {
+-					'class': 'btn cbi-button cbi-button-action',
+-					'click': ui.createHandlerFn(this, () => L.resolveDefault(callTake(), {}).then(fill))
+-				}, [ _('Take a snapshot now') ])
+-			]),
+-			E('small', {}, _('A copy of /etc/config/homeproxy on flash, kept over a sysupgrade: after every start with settings sing-box took (with "After a start"), on the button and before a restore; settings as in the newest snapshot make none. Rule set files and certificates are not in it. Restore puts the settings back and reloads HomeProxy; changes not applied in LuCI are dropped.')),
+-			table_el
+-		])
+-	]);
+-	L.resolveDefault(callList(), {}).then(fill);
+-	return map_el;
+-}
+-
+-/* Self-check (rpcd self_check, self_check.uc): the findings as they come and
+- * the report, which has other names for the sections and no addresses */
+-function getSelfCheck() {
+-	const callSelfCheck = rpc.declare({
+-		object: 'luci.homeproxy',
+-		method: 'self_check',
+-		params: ['start'],
+-		expect: { '': {} }
+-	});
+-
+-	const own = { 'Direct': _('Direct'), 'Main node': _('Main node'), 'Main UDP node': _('Main UDP node'), 'URLTest': _('URLTest'),
+-		'default-dns': _('Default DNS (issued by WAN)'), 'system-dns': _('System DNS') };
+-	/* what homeproxy says itself is translated, the errors of sing-box are not */
+-	const error = (text) => String(text).split(', ').map((p) => {
+-		const file = p.match(/^no file (.*)$/), wrong = p.match(/^(.*) is (not a rule set of sing-box)$/),
+-			less = p.match(/^(\d+) subnets instead of (\d+)$/);
+-		return file ? _('no file %s').format(file[1]) : wrong ? '%s: %s'.format(wrong[1], _(wrong[2])) : less ? _('%d subnets instead of %d').format(+less[1], +less[2]) :
+-			(p === 'no space') ? _('no space left') : _(p);
+-	}).join(', ');
+-	const value = (a, masked) => {
+-		if (Array.isArray(a))
+-			return a.map((x) => value(x, masked)).join(', ');
+-		if (a === null || typeof a !== 'object')
+-			return String(a ?? '?');
+-		const time = (a.ms == null) ? null : (a.ms < 10) ? _('less than 10 ms') : _('%d ms').format(a.ms);
+-		if (a.name != null)
+-			return (masked ? a.masked : (own[a.name] || a.name)) + (time ? ' (' + time + ')' : '') + (a.error ? ' (' + error(masked ? a.error.masked : a.error.name) + ')' : '');
+-		return time ?? ((a.seconds != null) ? '%t'.format(a.seconds) : (a.bytes != null) ? '%1024.1mB'.format(a.bytes) : '?');
+-	};
+-
+-	const texts = {
+-		client: {
+-			ok: _('sing-box %s works, time since its start: %s'),
+-			bad: _('sing-box does not run.'),
+-			info: _('The client is switched off in the settings.')
+-		},
+-		server: {
+-			ok: _('The sing-box server works (%s), time since its start: %s'),
+-			bad: _('The sing-box server does not run.')
+-		},
+-		applied: { bad: _('The last settings are not applied, sing-box works with the ones before. The reason is in the HomeProxy log.') },
+-		switched_off: { warn: _('Switched off because of a mistake in them: %s') },
+-		rolled_back: { warn: _('The last settings were taken back: DNS did not answer with them.') },
+-		errors: {
+-			ok: _('No errors in the log of the sing-box client in the last hour.'),
+-			info: _('Errors in the log of the sing-box client in the last hour: %d. The most frequent ones:')
+-		},
+-		wan: {
+-			ok: _('WAN is up: there is a default route.'),
+-			bad: _('WAN is down: there is no default route.')
+-		},
+-		rules: {
+-			ok: _('The firewall rules and routes are in place.'),
+-			bad: _('The traffic of LAN does not get to sing-box, there is no %s. Restart HomeProxy.')
+-		},
+-		interfaces: { warn: _('There is no such network interface, though it is chosen in the settings: %s') },
+-		ipv6: { warn: _('LAN has public IPv6 addresses, but IPv6 support is off in the settings: IPv6 goes past sing-box.') },
+-		dns_router: {
+-			ok: _('DNS of the router answers: %s'),
+-			bad: _('DNS of the router does not answer: devices of LAN open nothing by name.')
+-		},
+-		dns_client: {
+-			ok: _('DNS of sing-box answers: %s'),
+-			bad: _('DNS of sing-box does not answer. Look at the DNS servers and their outbounds.')
+-		},
+-		dns_wan: {
+-			ok: _('The DNS servers of WAN answer past sing-box: %s'),
+-			bad: _('The DNS servers of WAN do not answer past sing-box: perhaps the provider has a failure.')
+-		},
+-		dns_servers: {
+-			ok: _('All DNS servers of the settings answer: %d'),
+-			warn: _('Some of the %d DNS servers of the settings do not answer: %s'),
+-			bad: _('None of the %d DNS servers of the settings answers: %s')
+-		},
+-		direct: {
+-			ok: _('The direct connection works: %s'),
+-			warn: _('The direct connection does not work: %s')
+-		},
+-		nodes: {
+-			ok: _('Nodes that work: %s'),
+-			warn: _('Nodes that do not work: %s'),
+-			bad: _('No node works: %s'),
+-			info: _('The nodes are not checked: %s')
+-		},
+-		sets: { ok: _('Rule sets, all in place: %d') },
+-		sets_missing: { bad: _('Rule sets that are not used, there is no good file: %s') },
+-		sets_download: { warn: _('The last download failed, the copy before it is used: %s') },
+-		clock: {
+-			ok: _('The clock is right.'),
+-			bad: _('The clock is wrong by %s: encrypted connections fail.')
+-		},
+-		memory: {
+-			ok: _('Free memory: %s, sing-box takes %s'),
+-			warn: _('Little free memory: %s, sing-box takes %s')
+-		},
+-		flash: {
+-			ok: _('Free flash: %s'),
+-			warn: _('Little free flash: %s')
+-		},
+-		conntrack: { warn: _('The table of connections is nearly full: %d of %d') }
+-	};
+-	const groups = [
+-		[ _('Service'), [ 'client', 'server', 'applied', 'switched_off', 'rolled_back', 'errors' ] ],
+-		[ _('Network'), [ 'wan', 'rules', 'interfaces', 'ipv6' ] ],
+-		[ _('DNS'), [ 'dns_router', 'dns_client', 'dns_wan', 'dns_servers' ] ],
+-		[ _('Nodes'), [ 'direct', 'nodes' ] ],
+-		[ _('Rule sets'), [ 'sets', 'sets_missing', 'sets_download' ] ],
+-		[ _('Router'), [ 'clock', 'memory', 'flash', 'conntrack' ] ]
+-	];
+-	/* the text of a finding and the lines below it */
+-	const describe = (i, masked) => {
+-		const lines = i.args.find((a) => a?.lines)?.lines || [];
+-		return [
+-			(texts[i.id]?.[i.status] || i.id + ': ' + i.status).format(...i.args.map((a) => (typeof a === 'number') ? a : value(a, masked))),
+-			lines.map((l) => (l.count ? '%d × '.format(l.count) : '') + (masked ? l.masked : l.name))
+-		];
+-	};
+-	const in_order = (items) => groups.map(([ title, ids ]) => [ title, items.filter((i) => ids.includes(i.id))
+-		.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id)) ]).filter((g) => g[1].length);
+-	const marks = { ok: [ '✔', 'green', '[+]' ], info: [ 'ℹ', 'gray', '[i]' ], warn: [ '⚠', '#c60', '[!]' ], bad: [ '✖', 'red', '[x]' ] };
+-
+-	const result_el = E('div', { 'style': 'margin-top: 8px;' });
+-	const show = (res, state) => {
+-		const items = (res.items || []).filter((i) => i.id !== 'report');
+-		const count = (s) => items.filter((i) => i.status === s).length;
+-		const report = (res.items || []).find((i) => i.id === 'report');
+-		dom.content(result_el, [
+-			E('p', {}, (state === 'running') ? E('em', { 'class': 'spinning' }, [ _('Checking...') ]) :
+-				(state === 'broken') ? E('strong', { 'style': 'color: red;' }, [ _('The check has not come to its end.') ]) :
+-				E('strong', { 'style': 'color: ' + (count('bad') ? 'red' : count('warn') ? '#c60' : 'green') + ';' }, [
+-					(count('bad') || count('warn')) ? _('Problems: %d, warnings: %d').format(count('bad'), count('warn')) : _('No problems found.') ])),
+-			E('table', { 'class': 'table', 'style': 'overflow-wrap: anywhere;' }, in_order(items).map(([ title, list ]) => E('tr', { 'class': 'tr' }, [
+-				E('td', { 'class': 'td', 'style': 'width: 9em; vertical-align: top;' }, [ E('strong', {}, [ title ]) ]),
+-				E('td', { 'class': 'td' }, list.map((i) => {
+-					const [ text, lines ] = describe(i, false), mark = marks[i.status] || marks.info;
+-					return E('div', {}, [
+-						E('span', { 'style': 'color: ' + mark[1] + ';' }, [ mark[0] ]), ' ', text,
+-						...lines.map((l) => E('div', { 'style': 'margin-left: 1.5em; font-size: smaller;' }, [ l ]))
+-					]);
+-				}))
+-			]))),
+-			report ? render_report(items, report) : ''
+-		]);
+-	};
+-
+-	const render_report = (items, report) => {
+-		const text = [
+-			_('Self-check of HomeProxy, %s').format(new Date(report.time * 1000).toLocaleString()), ...report.router, '',
+-			...in_order(items).flatMap(([ title, list ]) => list.flatMap((i) => {
+-				const [ line, lines ] = describe(i, true);
+-				return [ '%s %s: %s'.format((marks[i.status] || marks.info)[2], title, line), ...lines.map((l) => '    ' + l) ];
+-			})), '',
+-			'== ' + _('Settings') + ' ==', ...report.settings, '',
+-			'== ' + _('Errors in the log of the sing-box client') + ' ==', ...report.errors, '',
+-			'== ' + _('Last lines of the HomeProxy log') + ' ==', ...report.log, ''
+-		].join('\n');
+-		const area = E('textarea', { 'readonly': '', 'wrap': 'off', 'rows': 20, 'style': 'width: 100%; font-family: monospace; font-size: 12px;' }, [ text ]);
+-		const button = (title, click) => E('button', { 'class': 'btn cbi-button cbi-button-action', 'style': 'margin-right: 4px;',
+-			'click': (ev) => { ev.preventDefault(); click(ev.currentTarget); } }, [ title ]);
+-		return E('details', {}, [
+-			E('summary', { 'style': 'cursor: pointer;' }, [ _('Report for sending') ]),
+-			E('p', {}, _('Without names, passwords, keys, links, domains and addresses, only the names of network interfaces stay. "node 3" is the third node of the settings, "&lt;address 2&gt;" is the same address everywhere. Look it through all the same before you send it.')),
+-			E('p', {}, [
+-				/* navigator.clipboard needs https, which a router seldom has */
+-				button(_('Copy'), (b) => {
+-					area.select();
+-					b.textContent = document.execCommand('copy') ? _('Copied') : _('Copy');
+-				}),
+-				button(_('Download'), () => E('a', { 'download': 'homeproxy-self-check.txt',
+-					'href': URL.createObjectURL(new Blob([ text ], { type: 'text/plain' })) }).click())
+-			]),
+-			area
+-		]);
+-	};
+-
+-	const run = () => {
+-		let polls = 0;
+-		const next = (res) => {
+-			const done = res.items?.some((i) => i.id === 'report');
+-			/* a slow router takes a moment to begin */
+-			const going = !done && (res.running || (polls < 5 && !res.items?.length)) && polls < 180;
+-			show(res, done ? 'done' : going ? 'running' : 'broken');
+-			polls++;
+-			return going ? new Promise((resolve) => window.setTimeout(resolve, 1000))
+-				.then(() => L.resolveDefault(callSelfCheck(false), { running: true, items: res.items })).then(next) : null;
+-		};
+-		return L.resolveDefault(callSelfCheck(true), {}).then(() => next({ running: true, items: [] }));
+-	};
+-
+-	return E('div', { 'class': 'cbi-map' }, [
+-		E('h3', { 'name': 'content' }, _('Self-check')),
+-		E('div', { 'class': 'cbi-section' }, [
+-			E('button', {
+-				'class': 'btn cbi-button cbi-button-action',
+-				'click': ui.createHandlerFn(this, run)
+-			}, [ _('Check everything') ]),
+-			' ',
+-			E('small', {}, _('The service, WAN and the firewall rules, DNS, the nodes, the rule sets and the router itself. It changes nothing and takes up to half a minute.')),
+-			result_el
+-		])
+-	]);
+-}
+-
+-/* config.node_history: switches of the URLTest and Fallback groups (rpcd
+- * node_history) */
+-function getNodeHistory() {
+-	if (uci.get('homeproxy', 'config', 'node_history') !== '1')
+-		return E([]);
+-
+-	const callHistory = rpc.declare({ object: 'luci.homeproxy', method: 'node_history', expect: { '': {} } });
+-	const callClean = rpc.declare({ object: 'luci.homeproxy', method: 'log_clean', params: ['type'], expect: { '': {} } });
+-
+-	const names = { 'Direct': _('Direct'), 'Main node': _('Main node'), 'Main UDP node': _('Main UDP node'), 'URLTest': _('URLTest') };
+-	const name = (n) => names[n] || n || '?';
+-	const when = (t) => t ? new Date(t * 1000).toLocaleString() : '?';
+-	const reason = (e) => {
+-		switch (e.why) {
+-		case 'failed':
+-			return [ _('%s does not answer').format(name(e.from)), ...(e.error ? [ ': ', E('em', {}, [ e.error ]) ] : []) ];
+-		case 'none':
+-			return [ _('no node answers'), ...(e.error ? [ ': ', E('em', {}, [ e.error ]) ] : []) ];
+-		case 'faster':
+-			return [ _('faster: %d ms instead of %d ms').format(e.to_ms, e.from_ms) ];
+-		case 'back':
+-			return [ _('%s works again').format(name(e.to)) ];
+-		case 'start':
+-			return [ _('sing-box started anew') ];
+-		default:
+-			return [ _('unknown') ];
+-		}
+-	};
+-	const td = (c) => E('td', { 'class': 'td' }, [].concat(c));
+-	const row = (titles) => E('tr', { 'class': 'tr table-titles' }, titles.map((t) => E('th', { 'class': 'th' }, [ t ])));
+-	const empty = (cols, text) => E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': cols }, E('em', {}, [ text ])));
+-	const now_el = E('table', { 'class': 'table' }), list_el = E('table', { 'class': 'table', 'style': 'overflow-wrap: anywhere;' });
+-	let shown = null;
+-
+-	poll.add(() => L.resolveDefault(callHistory(), {}).then((res) => {
+-		const text = JSON.stringify(res);
+-		if (text === shown)
+-			return;
+-		shown = text;
+-		dom.content(now_el, [
+-			row([ _('Group'), _('Now'), _('Since'), _('Switches in 24 hours') ]),
+-			...((res.groups || []).length ? res.groups.map((g) => E('tr', { 'class': 'tr' }, [
+-				td(name(g.name)), td(g.now ? name(g.now) : '…'), td(g.since ? when(g.since) : ''), td(String(g.day || 0))
+-			])) : [ empty(4, _('No groups in the running configuration.')) ])
+-		]);
+-		dom.content(list_el, [
+-			row([ _('Time'), _('Group'), _('From node'), _('To node'), _('Reason') ]),
+-			...((res.items || []).length ? res.items.map((e) => E('tr', { 'class': 'tr' }, [
+-				td(when(e.time)), td(name(e.group)), td(name(e.from)), td(name(e.to)), td(reason(e))
+-			])) : [ empty(5, _('No switches yet.')) ])
+-		]);
+-	}));
+-
+-	return E('div', { 'class': 'cbi-map' }, [
+-		E('h3', { 'name': 'content', 'style': 'align-items: center; display: flex;' }, [
+-			_('History of node switches'),
+-			E('button', {
+-				'class': 'btn cbi-button cbi-button-action',
+-				'style': 'margin-left: 4px;',
+-				'click': ui.createHandlerFn(this, () => L.resolveDefault(callClean('node-history'), {}))
+-			}, [ _('Clean log') ])
+-		]),
+-		E('div', { 'class': 'cbi-section' }, [
+-			now_el,
+-			E('div', { 'style': 'margin-top: 1em; max-height: 400px; overflow-y: auto;' }, list_el),
+-			E('small', {}, _('A Fallback group shows the node of its last connection. The last 100 switches are shown.'))
+-		])
+-	]);
+-}
+-
+-/* Speed test of the DNS servers of the running configuration (rpcd dns_test) */
+-function getDnsTest() {
+-	const callDnsTest = rpc.declare({
+-		object: 'luci.homeproxy',
+-		method: 'dns_test',
+-		params: ['names'],
+-		expect: { '': {} }
+-	});
+-
+-	const names_el = E('input', {
+-		'type': 'text',
+-		'class': 'cbi-input-text',
+-		'style': 'width: 24em;',
+-		'value': 'example.com example.org example.net'
+-	});
+-	const result_el = E('div', { 'style': 'margin-top: 8px;' });
+-	const builtin = {
+-		'default-dns': _('Default DNS (issued by WAN)'),
+-		'system-dns': _('System DNS')
+-	};
+-	const ms = (v) => {
+-		if (v == null)
+-			return '—';
+-		const color = (v < 50) ? 'green' : (v < 200) ? '#c60' : 'red';
+-		return E('span', { 'style': 'color: ' + color + ';' }, '%d ms'.format(v));
+-	};
+-
+-	const show = (res) => {
+-		if (!res.result) {
+-			dom.content(result_el, E('p', { 'style': 'color: red;' }, [ {
+-				'not running': _('HomeProxy is not running.'),
+-				'busy': _('Another test is running, try again in a minute.'),
+-				'bad names': _('Expecting: %s').format(_('1 to 10 domain names')),
+-				'no servers': _('No DNS servers to test.'),
+-				'no ports': _('No free ports for the test.'),
+-				'config': _('sing-box does not take the test configuration: %s').format(res.message || ''),
+-				'no queries': _('The test sing-box got no queries (it did not start?)') + (res.message ? ': ' + res.message : '.'),
+-				'rpc': _('No answer from the router in time.')
+-			}[res.error] || _('Unknown error: %s').format(res.error || '') ]));
+-			return;
+-		}
+-		const td = (c) => E('td', { 'class': 'td' }, [].concat(c));
+-		const servers = res.servers.slice().sort((a, b) => (a.avg ?? 1e9) - (b.avg ?? 1e9));
+-		dom.content(result_el, E('table', { 'class': 'table' }, [
+-			E('tr', { 'class': 'tr table-titles' }, [
+-				E('th', { 'class': 'th' }, _('DNS server')),
+-				E('th', { 'class': 'th' }, _('Address')),
+-				E('th', { 'class': 'th' }, _('Average')),
+-				E('th', { 'class': 'th' }, _('Min')),
+-				E('th', { 'class': 'th' }, _('Max')),
+-				E('th', { 'class': 'th' }, _('No answer'))
+-			]),
+-			...servers.map((s) => E('tr', { 'class': 'tr' }, [
+-				td([ builtin[s.tag] || s.label, ...(s.also || []).map((l) => E('div', { 'style': 'font-size: smaller;' }, [ builtin[l] || l ])) ]),
+-				td('%s://%s'.format(s.type, s.server)),
+-				td(ms(s.avg)),
+-				td(ms(s.min)),
+-				td(ms(s.max)),
+-				td(s.failed ? E('span', { 'style': 'color: red;' }, '%d / %d'.format(s.failed, s.failed + s.ok)) : '0')
+-			]))
+-		]));
+-	};
+-
+-	const run = () => {
+-		dom.content(result_el, E('em', {}, _('Testing...')));
+-		return L.resolveDefault(callDnsTest(names_el.value), { result: false, error: 'rpc' }).then(show);
+-	};
+-
+-	return E('div', { 'class': 'cbi-map' }, [
+-		E('h3', { 'name': 'content' }, _('Speed of the DNS servers')),
+-		E('div', { 'class': 'cbi-section' }, [
+-			E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap;' }, [
+-				names_el,
+-				E('button', {
+-					'class': 'btn cbi-button cbi-button-action',
+-					'style': 'margin-left: 4px;',
+-					'click': ui.createHandlerFn(this, run)
+-				}, [ _('Test') ])
+-			]),
+-			E('small', {}, _('Each DNS server of the running configuration gets these names one after another, without the cache, through the route it has there (direct or through a node). The time is the one sing-box measures for the answer. Some seconds; servers that do not answer take up to 3 s a name.')),
+-			result_el
+-		])
+-	]);
+-}
+-
+ return view.extend({
+ 	render() {
+ 		let m, s, o;
+@@ -1279,24 +278,6 @@ return view.extend({
+ 		s = m.section(form.NamedSection, 'config', 'homeproxy');
+ 		s.anonymous = true;
+ 
+-		o = s.option(form.DummyValue, '_self_check');
+-		o.render = L.bind(getSelfCheck, this);
+-
+-		o = s.option(form.DummyValue, '_dns_check');
+-		o.render = L.bind(getDnsCheck, this);
+-
+-		o = s.option(form.DummyValue, '_dns_test');
+-		o.render = L.bind(getDnsTest, this);
+-
+-		o = s.option(form.DummyValue, '_dns_journal');
+-		o.render = L.bind(getDnsJournal, this);
+-
+-		o = s.option(form.DummyValue, '_node_history');
+-		o.render = L.bind(getNodeHistory, this);
+-
+-		o = s.option(form.DummyValue, '_snapshots');
+-		o.render = L.bind(getSnapshots, this);
+-
+ 		o = s.option(form.DummyValue, '_homeproxy_logview');
+ 		o.render = L.bind(getRuntimeLog, this, o, _('HomeProxy'));
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index ae9ef1c9..93ec5d08 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -2253,6 +2253,10 @@ msgstr "Настройки сервера"
+ msgid "Service Status"
+ msgstr "Статус службы"
+ 
++#: root/usr/share/luci/menu.d/luci-app-homeproxy.json
++msgid "DNS Status"
++msgstr "Состояние DNS"
++
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:1175
+ msgid "Set domain strategy for this query."
+ msgstr "Установить стратегию домена для данного запроса."
+@@ -3502,14 +3506,14 @@ msgstr "HomeProxy перезапускается, чтобы подключит
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid ""
+ "Keep the last 1000 DNS queries of the clients with the DNS rule that "
+-"decided, on the page Service Status, with buttons that add a rule for the "
++"decided, on the page DNS Status, with buttons that add a rule for the "
+ "domain. sing-box then writes its debug log for it (through the Clash API, on "
+ "127.0.0.1 when it is not set), which costs some CPU. Through dnsmasq every "
+ "query comes from the router; the clients are seen when sing-box is the DNS "
+ "server of LAN."
+ msgstr ""
+ "Хранить последние 1000 DNS-запросов клиентов с DNS-правилом, которое их "
+-"решило, на странице «Статус службы», с кнопками, добавляющими правило для "
++"решило, на странице «Состояние DNS», с кнопками, добавляющими правило для "
+ "домена. Для этого sing-box пишет отладочный журнал (через Clash API; если он "
+ "не задан — на 127.0.0.1), это немного нагружает процессор. Через dnsmasq все "
+ "запросы приходят от роутера; клиенты видны, когда sing-box — DNS-сервер LAN."
+@@ -4117,12 +4121,8 @@ msgid "Taken"
+ msgstr "Когда снят"
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+-msgid ""
+-"The settings are put back, HomeProxy reloads. Reload this page to see them "
+-"in the forms."
+-msgstr ""
+-"Настройки возвращены, HomeProxy перезагружается. Обновите страницу, чтобы "
+-"увидеть их в формах."
++msgid "The settings are put back, HomeProxy reloads."
++msgstr "Настройки возвращены, HomeProxy перезагружается."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "after a start"
+@@ -4147,13 +4147,12 @@ msgstr "Клиенты вне журнала"
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid ""
+ "How many queries the journal keeps (in RAM, about 150 bytes each). The "
+-"statistics take the queries the journal has. The page Service Status reads "
+-"the whole journal every few seconds: a big one makes it slower."
++"statistics take the queries the journal has. The page DNS Status reads the "
++"whole journal every few seconds: a big one makes it slower."
+ msgstr ""
+ "Сколько запросов хранит журнал (в оперативной памяти, около 150 байт на "
+ "запрос). Статистика строится по запросам из журнала. Страница «Состояние "
+-"службы» читает весь журнал каждые несколько секунд: большой журнал её "
+-"замедляет."
++"DNS» читает весь журнал каждые несколько секунд: большой журнал её замедляет."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid "Size of the DNS journal"
+@@ -4686,10 +4685,10 @@ msgstr "Мимо sing-box, прямо из firewall, что бы ни говор
+ msgid ""
+ "The new settings are taken back (%s): DNS did not answer for %d s with them. "
+ "The ones before work again; the new ones are a snapshot on the page "
+-"\"Service Status\". Reload this page to see the settings as they are."
++"\"Self-check\". Reload this page to see the settings as they are."
+ msgstr ""
+ "Новые настройки отменены (%s): с ними DNS не отвечал %d с. Снова работают "
+-"прежние, а новые остались снимком на странице «Статус службы». Обновите эту "
++"прежние, а новые остались снимком на странице «Самопроверка». Обновите эту "
+ "страницу, чтобы увидеть действующие настройки."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -4709,14 +4708,14 @@ msgid ""
+ "Once changed settings are applied, the DNS of the router has to answer. When "
+ "it did so before and does not for the time below, the settings before are "
+ "put back and HomeProxy reloads; the new ones stay as a snapshot (page "
+-"\"Service Status\"). While the DNS servers of WAN do not answer either, the "
+-"time does not count. Only DNS is checked, not every node and rule. Works "
+-"from the next change of the settings on."
++"\"Self-check\"). While the DNS servers of WAN do not answer either, the time "
++"does not count. Only DNS is checked, not every node and rule. Works from the "
++"next change of the settings on."
+ msgstr ""
+ "После применения изменённых настроек DNS роутера должен отвечать. Если до "
+ "этого он отвечал, а теперь молчит дольше времени ниже, возвращаются прежние "
+ "настройки и HomeProxy перезагружается; новые остаются снимком (страница "
+-"«Статус службы»). Пока не отвечают и DNS-серверы WAN, время не идёт. "
++"«Самопроверка»). Пока не отвечают и DNS-серверы WAN, время не идёт. "
+ "Проверяется только DNS, а не каждый узел и правило. Действует со следующего "
+ "изменения настроек."
+ 
+@@ -4727,13 +4726,13 @@ msgstr "История переключений узлов"
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid ""
+ "Keep when a URLTest or Fallback group (a backup node too) went over to "
+-"another node, and why: the last 500 switches, in RAM, on the page \"Service "
+-"Status\". No extra tests of the nodes: the choice and the errors come from "
+-"sing-box through its Clash API (on 127.0.0.1 when it is not set)."
++"another node, and why: the last 500 switches, in RAM, on the page "
++"\"Self-check\". No extra tests of the nodes: the choice and the errors come "
++"from sing-box through its Clash API (on 127.0.0.1 when it is not set)."
+ msgstr ""
+ "Записывать, когда и почему группа URLTest или Fallback (и резервный узел "
+ "тоже) перешла на другой узел: последние 500 переключений, в оперативной "
+-"памяти, на странице «Статус службы». Лишних проверок узлов нет: выбор группы "
++"памяти, на странице «Самопроверка». Лишних проверок узлов нет: выбор группы "
+ "и ошибки сообщает сам sing-box через Clash API (если он не задан — на "
+ "127.0.0.1)."
+ 
+@@ -4828,10 +4827,10 @@ msgstr "Сервер sing-box работает (%s), с запуска прош
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid ""
+ "The last settings are not applied, sing-box works with the ones before. The "
+-"reason is in the HomeProxy log."
++"reason is in the HomeProxy log on the page \"Service Status\"."
+ msgstr ""
+ "Последние настройки не применены, sing-box работает с прежними. Причина — в "
+-"журнале HomeProxy."
++"журнале HomeProxy на странице «Статус службы»."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "Switched off because of a mistake in them: %s"
+diff --git a/root/etc/homeproxy/scripts/self_check.uc b/root/etc/homeproxy/scripts/self_check.uc
+index cf098f46..dc32cb38 100755
+--- a/root/etc/homeproxy/scripts/self_check.uc
++++ b/root/etc/homeproxy/scripts/self_check.uc
+@@ -2,7 +2,7 @@
+ /*
+  * SPDX-License-Identifier: GPL-2.0-only
+  *
+- * Self-check, the button of the page "Service Status": goes along the way of
++ * Self-check, the button of the page "Self-check": goes along the way of
+  * the traffic (the service, WAN and the firewall, DNS, the nodes, the rule
+  * sets, the router) and writes each finding as a line of JSON to
+  * self-check.json as soon as it has it: { id, status, args }. The page has
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 28b1fbfd..7d9e02cf 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -562,7 +562,7 @@ service_stopped() {
+ # stopped. The generators write to the paths procd runs sing-box from, so the
+ # files of the running instance are saved first and put back on an error: a
+ # respawn must find the old, working configuration, and so must the DNS
+-# journal, the update of the AdGuard rule sets and the page Service Status.
++# journal, the update of the AdGuard rule sets and the page Self-check.
+ # A configuration that passed is the one start_service takes: it is not
+ # generated again while the firewall rules are down.
+ CONFIG_FILES="sing-box-c.json dns-journal.json dns-rules.json route-rules.json lan-dns wan-dns \
+diff --git a/root/usr/share/luci/menu.d/luci-app-homeproxy.json b/root/usr/share/luci/menu.d/luci-app-homeproxy.json
+index 9892a9b9..3fe7842d 100644
+--- a/root/usr/share/luci/menu.d/luci-app-homeproxy.json
++++ b/root/usr/share/luci/menu.d/luci-app-homeproxy.json
+@@ -41,5 +41,21 @@
+ 			"type": "view",
+ 			"path": "homeproxy/status"
+ 		}
++	},
++	"admin/services/homeproxy/dns": {
++		"title": "DNS Status",
++		"order": 40,
++		"action": {
++			"type": "view",
++			"path": "homeproxy/dns"
++		}
++	},
++	"admin/services/homeproxy/check": {
++		"title": "Self-check",
++		"order": 50,
++		"action": {
++			"type": "view",
++			"path": "homeproxy/check"
++		}
+ 	}
+ }

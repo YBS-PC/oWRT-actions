@@ -80,10 +80,10 @@ index 09cfe8f1..63d273c3 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index ae9ef1c9..a4b07f14 100644
+index 93ec5d08..2d2a0fb7 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -3682,6 +3682,21 @@ msgstr "без изменений"
+@@ -3686,6 +3686,21 @@ msgstr "без изменений"
  #: htdocs/luci-static/resources/view/homeproxy/client.js
  msgid "updated"
  msgstr "обновлён"
