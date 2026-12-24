@@ -80,7 +80,7 @@ index 09cfe8f1..63d273c3 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index fdd07568..1b35bc85 100644
+index ecdef796..1cd12d8d 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3682,6 +3682,21 @@ msgstr "без изменений"
@@ -186,19 +186,19 @@ index 99d0191d..97da9ac6 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 24e50208..b30e84e3 100644
+index 39893923..ad6f4b50 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -12,7 +12,7 @@ import { cursor } from 'uci';
  import { adguard_find, adguard_is, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
  import { fetch_state } from '/etc/homeproxy/scripts/fetch.uc';
- import { ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
+ import { lan_has_ipv6, ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
 -import { core_has_xhttp } from '/etc/homeproxy/scripts/singbox.uc';
 +import { core_has_reality_mlkem, core_has_xhttp } from '/etc/homeproxy/scripts/singbox.uc';
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1612,6 +1612,7 @@ const methods = {
+@@ -1613,6 +1613,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = core_has_xhttp();

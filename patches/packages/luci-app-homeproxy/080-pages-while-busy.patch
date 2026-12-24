@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 15:35:20 +0000
+Subject: [PATCH] fix(view): pages keep what they show while the router is busy
+Requires: 028-dns-journal 043-route-check 049-dns-speed-test 071-direct-rule-sets 073-node-history 074-self-check 077-dns-and-self-check-pages 078-maintenance 079-core-update
+
+A check of a domain or an address keeps rpcd busy for some seconds, and
+cgi-io waits only 0.5 s for its permission to read a file. The DNS journal
+took that refusal for an empty file and lost all rows until the next
+reading; the logs of "Service Status" showed "Unknown error". Now only a
+missing file is an empty journal, any other error leaves what is shown. The
+same for the history of node switches when there is no answer. After twelve
+errors in a row a call to the router lets LuCI see an expired login.
+
+"Speed of the DNS servers": the names in the field are a hint in grey now,
+not a text to delete before writing one's own. An empty field takes them,
+Enter starts the test.
+
+"Check a domain or an address": an IPv6 address while IPv6 support is off
+was reported as going past sing-box. When LAN has no public IPv6 addresses,
+it is said to be not used. The warning for the other addresses is worded in
+plain words. Enter does not start a second check while one runs.
+
+Whether LAN has public IPv6 addresses is found in one place (ruleset.uc), for
+the self-check too: also when they are set by hand or relayed from WAN.
+---
+ .../resources/homeproxy/domain_check.js       | 27 ++++++++-----
+ .../resources/view/homeproxy/check.js         |  3 +-
+ .../resources/view/homeproxy/dns.js           | 39 ++++++++++++++-----
+ .../resources/view/homeproxy/status.js        | 14 ++++++-
+ po/ru/homeproxy.po                            | 26 ++++++++++---
+ root/etc/homeproxy/scripts/ruleset.uc         | 30 ++++++++++++++
+ root/etc/homeproxy/scripts/self_check.uc      | 10 ++---
+ root/usr/share/rpcd/ucode/luci.homeproxy      |  7 ++--
+ 8 files changed, 120 insertions(+), 36 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/homeproxy/domain_check.js b/htdocs/luci-static/resources/homeproxy/domain_check.js
+index c3d6953a..f8b2bc56 100644
+--- a/htdocs/luci-static/resources/homeproxy/domain_check.js
++++ b/htdocs/luci-static/resources/homeproxy/domain_check.js
+@@ -205,6 +205,11 @@ function checkForm(domain, type) {
+ 		if (res.final)
+ 			items.push(E('li', {}, [ E('strong', {}, _('No routing rule decides')), ': ', _('the default outbound %s.').format(outLabel(res.final)) ]));
+ 
++		/* IPv6 is off and LAN has no public addresses of it: its devices do
++		 * not connect to those of the Internet */
++		const unused = (res.past || []).filter((p) => p[1] === 'ipv6' && res.lan_ipv6 === false && /^[23]/.test(p[0]));
++		const past = (res.past || []).filter((p) => !unused.includes(p));
++
+ 		dom.content(route_el, [
+ 			E('p', {}, [
+ 				_('Routing of %s, %s port %d').format(res.target, res.network.toUpperCase(), res.port),
+@@ -212,8 +217,10 @@ function checkForm(domain, type) {
+ 				': ',
+ 				res.addresses.length ? _('addresses %s').format(res.addresses.join(', ')) : _('no address from the DNS of the router')
+ 			]),
+-			(res.past || []).length ? E('p', { 'style': 'color: #c60;' }, [ _('Past sing-box, straight from the firewall, whatever the rules below say: %s.').format(
+-				res.past.map((p) => '%s (%s)'.format(p[0], pastWhy[p[1]] || p[1])).join(', ')) ]) : '',
++			past.length ? E('p', { 'style': 'color: #c60;' }, [ _('Directly, without sing-box and the rules below, go the connections to: %s.').format(
++				past.map((p) => '%s (%s)'.format(p[0], pastWhy[p[1]] || p[1])).join(', ')) ]) : '',
++			unused.length ? E('p', {}, [ _('Not used: %s. IPv6 support is off, and the router gives LAN no public IPv6 addresses.').format(
++				unused.map((p) => p[0]).join(', ')) ]) : '',
+ 			E('ol', { 'style': 'margin-left: 1.5em;' }, items)
+ 		]);
+ 	};
+@@ -235,15 +242,21 @@ function checkForm(domain, type) {
+ 		}).then(showRoute);
+ 	};
+ 
++	const check_el = E('button', {
++		'class': 'btn cbi-button cbi-button-action',
++		'style': 'margin-left: 4px;',
++		'click': ui.createHandlerFn(this, run)
++	}, [ _('Check') ]);
++	/* the button takes no click while a check runs */
+ 	domain_el.addEventListener('keydown', (ev) => {
+ 		if (ev.key === 'Enter')
+-			run();
++			check_el.click();
+ 	});
+ 	if (domain) {
+ 		domain_el.value = domain;
+ 		if (['A', 'AAAA', 'HTTPS'].includes(type))
+ 			type_el.value = type;
+-		run();
++		check_el.click();
+ 	}
+ 
+ 	return [
+@@ -252,11 +265,7 @@ function checkForm(domain, type) {
+ 			type_el,
+ 			net_el,
+ 			port_el,
+-			E('button', {
+-				'class': 'btn cbi-button cbi-button-action',
+-				'style': 'margin-left: 4px;',
+-				'click': ui.createHandlerFn(this, run)
+-			}, [ _('Check') ])
++			check_el
+ 		]),
+ 		result_el,
+ 		route_el
+diff --git a/htdocs/luci-static/resources/view/homeproxy/check.js b/htdocs/luci-static/resources/view/homeproxy/check.js
+index 47b10222..094c8d41 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/check.js
++++ b/htdocs/luci-static/resources/view/homeproxy/check.js
+@@ -350,7 +350,8 @@ function getNodeHistory() {
+ 
+ 	poll.add(() => L.resolveDefault(callHistory(), {}).then((res) => {
+ 		const text = JSON.stringify(res);
+-		if (text === shown)
++		/* no answer (the router is busy): the tables stay as they are */
++		if (!res.groups || text === shown)
+ 			return;
+ 		shown = text;
+ 		dom.content(now_el, [
+diff --git a/htdocs/luci-static/resources/view/homeproxy/dns.js b/htdocs/luci-static/resources/view/homeproxy/dns.js
+index 3034099b..a3f4f135 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/dns.js
++++ b/htdocs/luci-static/resources/view/homeproxy/dns.js
+@@ -29,7 +29,11 @@ function getDnsTest() {
+ 		'type': 'text',
+ 		'class': 'cbi-input-text',
+ 		'style': 'width: 24em;',
+-		'value': 'example.com example.org example.net'
++		'placeholder': 'example.com example.org example.net',
++		'keydown': (ev) => {
++			if (ev.key === 'Enter')
++				test_el.click();
++		}
+ 	});
+ 	const result_el = E('div', { 'style': 'margin-top: 8px;' });
+ 	const builtin = {
+@@ -81,20 +85,24 @@ function getDnsTest() {
+ 
+ 	const run = () => {
+ 		dom.content(result_el, E('em', {}, _('Testing...')));
+-		return L.resolveDefault(callDnsTest(names_el.value), { result: false, error: 'rpc' }).then(show);
++		return L.resolveDefault(callDnsTest(names_el.value.trim()), { result: false, error: 'rpc' }).then(show);
+ 	};
+ 
++	const test_el = E('button', {
++		'class': 'btn cbi-button cbi-button-action',
++		'style': 'margin-left: 4px;',
++		'click': ui.createHandlerFn(this, run)
++	}, [ _('Test') ]);
++
+ 	return E('div', { 'class': 'cbi-map' }, [
+ 		E('h3', { 'name': 'content' }, _('Speed of the DNS servers')),
+ 		E('div', { 'class': 'cbi-section' }, [
+ 			E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap;' }, [
+ 				names_el,
+-				E('button', {
+-					'class': 'btn cbi-button cbi-button-action',
+-					'style': 'margin-left: 4px;',
+-					'click': ui.createHandlerFn(this, run)
+-				}, [ _('Test') ])
++				test_el
+ 			]),
++			E('small', {}, _('Write up to 10 names of your own with spaces between them, or leave the field empty: the names shown in it in grey are taken.')),
++			E('br'),
+ 			E('small', {}, _('Each DNS server of the running configuration gets these names one after another, without the cache, through the route it has there (direct or through a node). The time is the one sing-box measures for the answer. Some seconds; servers that do not answer take up to 3 s a name.')),
+ 			result_el
+ 		])
+@@ -129,7 +137,7 @@ function getDnsJournal() {
+ 		expect: { '': {} }
+ 	});
+ 
+-	let names = {}, entries = [], journal = null, paused = false;
++	let names = {}, entries = [], journal = null, paused = false, misses = 0;
+ 	const filter_el = E('input', {
+ 		'type': 'text',
+ 		'class': 'cbi-input-text',
+@@ -338,7 +346,20 @@ function getDnsJournal() {
+ 	});
+ 
+ 	poll.add(L.bind(() => {
+-		return fs.read_direct(hp_dir + '/dns-journal.log', 'text').catch(() => '').then((res) => {
++		return fs.read_direct(hp_dir + '/dns-journal.log', 'text').catch((err) => {
++			/* no file is an empty journal. Any other error is no answer: a
++			 * file is not read while rpcd is busy, as with a check of a
++			 * domain (cgi-io waits 0.5 s for the permission) */
++			if (err.name === 'NotFoundError')
++				return '';
++			/* for a minute: at a call LuCI sees that the login has expired */
++			if (++misses % 12 === 0)
++				L.resolveDefault(callHostHints(), {});
++			return null;
++		}).then((res) => {
++			if (res == null)
++				return;
++			misses = 0;
+ 			/* nothing new: the page stays as it is, but for a period */
+ 			if (res === journal && !(period_el.value > 0))
+ 				return;
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index c797dfe7..df150a10 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -372,17 +372,27 @@ function getRuntimeLog(o, name, _option_index, section_id, _in_table) {
+ 		}, _('Collecting data...'))
+ 	);
+ 
+-	let log;
++	let log, misses = 0;
+ 	poll.add(L.bind(() => {
+ 		return fs.read_direct(String.format('%s/%s.log', hp_dir, filename), 'text')
+ 		.then((res) => {
++			misses = 0;
+ 			log = E('pre', { 'wrap': 'pre' }, [
+ 				res.trim() || _('Log is empty.')
+ 			]);
+ 
+ 			dom.content(log_textarea, log);
+ 		}).catch((err) => {
+-			if (err.toString().includes('NotFoundError'))
++			const gone = (err.name === 'NotFoundError');
++			/* for a minute: at a call LuCI sees that the login has expired */
++			if (!gone && ++misses % 12 === 0)
++				L.resolveDefault(callMaintenance(), {});
++			/* the router is busy (cgi-io waits 0.5 s for rpcd): the log
++			 * stays as it is until the next time */
++			if (log && !gone)
++				return;
++
++			if (gone)
+ 				log = E('pre', { 'wrap': 'pre' }, [
+ 					_('Log file does not exist.')
+ 				]);
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index fdd07568..ecdef796 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4672,11 +4672,6 @@ msgstr "в адресах материкового Китая"
+ msgid "the port is not in the routing ports"
+ msgstr "порта нет в портах маршрутизации"
+ 
+-#: htdocs/luci-static/resources/view/homeproxy/status.js
+-msgid ""
+-"Past sing-box, straight from the firewall, whatever the rules below say: %s."
+-msgstr "Мимо sing-box, прямо из firewall, что бы ни говорили правила ниже: %s."
+-
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid ""
+ "The new settings are taken back (%s): DNS did not answer for %d s with them. "
+@@ -5442,3 +5437,24 @@ msgid ""
+ msgstr ""
+ "Для api.github.com. Необязателен: без него GitHub принимает 60 запросов в "
+ "час с одного адреса. Достаточно токена без каких-либо прав."
++
++#: htdocs/luci-static/resources/view/homeproxy/dns.js
++msgid ""
++"Write up to 10 names of your own with spaces between them, or leave the "
++"field empty: the names shown in it in grey are taken."
++msgstr ""
++"Впишите до 10 своих имён через пробел или оставьте поле пустым: тогда "
++"берутся имена, показанные в нём серым."
++
++#: htdocs/luci-static/resources/homeproxy/domain_check.js
++msgid ""
++"Directly, without sing-box and the rules below, go the connections to: %s."
++msgstr "Напрямую, без sing-box и правил ниже, идут соединения с адресами: %s."
++
++#: htdocs/luci-static/resources/homeproxy/domain_check.js
++msgid ""
++"Not used: %s. IPv6 support is off, and the router gives LAN no public IPv6 "
++"addresses."
++msgstr ""
++"Не используется: %s. Поддержка IPv6 выключена, и публичных адресов IPv6 "
++"роутер в LAN не раздаёт."
+diff --git a/root/etc/homeproxy/scripts/ruleset.uc b/root/etc/homeproxy/scripts/ruleset.uc
+index 42637989..21d771ae 100644
+--- a/root/etc/homeproxy/scripts/ruleset.uc
++++ b/root/etc/homeproxy/scripts/ruleset.uc
+@@ -448,3 +448,33 @@ export function set_status(cfgs) {
+ 	}
+ 	return res;
+ };
++
++/* Whether the devices of LAN can have public IPv6 addresses, which go past
++ * sing-box while config.ipv6_support is off: the router gives LAN a prefix,
++ * has such an address there itself or passes on the announcements of WAN.
++ * null: no answer */
++export function lan_has_ipv6(uci) {
++	const fd = popen('ubus -t 3 call network.interface dump 2>/dev/null');
++	let dump = null;
++	try {
++		dump = json(fd?.read('all') || 'null');
++	} catch (e) { }
++	fd?.close();
++	if (type(dump?.interface) !== 'array')
++		return null;
++
++	const has_public = (list) => length(filter(list || [], (a) => match(a.address || '', /^[23]/))) > 0;
++	const lan = uci.get('homeproxy', 'control', 'listen_interfaces');
++	for (let i in dump.interface)
++		if (has_public(i['ipv6-prefix-assignment']) || (has_public(i['ipv6-address']) &&
++		    ((type(lan) === 'array') ? i.l3_device in lan : i.interface === 'lan')))
++			return true;
++
++	let relay = false;
++	uci.load('dhcp');
++	uci.foreach('dhcp', 'dhcp', (s) => {
++		if (s.ra === 'relay' && s.master !== '1' && s.ignore !== '1')
++			relay = true;
++	});
++	return relay;
++};
+diff --git a/root/etc/homeproxy/scripts/self_check.uc b/root/etc/homeproxy/scripts/self_check.uc
+index dc32cb38..3552f96b 100755
+--- a/root/etc/homeproxy/scripts/self_check.uc
++++ b/root/etc/homeproxy/scripts/self_check.uc
+@@ -23,7 +23,7 @@ import { fetch_running } from 'fetch';
+ import { RUN_DIR, shellQuote } from 'homeproxy';
+ import { dns_ask, dns_ask_past, run_all, ubus_call, wan_dns } from 'probe';
+ import { masker } from 'report';
+-import { set_status } from 'ruleset';
++import { lan_has_ipv6, set_status } from 'ruleset';
+ 
+ const URL = 'https://www.gstatic.com/generate_204', URL_DATE = 'http://www.gstatic.com/generate_204';
+ 
+@@ -190,12 +190,8 @@ if (running) {
+ 	if (length(gone))
+ 		found('interfaces', 'warn', gone);
+ 
+-	if ((get('config', 'ipv6_support') || '0') !== '1')
+-		for (let i in ubus_call('network.interface', 'dump')?.interface || [])
+-			if (length(filter(i['ipv6-prefix-assignment'] || [], (p) => match(p.address || '', /^[23]/)))) {
+-				found('ipv6', 'warn');
+-				break;
+-			}
++	if ((get('config', 'ipv6_support') || '0') !== '1' && lan_has_ipv6(uci))
++		found('ipv6', 'warn');
+ }
+ 
+ /* === DNS === */
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index e06aab44..7365cedc 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -11,7 +11,7 @@ import { access, error, glob, lsdir, lstat, open, popen, readfile, stat, unlink,
+ import { cursor } from 'uci';
+ import { adguard_find, adguard_is, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
+ import { fetch_state } from '/etc/homeproxy/scripts/fetch.uc';
+-import { ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
++import { lan_has_ipv6, ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
+ 
+ /* Kanged from ucode/luci */
+ function shellquote(s) {
+@@ -1086,9 +1086,10 @@ const methods = {
+ 				}
+ 			}
+ 
++			const past = filter(map(slice(addrs, 0, 8), (a) => [ a, firewall_past(uci, a, port) ]), (p) => p[1]);
+ 			return {
+-				result: true, target: target, network: network, port: port, protocol: protocol,
+-				past: filter(map(slice(addrs, 0, 8), (a) => [ a, firewall_past(uci, a, port) ]), (p) => p[1]),
++				result: true, target: target, network: network, port: port, protocol: protocol, past: past,
++				lan_ipv6: length(filter(past, (p) => p[1] === 'ipv6')) ? lan_has_ipv6(uci) : null,
+ 				addresses: addrs, steps: steps, final: decided ? null : out_info(conf.route?.final)
+ 			};
+ 		}
