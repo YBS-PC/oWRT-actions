@@ -1,0 +1,614 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 09:30:11 +0000
+Subject: [PATCH] feat(luci): page "Connections"
+Requires: 028-dns-journal 043-route-check 073-node-history 074-self-check 077-dns-and-self-check-pages 078-maintenance
+
+config.connections (off by default) switches on a page with the connections
+that go through sing-box now: the client, where to, the node (for a group
+also the one it uses now), the routing rule, the speed, the traffic and the
+time. It has a filter, an order, a button to close one connection and one
+for all of the list.
+
+The data come from the Clash API of sing-box, on 127.0.0.1 with a secret of
+its own when no address is set, as for the DNS journal. rpcd asks it with
+uclient-fetch: the node a group uses now ("Check a domain") was not shown
+without curl, nor with an API that listens on one address only.
+---
+ .../resources/view/homeproxy/client.js        |   3 +
+ .../resources/view/homeproxy/connections.js   | 226 ++++++++++++++++++
+ .../resources/view/homeproxy/status.js        |   2 +-
+ po/ru/homeproxy.po                            | 132 ++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc |   6 +-
+ root/etc/homeproxy/scripts/report.uc          |   3 +-
+ .../share/luci/menu.d/luci-app-homeproxy.json |   8 +
+ root/usr/share/rpcd/ucode/luci.homeproxy      | 110 +++++++--
+ 8 files changed, 471 insertions(+), 19 deletions(-)
+ create mode 100644 htdocs/luci-static/resources/view/homeproxy/connections.js
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index b9198f3e..88a8e3eb 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -622,6 +622,9 @@ return view.extend({
+ 		o = s.taboption('routing', form.Flag, 'node_history', _('History of node switches'),
+ 			_('Keep when a URLTest or Fallback group (a backup node too) went over to another node, and why: the last 500 switches, in RAM, on the page "Self-check". No extra tests of the nodes: the choice and the errors come from sing-box through its Clash API (on 127.0.0.1 when it is not set).'));
+ 
++		o = s.taboption('routing', form.Flag, 'connections', _('Page "Connections"'),
++			_('The connections that go through sing-box now: the client, where to, the node, the rule, the speed, and a button to close one. sing-box counts them through its Clash API (on 127.0.0.1 when it is not set).'));
++
+ 		/* Custom routing settings start */
+ 		/* Routing settings start */
+ 		o = s.taboption('routing', form.SectionValue, '_routing', form.NamedSection, 'routing', 'homeproxy');
+diff --git a/htdocs/luci-static/resources/view/homeproxy/connections.js b/htdocs/luci-static/resources/view/homeproxy/connections.js
+new file mode 100644
+index 00000000..730a9568
+--- /dev/null
++++ b/htdocs/luci-static/resources/view/homeproxy/connections.js
+@@ -0,0 +1,226 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * The page "Connections": what goes through sing-box now (rpcd connections)
++ */
++
++'use strict';
++'require dom';
++'require poll';
++'require rpc';
++'require uci';
++'require ui';
++'require view';
++
++function getConnections() {
++	const callConnections = rpc.declare({ object: 'luci.homeproxy', method: 'connections', expect: { '': {} } });
++	const callClose = rpc.declare({ object: 'luci.homeproxy', method: 'connections_close', params: ['ids'], expect: { '': {} } });
++	const callHostHints = rpc.declare({ object: 'luci-rpc', method: 'getHostHints', expect: { '': {} } });
++
++	const own = { 'direct-out': _('Direct'), 'main-out': _('Main node'), 'main-udp-out': _('Main UDP node'), 'main-urltest-out': _('URLTest') };
++	let names = {}, items = null, total = 0, clock = 0, error = null, paused = false;
++
++	const filter_el = E('input', {
++		'type': 'text',
++		'class': 'cbi-input-text',
++		'style': 'margin: 0; min-width: 0; width: 20em;',
++		'placeholder': _('Client, address, node or rule')
++	});
++	const sort_el = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto; margin: 0;' }, [
++		E('option', { 'value': 'new' }, _('the newest first')),
++		E('option', { 'value': 'speed' }, _('the fastest first')),
++		E('option', { 'value': 'traffic' }, _('the most traffic first'))
++	]);
++	const counts_el = E('small');
++	const pause_el = E('small', { 'style': 'visibility: hidden;' }, _('Paused while the pointer is over the table.'));
++	const table = E('table', { 'class': 'table', 'style': 'table-layout: fixed; overflow-wrap: anywhere;' });
++	const ROWS = 200;
++
++	const clientName = (a) => (a === '127.0.0.1' || a === '::1') ? _('this router') : (names[a] ? '%s (%s)'.format(names[a], a) : a);
++	const nodeName = (c) => c.chain.map((n) => own[n] || n).join(' \u2192 ') +
++		(c.now ? ' ' + _('(now %s)').format(own[c.now] || c.now) : '');
++	const ruleName = (c) => (c.rule === 'final') ? _('Default outbound') : (c.rule || '');
++	const target = (c) => (c.host || c.address) + ':' + c.port;
++	const speed = (v) => '%1000.1mbit/s'.format(v * 8), size = (v) => '%1024.1mB'.format(v);
++	const both = (f, c) => [ E('div', {}, '\u2193 ' + f(c[0])), E('div', {}, '\u2191 ' + f(c[1])) ];
++
++	const cell = (content, attr) => E('td', Object.assign({ 'class': 'td' }, attr), [].concat(content));
++	/* a click on a client, node or rule is a filter for it, the next one clears it */
++	const filterCell = (text) => {
++		const on = text && (filter_el.value === text);
++		return cell(on ? E('strong', {}, [ text ]) : text, text ? {
++			'style': 'cursor: pointer;',
++			'title': on ? _('Clear the filter') : _('Show only these connections'),
++			'click': () => {
++				filter_el.value = on ? '' : text;
++				draw();
++			}
++		} : {});
++	};
++
++	const found = () => {
++		const q = filter_el.value.trim().toLowerCase();
++		return (items || []).filter((c) => !q || [ clientName(c.client), target(c), c.address, nodeName(c), ruleName(c), c.network ]
++			.some((v) => String(v || '').toLowerCase().includes(q)));
++	};
++	const close = (ids) => L.resolveDefault(callClose(ids), {}).then((res) => {
++		if (!res.result)
++			ui.addNotification(null, E('p', _('sing-box does not answer.')), 'warning');
++		return update(true);
++	});
++
++	const draw = () => {
++		const list = found(), by = sort_el.value;
++		list.sort((a, b) => (by === 'speed') ? (b.speed[0] + b.speed[1]) - (a.speed[0] + a.speed[1]) :
++			(by === 'traffic') ? (b.bytes[0] + b.bytes[1]) - (a.bytes[0] + a.bytes[1]) : a.age - b.age);
++		const rows = list.slice(0, ROWS), sum = (i) => list.reduce((s, c) => s + c.speed[i], 0);
++		dom.content(counts_el, (items == null || error) ? [] : [
++			_('Connections: %d').format(list.length),
++			', \u2193 ', speed(sum(0)), ', \u2191 ', speed(sum(1)),
++			(rows.length < list.length) ? '; ' + _('the first %d are shown').format(rows.length) : '',
++			(items.length < total) ? '; ' + _('sing-box has %d, those with the least traffic are left out').format(total) : ''
++		]);
++		clear_el.disabled = !filter_el.value;
++		close_el.disabled = !list.length;
++
++		dom.content(table, [
++			E('tr', { 'class': 'tr table-titles' }, [
++				[ _('Client'), 'clamp(8em, 15vw, 14em)' ],
++				[ _('Where to'), 'auto' ],
++				[ _('Node'), 'clamp(8em, 17vw, 17em)' ],
++				[ _('Routing rule'), 'clamp(7em, 11vw, 11em)' ],
++				[ _('Speed'), '8.5em' ],
++				[ _('Traffic'), '7.5em' ],
++				[ _('Time'), '7.5em' ],
++				[ '', '7.5em' ]
++			].map((c) => E('th', { 'class': 'th', 'style': 'width: %s;'.format(c[1]) }, c[0]))),
++			...(rows.length ? rows.map((c) => E('tr', { 'class': 'tr' }, [
++				filterCell(clientName(c.client)),
++				cell([ target(c), ' ', E('small', {}, c.network.toUpperCase()) ], { 'title': c.address }),
++				filterCell(nodeName(c)),
++				filterCell(ruleName(c)),
++				cell(both(speed, c.speed)),
++				cell(both(size, c.bytes)),
++				cell('%t'.format(c.age), { 'style': 'white-space: nowrap;' }),
++				cell(E('button', {
++					'class': 'btn cbi-button cbi-button-negative',
++					'style': 'max-width: 12em; padding: 0 .5em; width: 100%;',
++					'click': ui.createHandlerFn(this, close, [ c.id ])
++				}, _('Close')))
++			])) : [ E('tr', { 'class': 'tr placeholder' }, E('td', { 'class': 'td', 'colspan': 8 }, E('em', {}, error ||
++				((items == null) ? _('Collecting data...') : _('No connections.'))))) ])
++		]);
++	};
++
++	const update = (now) => L.resolveDefault(callConnections(), {}).then((res) => {
++		/* no answer of the router (it is busy): the table stays as it is */
++		if (!res.items && !res.error)
++			return;
++		error = !res.error ? null : (res.error === 'off') ? _('Switched off. Save the settings with the option on and wait for the restart.') :
++			_('sing-box does not answer. After a change of the settings it starts in some seconds.');
++		const before = Object.fromEntries((items || []).map((c) => [ c.id, c ])), time = res.clock - clock;
++		items = (res.items || []).map((c) => {
++			const old = before[c[0]], bytes = [ c[10], c[9] ];
++			/* a new one has all its traffic since its start */
++			const since = old ? time : Math.max(1, Math.min(c[11], time || 5));
++			return {
++				id: c[0], network: c[1], client: c[2], host: c[3], address: c[4], port: c[5], chain: c[6], now: c[7], rule: c[8],
++				bytes: bytes, age: c[11],
++				speed: bytes.map((v, i) => old ? Math.max(0, v - old.bytes[i]) / Math.max(since, .1) : (clock ? v / since : 0))
++			};
++		});
++		clock = res.clock || 0;
++		total = res.total || 0;
++		if (!paused || now)
++			draw();
++	});
++
++	const clear_el = E('button', {
++		'class': 'btn cbi-button',
++		'style': 'flex: none;',
++		'title': _('Clear the filter'),
++		'click': () => {
++			filter_el.value = '';
++			draw();
++		}
++	}, '\u00d7');
++	const close_el = E('button', {
++		'class': 'btn cbi-button cbi-button-negative',
++		'click': () => {
++			const ids = found().map((c) => c.id);
++			ui.showModal(_('Close connections'), [
++				E('p', {}, _('Connections that will be closed: %d. The devices open the ones they need again, by the rules as they are now.').format(ids.length)),
++				E('div', { 'class': 'right' }, [
++					E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, _('Cancel')),
++					' ',
++					E('button', {
++						'class': 'btn cbi-button cbi-button-negative',
++						'click': ui.createHandlerFn(this, () => close(ids).then(ui.hideModal))
++					}, _('Close'))
++				])
++			]);
++		}
++	}, _('Close all of the list'));
++
++	filter_el.addEventListener('input', draw);
++	sort_el.addEventListener('change', draw);
++	table.addEventListener('mouseenter', () => {
++		paused = true;
++		pause_el.style.visibility = 'visible';
++	});
++	table.addEventListener('mouseleave', () => {
++		paused = false;
++		pause_el.style.visibility = 'hidden';
++		draw();
++	});
++
++	L.resolveDefault(callHostHints(), {}).then((res) => {
++		for (let mac in res)
++			for (let a of (res[mac]?.name ? [ ...(res[mac].ipaddrs || []), ...(res[mac].ip6addrs || []) ] : []))
++				names[a.replace(/\/\d+$/, '')] ??= res[mac].name;
++		draw();
++	});
++	poll.add(() => update());
++	draw();
++
++	return E('div', { 'class': 'cbi-map' }, [
++		E('h3', { 'name': 'content' }, _('Connections')),
++		E('div', { 'class': 'cbi-section' }, [
++			E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap; gap: .5em 1em; margin-bottom: .5em;' }, [
++				E('span', { 'style': 'display: flex; gap: .25em; min-width: 0;' }, [ filter_el, clear_el ]),
++				sort_el,
++				close_el
++			]),
++			E('div', { 'style': 'display: flex; flex-wrap: wrap; gap: 0 1em; justify-content: space-between; margin-bottom: .5em;' }, [ counts_el, pause_el ]),
++			table,
++			E('div', {}, E('small', {}, _('Only what goes through sing-box: connections past it (direct IP-s, ports not in the routing ports, devices without the proxy) are not here. For a group, the node of its new connections is shown; one opened before may use another node.')))
++		])
++	]);
++}
++
++return view.extend({
++	load() {
++		return uci.load('homeproxy');
++	},
++
++	render() {
++		if (uci.get('homeproxy', 'config', 'connections') === '1')
++			return getConnections.call(this);
++
++		return E('div', { 'class': 'cbi-map' }, [
++			E('h3', { 'name': 'content' }, _('Connections')),
++			E('div', { 'class': 'cbi-section' }, [
++				E('p', {}, _('The list of the connections that go through sing-box is switched off.')),
++				E('p', {}, [
++					_('To switch it on:') + ' ',
++					E('a', { 'href': L.url('admin/services/homeproxy/client') }, _('Client Settings')),
++					' \u2192 ' + _('Routing Settings') + ' \u2192 ' + _('Page "Connections"') + '.'
++				])
++			])
++		]);
++	},
++
++	handleSaveApply: null,
++	handleSave: null,
++	handleReset: null
++});
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index df150a10..4aed6763 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -231,7 +231,7 @@ function maintenanceResult(row) {
+ 		'nothing': _('Nothing to run: no node is chosen and the server is off.'),
+ 		'down': _('sing-box does not answer. The reason is in the logs below.'),
+ 		'stopped': _('Only the cache of dnsmasq: sing-box does not run.'),
+-		'no-api': _('Only the cache of dnsmasq: sing-box clears its own one with the DNS journal, the history of node switches or the Clash API on.'),
++		'no-api': _('Only the cache of dnsmasq: sing-box clears its own one with the DNS journal, the history of node switches, the page "Connections" or the Clash API on.'),
+ 		'broken': _('Broken off. Look into the HomeProxy log below.')
+ 	};
+ 	if (row.action.startsWith('core_') && row.error !== 'broken')
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index c9b73e89..e043b79d 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -5509,3 +5509,135 @@ msgstr "Пауза:"
+ #: htdocs/luci-static/resources/view/homeproxy/dns.js
+ msgid "%d minutes"
+ msgstr "%d минут"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Page \"Connections\""
++msgstr "Страница «Соединения»"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"The connections that go through sing-box now: the client, where to, the "
++"node, the rule, the speed, and a button to close one. sing-box counts them "
++"through its Clash API (on 127.0.0.1 when it is not set)."
++msgstr ""
++"Соединения, которые сейчас идут через sing-box: клиент, куда, через какой "
++"узел, по какому правилу, скорость и кнопка, чтобы закрыть соединение. "
++"sing-box отдаёт их через свой Clash API (если он не задан, на 127.0.0.1)."
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "Client, address, node or rule"
++msgstr "Клиент, адрес, узел или правило"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "the newest first"
++msgstr "сначала новые"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "the fastest first"
++msgstr "сначала быстрые"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "the most traffic first"
++msgstr "сначала с большим трафиком"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "(now %s)"
++msgstr "(сейчас %s)"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "Show only these connections"
++msgstr "Показать только эти соединения"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "sing-box does not answer."
++msgstr "sing-box не отвечает."
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "Connections: %d"
++msgstr "Соединений: %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "the first %d are shown"
++msgstr "показаны первые %d"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "sing-box has %d, those with the least traffic are left out"
++msgstr "у sing-box их %d, без показа остались те, где меньше всего трафика"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "Where to"
++msgstr "Куда"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "Speed"
++msgstr "Скорость"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "Traffic"
++msgstr "Трафик"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "No connections."
++msgstr "Соединений нет."
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid ""
++"Switched off. Save the settings with the option on and wait for the restart."
++msgstr ""
++"Выключено. Сохраните настройки с включённой опцией и дождитесь перезапуска."
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid ""
++"sing-box does not answer. After a change of the settings it starts in some "
++"seconds."
++msgstr ""
++"sing-box не отвечает. После изменения настроек он запускается за несколько "
++"секунд."
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "Close connections"
++msgstr "Закрыть соединения"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid ""
++"Connections that will be closed: %d. The devices open the ones they need "
++"again, by the rules as they are now."
++msgstr ""
++"Будет закрыто соединений: %d. Нужные устройства откроют заново, уже по "
++"нынешним правилам."
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "Close all of the list"
++msgstr "Закрыть все из списка"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "Connections"
++msgstr "Соединения"
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid ""
++"Only what goes through sing-box: connections past it (direct IP-s, ports not "
++"in the routing ports, devices without the proxy) are not here. For a group, "
++"the node of its new connections is shown; one opened before may use another "
++"node."
++msgstr ""
++"Только то, что идёт через sing-box: соединений мимо него (адреса для прямого "
++"доступа, порты не из списка маршрутизируемых, устройства без прокси) здесь "
++"нет. У группы показан узел её новых соединений; открытое раньше может идти "
++"через другой."
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "The list of the connections that go through sing-box is switched off."
++msgstr "Список соединений, которые идут через sing-box, выключен."
++
++#: htdocs/luci-static/resources/view/homeproxy/connections.js
++msgid "To switch it on:"
++msgstr "Включить:"
++
++#: htdocs/luci-static/resources/view/homeproxy/status.js
++msgid ""
++"Only the cache of dnsmasq: sing-box clears its own one with the DNS journal, "
++"the history of node switches, the page \"Connections\" or the Clash API on."
++msgstr ""
++"Только кеш dnsmasq: свой кеш sing-box очищает, когда включены журнал DNS, "
++"история переключений узлов, страница «Соединения» или Clash API."
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index beaa9348..ea57b94f 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -2017,9 +2017,11 @@ if (clash_api_controller) {
+  * reboot. */
+ const dns_journal = routing_mode === 'custom' && uci.get(uciconfig, ucidnssetting, 'journal') === '1',
+       node_history = uci.get(uciconfig, ucimain, 'node_history') === '1' &&
+-	length(filter(config.outbounds, (o) => o.type in [ 'urltest', 'fallback' ]));
++	length(filter(config.outbounds, (o) => o.type in [ 'urltest', 'fallback' ])),
++      /* the page "Connections" (rpcd connections) asks the same API */
++      connections_page = uci.get(uciconfig, ucimain, 'connections') === '1';
+ let journal_api = null;
+-if (dns_journal || node_history) {
++if (dns_journal || node_history || connections_page) {
+ 	if (clash_api_controller) {
+ 		journal_api = {
+ 			controller: replace(clash_api_controller, /^(0\.0\.0\.0|\[::\]|)(:[0-9]+)$/, '127.0.0.1$2'),
+diff --git a/root/etc/homeproxy/scripts/report.uc b/root/etc/homeproxy/scripts/report.uc
+index 68206fde..1b382b71 100644
+--- a/root/etc/homeproxy/scripts/report.uc
++++ b/root/etc/homeproxy/scripts/report.uc
+@@ -23,7 +23,8 @@ const SAID = [ 'Name: value', 'name address', 'name RCODE', 'Disable DNS cache',
+ const SHOWN = ` enabled type mode action invert network protocol ip_version ip_is_private source_ip_is_private
+ 	query_type format log_level update_interval bind_interface udp_timeout tcpip_stack endpoint_independent_nat
+ 	routing_mode proxy_mode ipv6_support routing_port bypass_cn_traffic listen_interfaces lan_proxy_mode
+-	restart_guard skip_broken reload_in_place auto_rollback auto_rollback_time node_history snapshots snapshots_keep
++	restart_guard skip_broken reload_in_place auto_rollback auto_rollback_time node_history connections
++	snapshots snapshots_keep
+ 	main_urltest_interval main_urltest_tolerance main_udp_urltest_interval main_udp_urltest_tolerance
+ 	main_fallback_blacklist_timeout fallback_blacklist_timeout urltest_interval urltest_tolerance
+ 	urltest_idle_timeout urltest_interrupt_exist_connections
+diff --git a/root/usr/share/luci/menu.d/luci-app-homeproxy.json b/root/usr/share/luci/menu.d/luci-app-homeproxy.json
+index 3fe7842d..fcdf009a 100644
+--- a/root/usr/share/luci/menu.d/luci-app-homeproxy.json
++++ b/root/usr/share/luci/menu.d/luci-app-homeproxy.json
+@@ -50,6 +50,14 @@
+ 			"path": "homeproxy/dns"
+ 		}
+ 	},
++	"admin/services/homeproxy/connections": {
++		"title": "Connections",
++		"order": 45,
++		"action": {
++			"type": "view",
++			"path": "homeproxy/connections"
++		}
++	},
+ 	"admin/services/homeproxy/check": {
+ 		"title": "Self-check",
+ 		"order": 50,
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 24701c70..f3807232 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -436,26 +436,30 @@ function check_route_rule(ctx, r) {
+ 	return [ st, uniq(deps) ];
+ }
+ 
+-/* the outbound a URLTest or Fallback group uses now (Clash API) */
+-function group_now(conf, tag) {
+-	const api = conf.experimental?.clash_api;
+-	if (!api?.external_controller || !access('/usr/bin/curl'))
+-		return null;
+-	const port = match(api.external_controller, /:([0-9]+)$/)?.[1];
+-	if (!port)
++/* The Clash API of the running sing-box: the answers to a GET of the paths,
++ * a line of JSON each, or true when it has done the other method for all of
++ * them (null: no answer) */
++function core_api(conf, paths, method) {
++	const api = conf?.experimental?.clash_api;
++	if (!match(api?.external_controller || '', /:[0-9]+$/))
+ 		return null;
+-	const fd = popen(`/usr/bin/curl -s -m 2 ${api.secret ? '-H ' + shellquote('Authorization: Bearer ' + api.secret) : ''} ` +
+-		shellquote(`http://127.0.0.1:${port}/proxies/${tag}`) + ' 2>/dev/null');
+-	if (!fd)
++	const url = 'http://' + replace(api.external_controller, /^(0\.0\.0\.0|\[::\]|)(:[0-9]+)$/, '127.0.0.1$2');
++	const fd = popen(`uclient-fetch -q -T 2 -O - ${method ? '--method=' + method : ''} ` +
++		(api.secret ? shellquote('--header=Authorization: Bearer ' + api.secret) : '') + ' ' +
++		join(' ', map(paths, (p) => shellquote(url + p))) + ' 2>/dev/null');
++	const text = fd?.read('all');
++	if (fd?.close() !== 0)
+ 		return null;
+-	let res = null;
+ 	try {
+-		res = json(fd.read('all') || 'null')?.now;
++		return method ? true : map(split(trim(text), '\n'), (line) => json(line));
+ 	} catch (e) {
+-		res = null;
++		return null;
+ 	}
+-	fd.close();
+-	return res;
++}
++
++/* the outbound a URLTest or Fallback group uses now */
++function group_now(conf, tag) {
++	return core_api(conf, [ `/proxies/${tag}` ])?.[0]?.now;
+ }
+ 
+ /* Snapshots of the settings: the init script takes them ("snapshot"), here
+@@ -657,6 +661,82 @@ const methods = {
+ 		}
+ 	},
+ 
++	/* config.connections: the connections sing-box has now, for the page
++	 * "Connections". Each is [ id, network, client, host, address, port,
++	 * [ outbounds, the first of them first ], the node a group at their end
++	 * uses now, rule, uploaded, downloaded, age in seconds ]. */
++	connections: {
++		call: function() {
++			const uci = cursor();
++			uci.load('homeproxy');
++			if (uci.get('homeproxy', 'config', 'connections') !== '1')
++				return { error: 'off' };
++			const read = (file) => {
++				try {
++					return json(readfile(`${RUN_DIR}/${file}`) || 'null');
++				} catch (e) {
++					return null;
++				}
++			};
++			const res = core_api(read('sing-box-c.json'), [ '/connections', '/rules', '/proxies' ]);
++			const list = res?.[0]?.connections, proxies = res?.[2]?.proxies || {};
++			if (type(list) !== 'array')
++				return { error: 'no answer' };
++
++			/* A rule has no number there, only its text: the same as in the
++			 * list of the rules, and that has the order of the configuration */
++			const sections = read('route-rules.json')?.rules || [];
++			let rules = {}, own = {};
++			for (let i, r in (res[1]?.rules || []))
++				rules[`${r.payload} => ${r.proxy}`] ??= sections[i] || '';
++			const label = (tag) => uci.get('homeproxy', match(tag || '', /^cfg-(.+)-out$/)?.[1] || '', 'label') || tag;
++			const fd = popen('ubus -t 3 call network.interface dump 2>/dev/null');
++			try {
++				for (let i in (json(fd?.read('all') || 'null')?.interface || []))
++					for (let a in [ ...(i['ipv4-address'] || []), ...(i['ipv6-address'] || []) ])
++						own[a.address] = true;
++			} catch (e) { }
++			fd?.close();
++
++			const now = clock(), when = (t) => {
++				const m = match(t || '', /^(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+)[.0-9]*(Z|([+-])(\d+):(\d+))$/);
++				return m ? timegm({ year: +m[1], mon: +m[2], mday: +m[3], hour: +m[4], min: +m[5], sec: +m[6] }) -
++					(m[8] ? (m[8] === '-' ? -1 : 1) * (+m[9] * 3600 + +m[10] * 60) : 0) : now[0];
++			};
++			let items = [];
++			for (let c in list) {
++				const m = c.metadata || {}, chain = reverse(c.chains || []);
++				/* a test of a node (probe.uc) */
++				if (m.type === 'mixed/check-in')
++					continue;
++				push(items, [ c.id, m.network, own[m.sourceIP] ? '127.0.0.1' : m.sourceIP, m.host, m.destinationIP,
++					+m.destinationPort, map(chain, label), label(proxies[chain[-1]]?.now),
++					(c.rule === 'final') ? 'final' : (rules[c.rule] ? label(`cfg-${rules[c.rule]}-out`) : null),
++					c.upload, c.download, max(0, now[0] - when(c.start)) ]);
++			}
++			/* those with the most traffic, when there are too many for a page */
++			const total = length(items), LIMIT = 2000;
++			if (total > LIMIT)
++				items = slice(sort(items, (a, b) => (b[9] + b[10]) - (a[9] + a[10])), 0, LIMIT);
++			return { items: items, total: total, clock: now[0] + now[1] / 1000000000.0 };
++		}
++	},
++
++	connections_close: {
++		args: { ids: [] },
++		call: function(req) {
++			const ids = filter(req.args?.ids || [], (id) => match(id, /^[0-9a-f-]{36}$/));
++			let conf = null;
++			try {
++				conf = json(readfile(`${RUN_DIR}/sing-box-c.json`) || 'null');
++			} catch (e) { }
++			for (let i = 0; i < length(ids); i += 200)
++				if (!core_api(conf, map(slice(ids, i, i + 200), (id) => `/connections/${id}`), 'DELETE'))
++					return { result: false, error: 'no answer' };
++			return { result: length(ids) > 0 };
++		}
++	},
++
+ 	/* config.node_history (node_history.uc): what the URLTest and Fallback
+ 	 * groups use now and their last switches, the newest first; day: the
+ 	 * switches of the last 24 hours that are kept */
+-- 
+2.43.0
+

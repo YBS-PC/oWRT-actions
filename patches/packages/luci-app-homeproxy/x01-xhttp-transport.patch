@@ -2,7 +2,6 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 12 Oct 2026 13:10:35 +0000
 Subject: [PATCH] feat(client): xhttp transport with sing-box-extended
-
 Build-If: variant=homeproxy sb=extended
 Requires: 056-core-probe 068-skip-broken-entries 078-maintenance 080-pages-while-busy
 
@@ -89,10 +88,10 @@ limits and a bad table inside downloadSettings.
  5 files changed, 426 insertions(+), 10 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index a0ca0e3f..09cfe8f1 100644
+index e9008d9b..4ff877c6 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
-@@ -127,14 +127,44 @@ function allowInsecureConfirm(ev, _section_id, value) {
+@@ -128,14 +128,44 @@ function allowInsecureConfirm(ev, _section_id, value) {
   * ...) would make sing-box reject the whole configuration, so such a link is
   * not imported. "raw" is the newer Xray name of plain TCP. */
  const supported_transports = ['grpc', 'h2', 'http', 'httpupgrade', 'quic', 'ws'];
@@ -140,7 +139,7 @@ index a0ca0e3f..09cfe8f1 100644
  }
  
  function parseShareLink(uri, features) {
-@@ -322,7 +352,7 @@ function parseShareLink(uri, features) {
+@@ -323,7 +353,7 @@ function parseShareLink(uri, features) {
  			if (!url.username)
  				return null;
  			/* Unsupported transport */
@@ -149,7 +148,7 @@ index a0ca0e3f..09cfe8f1 100644
  				return null;
  
  			config = {
-@@ -348,6 +378,10 @@ function parseShareLink(uri, features) {
+@@ -349,6 +379,10 @@ function parseShareLink(uri, features) {
  					config.ws_path = config.ws_path.split('?ed=')[0];
  				}
  				break;
@@ -160,7 +159,7 @@ index a0ca0e3f..09cfe8f1 100644
  			}
  
  			break;
-@@ -381,7 +415,7 @@ function parseShareLink(uri, features) {
+@@ -382,7 +416,7 @@ function parseShareLink(uri, features) {
  			params = url.searchParams;
  
  			/* Unsupported transport */
@@ -169,7 +168,7 @@ index a0ca0e3f..09cfe8f1 100644
  				return null;
  			else if (params.get('type') === 'quic' && ((params.get('quicSecurity') && params.get('quicSecurity') !== 'none') || !features.with_quic))
  				return null;
-@@ -421,6 +455,10 @@ function parseShareLink(uri, features) {
+@@ -422,6 +456,10 @@ function parseShareLink(uri, features) {
  				config.httpupgrade_host = params.get('host') ? decodeURIComponent(params.get('host')) : null;
  				config.http_path = params.get('path') ? decodeURIComponent(params.get('path')) : null;
  				break;
@@ -180,7 +179,7 @@ index a0ca0e3f..09cfe8f1 100644
  			case 'ws':
  				config.ws_host = params.get('host') ? decodeURIComponent(params.get('host')) : null;
  				config.ws_path = params.get('path') ? decodeURIComponent(params.get('path')) : null;
-@@ -444,7 +482,7 @@ function parseShareLink(uri, features) {
+@@ -445,7 +483,7 @@ function parseShareLink(uri, features) {
  			if (uri.v != '2')
  				return null;
  			/* Unsupported transports */
@@ -189,7 +188,7 @@ index a0ca0e3f..09cfe8f1 100644
  				return null;
  			else if (uri.net === 'quic' && ((uri.type && uri.type !== 'none') || !features.with_quic))
  				return null;
-@@ -484,6 +522,13 @@ function parseShareLink(uri, features) {
+@@ -485,6 +523,13 @@ function parseShareLink(uri, features) {
  				config.httpupgrade_host = uri.host;
  				config.http_path = uri.path;
  				break;
@@ -203,7 +202,7 @@ index a0ca0e3f..09cfe8f1 100644
  			case 'ws':
  				config.ws_host = uri.host;
  				config.ws_path = uri.path;
-@@ -928,15 +973,24 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+@@ -1007,15 +1052,24 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
  	o.value('httpupgrade', _('HTTPUpgrade'));
  	o.value('quic', _('QUIC'));
  	o.value('ws', _('WebSocket'));
@@ -228,7 +227,7 @@ index a0ca0e3f..09cfe8f1 100644
  		else
  			desc.innerHTML = _('No TCP transport, plain HTTP is merged into the HTTP transport.');
  
-@@ -986,6 +1040,7 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+@@ -1065,6 +1119,7 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
  	o = s.option(form.Value, 'http_path', _('Path'));
  	o.depends('transport', 'http');
  	o.depends('transport', 'httpupgrade');
@@ -236,7 +235,7 @@ index a0ca0e3f..09cfe8f1 100644
  	o.modalonly = true;
  
  	o = s.option(form.Value, 'http_method', _('Method'));
-@@ -1033,6 +1088,53 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+@@ -1112,6 +1167,53 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
  	o.modalonly = true;
  	/* WebSocket config end */
  
@@ -291,7 +290,7 @@ index a0ca0e3f..09cfe8f1 100644
  	o.value('', _('none'));
  	o.value('packetaddr', _('packet addr (v2ray-core v5+)'));
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index beaa9348..1dd5f327 100755
+index ea57b94f..116338a2 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
@@ -569,7 +568,7 @@ index beaa9348..1dd5f327 100755
  			type: node.transport,
  			host: node.http_host || node.httpupgrade_host,
  			path: node.http_path || node.ws_path,
-@@ -2054,6 +2304,12 @@ const known_outbounds = [ 'block', 'direct', 'fallback', 'urltest',
+@@ -2056,6 +2306,12 @@ const known_outbounds = [ 'block', 'direct', 'fallback', 'urltest',
  	'socks', 'ssh', 'trojan', 'tuic', 'vless', 'vmess' ];
  const known_transports = [ 'grpc', 'http', 'httpupgrade', 'quic', 'ws' ];
  
@@ -699,10 +698,10 @@ index c6ca771e..96c13d18 100755
  				config.ws_host = uri.host;
  				config.ws_path = uri.path;
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 51a98502..02bccdac 100644
+index f3807232..dd9f10f9 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
-@@ -13,6 +13,7 @@ import { isBinary } from '/etc/homeproxy/scripts/homeproxy.uc';
+@@ -14,6 +14,7 @@ import { adguard_pausable, adguard_pause, adguard_paused, adguard_resume } from
  import { adguard_find, adguard_is, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
  import { fetch_state } from '/etc/homeproxy/scripts/fetch.uc';
  import { lan_has_ipv6, ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
@@ -710,7 +709,7 @@ index 51a98502..02bccdac 100644
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1623,6 +1624,7 @@ const methods = {
+@@ -1732,6 +1733,7 @@ const methods = {
  			features.hp_has_tcp_brutal = hasKernelModule('brutal.ko');
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
@@ -718,3 +717,6 @@ index 51a98502..02bccdac 100644
  
  			return features;
  		}
+-- 
+2.43.0
+

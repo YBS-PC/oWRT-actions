@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 09:35:14 +0000
+Subject: [PATCH] feat(node): import WireGuard configurations
+
+"Import share links" also takes the text of a WireGuard configuration
+([Interface], [Peer]), pasted or from .conf files, several at once. The name
+of the node is that of the file or "# Name = ..." in it. DNS, AllowedIPs,
+ListenPort and the commands of the file are not used.
+
+What a node cannot have is said instead of imported: no Endpoint or several,
+a wrong key or address, a server with the headers and padding of AmneziaWG,
+a sing-box without WireGuard. A node of the same name with another key or
+server stays, the new one gets a number.
+---
+ .../resources/view/homeproxy/node.js          | 125 +++++++++++++++++-
+ po/ru/homeproxy.po                            |  51 +++++++
+ 2 files changed, 172 insertions(+), 4 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
+index a0ca0e3f..e9008d9b 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/node.js
++++ b/htdocs/luci-static/resources/view/homeproxy/node.js
+@@ -11,6 +11,7 @@
+ 'require rpc';
+ 'require uci';
+ 'require ui';
++'require validation';
+ 'require view';
+ 
+ 'require homeproxy as hp';
+@@ -511,6 +512,84 @@ function parseShareLink(uri, features) {
+ 	return config;
+ }
+ 
++/* Configurations of WireGuard ([Interface], [Peer]): one or several, with the
++ * name in "# Name = ..." above. A node has one server and gets all traffic
++ * the routing rules send to it: DNS, AllowedIPs, ListenPort and the commands
++ * of the file are not taken. Returns [ { config, notes } | { error, name } ]. */
++function parseWireGuardConf(text, features) {
++	const KEY = /^[A-Za-z0-9+\/]{42}[AEIMQUYcgkosw480]=$/;
++	const cidr = (a) => /\/\d+$/.test(a) ? a : a + (validation.parseIPv6(a) ? '/128' : '/32');
++
++	let files = [], file = null, part = null, name = null;
++	for (let line of text.split(/\r?\n/)) {
++		const named = line.match(/^\s*[#;]\s*Name\s*=\s*(.+?)\s*$/i), section = line.match(/^\s*\[(\w+)\]/);
++		line = line.replace(/\s*[#;].*$/, '').trim();
++		if (named)
++			name = named[1];
++		else if (section && section[1].toLowerCase() === 'interface') {
++			part = Object.create(null);
++			files.push(file = { name: name, own: part, peers: [] });
++			name = null;
++		} else if (section && file) {
++			part = Object.create(null);
++			if (section[1].toLowerCase() === 'peer')
++				file.peers.push(part);
++		} else if (part) {
++			const m = line.match(/^(\w+)\s*=\s*(.*)$/);
++			if (m)
++				(part[m[1].toLowerCase()] ??= []).push(...m[2].split(',').map((v) => v.trim()).filter((v) => v));
++		}
++		/* the name may also stand below [Interface] */
++		if (named && file && !file.name && part === file.own && !Object.keys(part).length) {
++			file.name = name;
++			name = null;
++		}
++	}
++
++	return files.map((f) => {
++		const fail = (error) => ({ error: error, name: f.name || _('WireGuard') });
++		const servers = f.peers.filter((p) => p.endpoint);
++		if (!(features.with_wireguard && features.with_gvisor))
++			return fail(_('this sing-box has no WireGuard'));
++		if (!servers.length)
++			return fail(_('there is no [Peer] with an Endpoint'));
++		if (servers.length > 1)
++			return fail(_('there are %d servers in it, a node has one. Leave one [Peer] with an Endpoint').format(servers.length));
++
++		const own = f.own, peer = servers[0], all = { ...own, ...peer };
++		const server = peer.endpoint[0].match(/^(?:\[([0-9a-fA-F:.]+)\]|([^\s:\/\[\]]+)):(\d+)$/), port = server ? +server[3] : 0;
++		if (!KEY.test(own.privatekey?.[0]) || !KEY.test(peer.publickey?.[0]) || (peer.presharedkey && !KEY.test(peer.presharedkey[0])))
++			return fail(_('a key is missing or wrong'));
++		if (!own.address?.length || !own.address.every((a) => validation.parseIPv4(a.replace(/\/\d+$/, '')) || validation.parseIPv6(a.replace(/\/\d+$/, ''))))
++			return fail(_('there is no Address or a wrong one'));
++		if (port < 1 || port > 65535)
++			return fail(_('the Endpoint is wrong'));
++		/* AmneziaWG: other headers or padding, plain WireGuard gets no answer
++		 * from such a server. Junk packets before the handshake (Jc) alone do
++		 * no harm when they are left out. */
++		if ([ 's1', 's2', 's3', 's4' ].some((k) => all[k] && +all[k][0] !== 0) ||
++		    [ 'h1', 'h2', 'h3', 'h4' ].some((k, i) => all[k] && all[k][0] !== String(i + 1)))
++			return fail(_('it is for AmneziaWG (S1, H1 and so on): a WireGuard node does not connect to such a server'));
++
++		const reserved = peer.reserved || own.reserved, mtu = parseInt(own.mtu?.[0]), keepalive = parseInt(peer.persistentkeepalive?.[0]);
++		return {
++			config: {
++				label: f.name || 'WireGuard ' + (server[1] || server[2]),
++				type: 'wireguard',
++				address: server[1] || server[2],
++				port: String(port),
++				wireguard_local_address: own.address.map(cidr),
++				wireguard_private_key: own.privatekey[0],
++				wireguard_peer_public_key: peer.publickey[0],
++				wireguard_pre_shared_key: peer.presharedkey?.[0] || null,
++				wireguard_reserved: (reserved?.length === 3 && reserved.every((v) => /^\d+$/.test(v) && +v < 256)) ? reserved : null,
++				wireguard_mtu: (mtu >= 576 && mtu <= 9000) ? String(mtu) : null,
++				wireguard_persistent_keepalive_interval: (keepalive > 0 && keepalive <= 65535) ? String(keepalive) : null
++			}
++		};
++	});
++}
++
+ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+ 	let s = section, o;
+ 	s.rowcolors = true;
+@@ -1380,8 +1459,17 @@ return view.extend({
+ 		/* Thanks to luci-app-shadowsocks-libev */
+ 		ss.handleLinkImport = function() {
+ 			let textarea = new ui.Textarea();
++			const file_el = E('input', { type: 'file', multiple: '', accept: '.conf,.txt', style: 'display: none;', change: () => {
++				Promise.all([...file_el.files].map((f) => f.text().then((t) =>
++					'# Name = %s\n%s'.format(f.name.replace(/\.(conf|txt)$/i, ''), t.trim())))).then((texts) => {
++					textarea.setValue([ textarea.getValue()?.trim(), ...texts ].filter((t) => t).join('\n\n') + '\n');
++					file_el.value = '';
++				});
++			} });
+ 			ui.showModal(_('Import share links'), [
+ 				E('p', _('Support Hysteria, Shadowsocks, Trojan, v2rayN (VMess), and XTLS (VLESS) online configuration delivery standard.')),
++				E('p', _('A configuration of WireGuard ([Interface] and [Peer]) can be pasted too, or taken from its file. DNS and AllowedIPs of it are not used: the routing rules decide what goes to the node.')),
++				E('p', {}, [ file_el, E('button', { class: 'btn cbi-button', click: () => file_el.click() }, [ _('Choose .conf files...') ]) ]),
+ 				textarea.render(),
+ 				E('div', { class: 'right' }, [
+ 					E('button', {
+@@ -1393,7 +1481,11 @@ return view.extend({
+ 						class: 'btn cbi-button-action',
+ 						click: ui.createHandlerFn(this, () => {
+ 							let input_links = textarea.getValue().trim().split('\n');
+-							if (input_links && input_links[0]) {
++							const confs = parseWireGuardConf(textarea.getValue(), features);
++							/* the lines of a configuration are no links */
++							if (confs.length)
++								input_links = input_links.filter((l) => /^\s*[\w+.-]+:\/\//.test(l));
++							if (confs.length || (input_links && input_links[0])) {
+ 								/* Remove duplicate lines */
+ 								input_links = input_links.reduce((pre, cur) =>
+ 									(!pre.includes(cur) && pre.push(cur), pre), []);
+@@ -1418,11 +1510,36 @@ return view.extend({
+ 									}
+ 								});
+ 
+-								if (imported_node === 0)
++								for (let { config, error, name } of confs) {
++									if (error) {
++										ui.addNotification(null, E('p', {}, [ _('"%s" is not imported: %s.').format(name, error) ]), 'warning');
++										continue;
++									}
++									/* another node with this name stays: "wg0" is a
++									 * usual name of such a file */
++									const label = config.label, nodes = uci.sections(data[0], 'node');
++									const other = (n) => n.label === config.label && (n.type !== 'wireguard' || n.address !== config.address ||
++										n.wireguard_private_key !== config.wireguard_private_key);
++									for (let i = 2; nodes.some(other); i++)
++										config.label = '%s (%d)'.format(label, i);
++									let sid = nodes.find((n) => n.label === config.label)?.['.name'];
++									if (!sid) {
++										/* a node that got another name since keeps
++										 * the section of its first one */
++										sid = hp.calcStringMD5(config.label);
++										for (let i = 2; uci.get(data[0], sid); i++)
++											sid = hp.calcStringMD5('%s (%d)'.format(config.label, i));
++										uci.add(data[0], 'node', sid);
++									}
++									Object.keys(config).forEach((k) => uci.set(data[0], sid, k, config[k]));
++									imported_node++;
++								}
++
++								if (imported_node === 0 && !confs.length)
+ 									ui.addNotification(null, E('p', _('No valid share link found.')));
+-								else
++								else if (imported_node)
+ 									ui.addNotification(null, E('p', _('Successfully imported %s nodes of total %s.').format(
+-										imported_node, input_links.length)));
++										imported_node, input_links.length + confs.length)));
+ 
+ 								return uci.save()
+ 									.then(L.bind(this.map.load, this.map))
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 61266c27..95e2083c 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -5705,3 +5705,54 @@ msgstr ""
+ "ничего не доходит, потому что всё забирает правило выше, части правил, "
+ "которые уже есть в правиле выше, и наборы, которых нет ни в одном правиле. "
+ "Наборы сравниваются по названию, а не по содержимому. Ничего не меняется."
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "this sing-box has no WireGuard"
++msgstr "в этом sing-box нет WireGuard"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "there is no [Peer] with an Endpoint"
++msgstr "нет раздела [Peer] с Endpoint"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid ""
++"there are %d servers in it, a node has one. Leave one [Peer] with an Endpoint"
++msgstr "в ней серверов: %d, а у узла он один. Оставьте один [Peer] с Endpoint"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "a key is missing or wrong"
++msgstr "ключа нет или он неверный"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "there is no Address or a wrong one"
++msgstr "Address не указан или неверный"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "the Endpoint is wrong"
++msgstr "Endpoint указан неверно"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid ""
++"it is for AmneziaWG (S1, H1 and so on): a WireGuard node does not connect to "
++"such a server"
++msgstr ""
++"она для AmneziaWG (S1, H1 и другие параметры): узел WireGuard к такому "
++"серверу не подключится"
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid ""
++"A configuration of WireGuard ([Interface] and [Peer]) can be pasted too, or "
++"taken from its file. DNS and AllowedIPs of it are not used: the routing "
++"rules decide what goes to the node."
++msgstr ""
++"Сюда же можно вставить конфигурацию WireGuard ([Interface] и [Peer]) или "
++"взять её из файла. DNS и AllowedIPs из неё не используются: что идёт через "
++"узел, решают правила маршрутизации."
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "Choose .conf files..."
++msgstr "Выбрать файлы .conf..."
++
++#: htdocs/luci-static/resources/view/homeproxy/node.js
++msgid "\"%s\" is not imported: %s."
++msgstr "«%s» не импортирована: %s."
+-- 
+2.43.0
+

@@ -3,7 +3,6 @@ From: Claude <noreply@anthropic.com>
 Date: Tue, 13 Oct 2026 06:26:16 +0000
 Subject: [PATCH] feat: REALITY with the X25519MLKEM768 key share
  (sing-box-extended)
-
 Build-If: variant=homeproxy sb=extended
 Requires: x01-xhttp-transport
 
@@ -52,10 +51,10 @@ support-x25519mlkem768=true and only for REALITY.
  6 files changed, 61 insertions(+), 3 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index 09cfe8f1..63d273c3 100644
+index 4ff877c6..1b62856c 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
-@@ -436,6 +436,9 @@ function parseShareLink(uri, features) {
+@@ -437,6 +437,9 @@ function parseShareLink(uri, features) {
  				tls_reality: (params.get('security') === 'reality') ? '1' : '0',
  				tls_reality_public_key: params.get('pbk') ? decodeURIComponent(params.get('pbk')) : null,
  				tls_reality_short_id: params.get('sid'),
@@ -65,7 +64,7 @@ index 09cfe8f1..63d273c3 100644
  				tls_utls: features.with_utls ? params.get('fp') : null,
  				vless_flow: ['tls', 'reality'].includes(params.get('security')) ? params.get('flow') : null
  			};
-@@ -1406,6 +1409,13 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+@@ -1485,6 +1488,13 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
  		o.password = true;
  		o.depends('tls_reality', '1');
  		o.modalonly = true;
@@ -80,7 +79,7 @@ index 09cfe8f1..63d273c3 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 8fe48f64..c970102b 100644
+index 95e2083c..47d7cce1 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3682,6 +3682,21 @@ msgstr "без изменений"
@@ -106,7 +105,7 @@ index 8fe48f64..c970102b 100644
  msgid "Local DNS records"
  msgstr "Локальные DNS-записи"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 1dd5f327..a5223205 100755
+index 116338a2..d2b13724 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
@@ -186,10 +185,10 @@ index 96c13d18..01cb5f36 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 02bccdac..b3ba20e7 100644
+index dd9f10f9..0db85921 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
-@@ -13,7 +13,7 @@ import { isBinary } from '/etc/homeproxy/scripts/homeproxy.uc';
+@@ -14,7 +14,7 @@ import { adguard_pausable, adguard_pause, adguard_paused, adguard_resume } from
  import { adguard_find, adguard_is, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
  import { fetch_state } from '/etc/homeproxy/scripts/fetch.uc';
  import { lan_has_ipv6, ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
@@ -198,7 +197,7 @@ index 02bccdac..b3ba20e7 100644
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1625,6 +1625,7 @@ const methods = {
+@@ -1734,6 +1734,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = core_has_xhttp();
@@ -206,3 +205,6 @@ index 02bccdac..b3ba20e7 100644
  
  			return features;
  		}
+-- 
+2.43.0
+

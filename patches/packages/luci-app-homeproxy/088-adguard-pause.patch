@@ -1,0 +1,564 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 09:25:52 +0000
+Subject: [PATCH] feat(client): pause of the AdGuard filters
+Requires: 027-adguard-rule-sets 030-adguard-state-journal-view 032-dns-check-journal-stats 034-local-dns-alias 039-adguard-built-on-flash 055-adguard-less-ram 067-rule-sets-local-copies 071-direct-rule-sets 074-self-check 075-adguard-links 077-dns-and-self-check-pages 078-maintenance 085-certificate-upload
+
+The page "DNS Status" has buttons that switch the rule sets in the AdGuard
+filter format off for 10, 30 or 60 minutes and on again.
+
+For the pause the built file of each rule set that only blocks is put aside
+and one that matches nothing takes its place. sing-box reads a changed file
+by itself: nothing restarts, the connections stay. Local answers of the
+lists, other rules, and lists that choose a DNS server or an outbound work
+as before. Lists that are updated and settings that are applied meanwhile
+go to the files put aside. update_rulesets.uc ends the pause by the time
+since the start of the router; the check once an hour does if that process
+is gone, a reboot does too.
+
+"Check a domain" and the self-check say that the filters are paused.
+---
+ .../resources/homeproxy/domain_check.js       |   1 +
+ .../resources/view/homeproxy/check.js         |   3 +-
+ .../resources/view/homeproxy/dns.js           |  63 ++++++-
+ po/ru/homeproxy.po                            |  47 +++++
+ root/etc/homeproxy/scripts/adguard.uc         | 169 ++++++++++++++++--
+ root/etc/homeproxy/scripts/self_check.uc      |   5 +-
+ root/etc/homeproxy/scripts/update_rulesets.uc |  22 +++
+ root/usr/share/rpcd/ucode/luci.homeproxy      |  31 +++-
+ 8 files changed, 320 insertions(+), 21 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/homeproxy/domain_check.js b/htdocs/luci-static/resources/homeproxy/domain_check.js
+index f8b2bc56..de47764e 100644
+--- a/htdocs/luci-static/resources/homeproxy/domain_check.js
++++ b/htdocs/luci-static/resources/homeproxy/domain_check.js
+@@ -146,6 +146,7 @@ function checkForm(domain, type) {
+ 
+ 		dom.content(result_el, [
+ 			E('p', {}, [ _('%s, type %s:').format(res.domain, res.type) ]),
++			res.paused ? E('p', { 'style': 'color: #c60;' }, _('The AdGuard filters are paused: they match nothing now.')) : '',
+ 			E('ol', { 'style': 'margin-left: 1.5em;' }, items)
+ 		]);
+ 	};
+diff --git a/htdocs/luci-static/resources/view/homeproxy/check.js b/htdocs/luci-static/resources/view/homeproxy/check.js
+index 4de3f6d5..0ffd172c 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/check.js
++++ b/htdocs/luci-static/resources/view/homeproxy/check.js
+@@ -98,6 +98,7 @@ function getSelfCheck() {
+ 			bad: _('No node works: %s'),
+ 			info: _('The nodes are not checked: %s')
+ 		},
++		paused: { info: _('The AdGuard filters are paused, time left: %s') },
+ 		sets: { ok: _('Rule sets, all in place: %d') },
+ 		sets_missing: { bad: _('Rule sets that are not used, there is no good file: %s') },
+ 		sets_download: { warn: _('The last download failed, the copy before it is used: %s') },
+@@ -120,7 +121,7 @@ function getSelfCheck() {
+ 		[ _('Network'), [ 'wan', 'rules', 'interfaces', 'ipv6' ] ],
+ 		[ _('DNS'), [ 'dns_router', 'dns_client', 'dns_wan', 'dns_servers' ] ],
+ 		[ _('Nodes'), [ 'direct', 'nodes' ] ],
+-		[ _('Rule sets'), [ 'sets', 'sets_missing', 'sets_download' ] ],
++		[ _('Rule sets'), [ 'paused', 'sets', 'sets_missing', 'sets_download' ] ],
+ 		[ _('Router'), [ 'clock', 'memory', 'flash', 'conntrack' ] ]
+ 	];
+ 	/* the text of a finding and the lines below it */
+diff --git a/htdocs/luci-static/resources/view/homeproxy/dns.js b/htdocs/luci-static/resources/view/homeproxy/dns.js
+index a3f4f135..f3495f7f 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/dns.js
++++ b/htdocs/luci-static/resources/view/homeproxy/dns.js
+@@ -1,7 +1,8 @@
+ /*
+  * SPDX-License-Identifier: GPL-2.0-only
+  *
+- * The page "DNS Status": the speed of the DNS servers and the DNS journal
++ * The page "DNS Status": the pause of the AdGuard filters, the speed of the
++ * DNS servers and the DNS journal
+  */
+ 
+ 'use strict';
+@@ -109,6 +110,64 @@ function getDnsTest() {
+ 	]);
+ }
+ 
++/* A pause of the AdGuard filters (rpcd adguard_pause): the part is there while
++ * a rule of the running configuration blocks by them */
++function getPause() {
++	const callPause = rpc.declare({
++		object: 'luci.homeproxy',
++		method: 'adguard_pause',
++		params: ['minutes'],
++		expect: { '': {} }
++	});
++
++	const state_el = E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap; gap: .5em;' });
++	const map_el = E('div', { 'class': 'cbi-map', 'style': 'display: none;' }, [
++		E('h3', { 'name': 'content' }, _('AdGuard filters')),
++		E('div', { 'class': 'cbi-section' }, [
++			state_el,
++			E('small', {}, _('For the time of a pause the rule sets in the AdGuard format block nothing; local DNS records and the other rules work. Nothing restarts, connections stay. A device may remember an answer it has got before for about a minute.'))
++		])
++	]);
++
++	/* until: when the pause ends, by the clock of the browser (0: no pause) */
++	let until = 0, left_el = null, polls = 0;
++	const button = (title, minutes, style) => E('button', {
++		'class': 'btn cbi-button ' + style,
++		'click': ui.createHandlerFn(this, () => L.resolveDefault(callPause(minutes), {}).then((res) => {
++			if (!res.result)
++				ui.addNotification(null, E('p', [ (res.error === 'nothing to pause') ? _('No filters to pause.') :
++					_('Unknown error: %s').format(res.error || '') ]), 'warning');
++			show(res);
++		}))
++	}, [ title ]);
++	const tick = () => {
++		if (left_el)
++			dom.content(left_el, _('Paused, time left: %s').format('%t'.format(Math.max(0, Math.round((until - Date.now()) / 1000)))));
++	};
++	const show = (res) => {
++		if (!res.result)
++			return;
++		map_el.style.display = (res.left || res.sets) ? '' : 'none';
++		until = res.left ? Date.now() + res.left * 1000 : 0;
++		if (until && !left_el) {
++			left_el = E('strong', { 'style': 'color: #c60;' });
++			dom.content(state_el, [ left_el, button(_('Switch on now'), 0, 'cbi-button-apply') ]);
++		} else if (!until && (left_el || !state_el.firstChild)) {
++			left_el = null;
++			dom.content(state_el, [ E('strong', { 'style': 'color: green;' }, _('They work.')), E('span', {}, _('Pause:')),
++				...[ 10, 30, 60 ].map((m) => button(_('%d minutes').format(m), m, 'cbi-button-action')) ]);
++		}
++		tick();
++	};
++	const update = () => L.resolveDefault(callPause(), {}).then(show);
++
++	update();
++	window.setInterval(tick, 1000);
++	/* once in a minute, and when it should be over */
++	poll.add(() => (++polls % 12 === 0 || (until && until < Date.now())) ? update() : null);
++	return map_el;
++}
++
+ /* DNS journal (dns_journal.uc): the last DNS queries, newest first, with
+  * buttons that add a rule for the domain (rpcd dns_journal_rule) */
+ function getDnsJournal() {
+@@ -408,7 +467,7 @@ return view.extend({
+ 	},
+ 
+ 	render() {
+-		return E([ getDnsTest.call(this), getDnsJournal.call(this) ]);
++		return E([ getPause.call(this), getDnsTest.call(this), getDnsJournal.call(this) ]);
+ 	},
+ 
+ 	handleSaveApply: null,
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 8fe48f64..c9b73e89 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -5462,3 +5462,50 @@ msgid ""
+ msgstr ""
+ "У группы Fallback показан узел последнего соединения. В списке не больше 100 "
+ "последних переключений."
++
++#: htdocs/luci-static/resources/homeproxy/domain_check.js
++msgid "The AdGuard filters are paused: they match nothing now."
++msgstr "Фильтры AdGuard на паузе: сейчас они ничего не блокируют."
++
++#: htdocs/luci-static/resources/view/homeproxy/check.js
++msgid "The AdGuard filters are paused, time left: %s"
++msgstr "Фильтры AdGuard на паузе, осталось: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/dns.js
++msgid "AdGuard filters"
++msgstr "Фильтры AdGuard"
++
++#: htdocs/luci-static/resources/view/homeproxy/dns.js
++msgid ""
++"For the time of a pause the rule sets in the AdGuard format block nothing; "
++"local DNS records and the other rules work. Nothing restarts, connections "
++"stay. A device may remember an answer it has got before for about a minute."
++msgstr ""
++"На время паузы наборы правил в формате AdGuard ничего не блокируют; "
++"локальные DNS-записи и остальные правила работают. Ничего не "
++"перезапускается, соединения не рвутся. Устройство может около минуты помнить "
++"ответ, полученный до этого."
++
++#: htdocs/luci-static/resources/view/homeproxy/dns.js
++msgid "No filters to pause."
++msgstr "Нет фильтров, которые можно поставить на паузу."
++
++#: htdocs/luci-static/resources/view/homeproxy/dns.js
++msgid "Paused, time left: %s"
++msgstr "Пауза, осталось: %s"
++
++#: htdocs/luci-static/resources/view/homeproxy/dns.js
++msgid "Switch on now"
++msgstr "Включить сейчас"
++
++#: htdocs/luci-static/resources/view/homeproxy/dns.js
++msgid "They work."
++msgstr "Работают."
++
++#: htdocs/luci-static/resources/view/homeproxy/dns.js
++msgid "Pause:"
++msgstr "Пауза:"
++
++#: htdocs/luci-static/resources/view/homeproxy/dns.js
++msgid "%d minutes"
++msgstr "%d минут"
+diff --git a/root/etc/homeproxy/scripts/adguard.uc b/root/etc/homeproxy/scripts/adguard.uc
+index 60219be1..0586efe0 100644
+--- a/root/etc/homeproxy/scripts/adguard.uc
++++ b/root/etc/homeproxy/scripts/adguard.uc
+@@ -30,6 +30,8 @@ export const ADGUARD_BUILT = ADGUARD_CACHE + '/built';
+  * (kept over a reboot), and those of the running configuration */
+ export const ALIAS_CACHE = ADGUARD_CACHE + '/aliases.json';
+ export const ALIAS_RUN = ADGUARD_RUN + '/aliases.json';
++/* The pause of the filters: { id, until }, see adguard_pause() */
++const PAUSE = ADGUARD_RUN + '/pause.json', ASIDE = '.srs.aside';
+ 
+ const SING_BOX = '/usr/bin/sing-box';
+ /* Never matches (.invalid is reserved), every rule set has it: the converter
+@@ -373,6 +375,26 @@ function copy_file(from, to) {
+ 	return rename(to + '.new', to);
+ }
+ 
++/* The built rule set: while the filters are paused it is kept aside, and the
++ * file sing-box has matches nothing */
++function built_file(base) {
++	return stat(base + ASIDE) ? base + ASIDE : base + '.srs';
++}
++
++/* A pause begins or ends between the look at the file and its change by a
++ * build: one after the other */
++function pause_lock() {
++	const fd = open(ADGUARD_RUN + '/pause.lock', 'we');
++	fd?.lock('x');
++	return fd;
++}
++
++function put_built(file, base) {
++	const lock = pause_lock(), ok = rename(file, built_file(base));
++	lock?.close();
++	return ok;
++}
++
+ /* The files of a rule set built in ADGUARD_RUN, copied to ADGUARD_BUILT.
+  * The stamp (the signature and the MD5 sum of the binary rule set) is
+  * written last: a copy cut short (power, a full flash) has none or another
+@@ -383,17 +405,20 @@ function persist(tag, sig) {
+ 	const old = readfile(to + '.stamp');
+ 	if (old && substr(old, 0, length(sig)) === sig)
+ 		return;
+-	const sum = md5_of(from + '.srs');
+-	if (!sum)
+-		return;
+-	const stamp = sig + `srs:${sum}\n`;
+-	system(`mkdir -p ${shq(ADGUARD_BUILT)} 2>/dev/null`);
+-	unlink(to + '.stamp');
+-	for (let ext in [ 'srs', 'info', 'answers' ])
+-		if (!copy_file(`${from}.${ext}`, `${to}.${ext}`))
+-			return;
+-	writefile(to + '.stamp.new', stamp);
+-	rename(to + '.stamp.new', to + '.stamp');
++	/* a pause that begins in the middle would put the empty one there */
++	const lock = pause_lock(), srs = built_file(from), sum = md5_of(srs);
++	let ok = !!sum;
++	if (ok) {
++		system(`mkdir -p ${shq(ADGUARD_BUILT)} 2>/dev/null`);
++		unlink(to + '.stamp');
++		for (let ext in [ 'srs', 'info', 'answers' ])
++			ok &&= copy_file((ext === 'srs') ? srs : `${from}.${ext}`, `${to}.${ext}`);
++	}
++	lock?.close();
++	if (ok) {
++		writefile(to + '.stamp.new', sig + `srs:${sum}\n`);
++		rename(to + '.stamp.new', to + '.stamp');
++	}
+ }
+ 
+ /* A copy on flash with this signature: its binary rule set must have the
+@@ -409,9 +434,11 @@ function restore(tag, sig) {
+ 		unlink(from + '.stamp');
+ 		return false;
+ 	}
+-	for (let ext in [ 'srs', 'info', 'answers' ])
++	for (let ext in [ 'info', 'answers' ])
+ 		if (!copy_file(`${from}.${ext}`, `${to}.${ext}`))
+ 			return false;
++	if (!copy_file(from + '.srs', to + '.srs.copy') || !put_built(to + '.srs.copy', to))
++		return false;
+ 	writefile(to + '.sig', sig);
+ 	return true;
+ }
+@@ -439,12 +466,13 @@ function build_lock(mode) {
+  * other choice of lists for a rule makes a rule set of its own. While
+  * something is built nothing is deleted, the next start does it. */
+ export function adguard_run_prune(tags) {
+-	const names = map(keys(tags), file_name), lock = build_lock('xn');
++	const names = map(keys(tags), file_name), lock = build_lock('xn'), pause = lock ? pause_lock() : null;
+ 	for (let f in (lock ? (lsdir(ADGUARD_RUN) || []) : [])) {
+ 		const m = match(f, /^(cfg-.+-rule)\.(.+)$/);
+-		if (m && (!(m[1] in names) || m[2] in [ 'txt', 'srs.new' ]))
++		if (m && (!(m[1] in names) || m[2] in [ 'txt', 'srs.new', 'srs.copy', 'srs.copy.new', 'srs.off', 'srs.off.new' ]))
+ 			unlink(`${ADGUARD_RUN}/${f}`);
+ 	}
++	pause?.close();
+ 	lock?.close();
+ };
+ 
+@@ -511,9 +539,9 @@ function build(tag, cfgs) {
+ 		message += `, ${norm.answers_bad}` + ((norm.answers_bad == 1) ? ' answer left out' : ' answers left out');
+ 
+ 	/* another date in a comment of a list: the same rule set */
+-	const changed = (readfile(srs + '.new') !== readfile(srs));
++	const changed = (readfile(srs + '.new') !== readfile(built_file(base)));
+ 	if (changed)
+-		rename(srs + '.new', srs);
++		put_built(srs + '.new', base);
+ 	else
+ 		unlink(srs + '.new');
+ 	writefile(info, message + '\n');
+@@ -539,6 +567,115 @@ export function adguard_build(tag, cfgs) {
+ 	return res;
+ };
+ 
++/* The rule sets of the running configuration that only block: a pause leaves
++ * the others alone (a list that chooses a DNS server or an outbound, one of
++ * an inverted rule) */
++function blocking_tags() {
++	let conf = null, built = {}, blocks = {}, others = {};
++	try {
++		conf = json(readfile('/var/run/homeproxy/sing-box-c.json') || 'null');
++		built = json(readfile(ADGUARD_MANIFEST) || 'null')?.built || {};
++	} catch (e) { }
++	let look;
++	look = (rule, action, invert) => {
++		invert ||= rule.invert;
++		for (let tag in (type(rule.rule_set) === 'array') ? rule.rule_set : [ rule.rule_set ])
++			if (tag)
++				((!invert && action in [ 'reject', 'predefined' ]) ? blocks : others)[tag] = true;
++		for (let r in (rule.rules || []))
++			look(r, action, invert);
++	};
++	for (let r in [ ...(conf?.dns?.rules || []), ...(conf?.route?.rules || []) ])
++		look(r, r.action, false);
++	return filter(keys(blocks), (tag) => built[tag] && !others[tag]);
++}
++
++const now = () => clock(true)[0];
++
++function pause_state() {
++	try {
++		return json(readfile(PAUSE) || 'null');
++	} catch (e) {
++		return null;
++	}
++}
++
++/* How long the filters are paused yet, in seconds (0: they work), and the
++ * id of the pause */
++export function adguard_paused() {
++	const p = pause_state();
++	return { left: p ? max(1, p.until - now()) : 0, id: p?.id };
++};
++
++/* How many rule sets a pause is for */
++export function adguard_pausable() {
++	return length(blocking_tags());
++};
++
++/* The files of the rule sets that block are changed for one that matches
++ * nothing, sing-box takes it by itself: no restart, the connections stay.
++ * Also after a start with other rule sets in the middle of a pause. */
++function set_aside() {
++	const nothing = ADGUARD_RUN + '/nothing', lock = pause_lock();
++	let n = 0;
++	writefile(nothing + '.txt', NO_RULES + '\n');
++	for (let tag in (convert(nothing + '.txt', nothing + '.srs')[0] && pause_state()) ? blocking_tags() : []) {
++		const base = `${ADGUARD_RUN}/${file_name(tag)}`;
++		if (stat(base + ASIDE)) {
++			n++;
++			continue;
++		}
++		/* a second name of the file first: sing-box has one at any moment.
++		 * ".srs.new" is the file of a build. */
++		if (system(`ln ${shq(base + '.srs')} ${shq(base + ASIDE)} 2>/dev/null`) !== 0)
++			continue;
++		if (copy_file(nothing + '.srs', base + '.srs.off') && rename(base + '.srs.off', base + '.srs'))
++			n++;
++		else
++			unlink(base + ASIDE);
++	}
++	unlink(nothing + '.txt');
++	unlink(nothing + '.srs');
++	lock?.close();
++	return n;
++}
++
++export function adguard_resume() {
++	const lock = pause_lock();
++	for (let f in (lsdir(ADGUARD_RUN) || []))
++		if (substr(f, -length(ASIDE)) === ASIDE) {
++			rename(`${ADGUARD_RUN}/${f}`, `${ADGUARD_RUN}/${substr(f, 0, length(f) - length(ASIDE))}.srs`);
++			/* two names of one file: rename leaves both */
++			unlink(`${ADGUARD_RUN}/${f}`);
++		}
++	unlink(PAUSE);
++	lock?.close();
++};
++
++/* Pauses the filters for so many seconds, from now on; update_rulesets.uc
++ * ("resume") ends it, a reboot does too */
++export function adguard_pause(seconds) {
++	const id = `${now()}-${clock()[1]}`;
++	writefile(PAUSE, sprintf('%J\n', { id: id, until: now() + seconds }));
++	if (set_aside())
++		return id;
++	/* also those of a pause before */
++	adguard_resume();
++	return null;
++};
++
++/* After a start or a reload, and now and then: rule sets that are new in the
++ * running configuration are paused too, a pause nobody has ended is ended
++ * (true) */
++export function adguard_pause_check() {
++	const p = pause_state(), over = p && p.until <= now();
++	if (over)
++		adguard_resume();
++	else if (p)
++		set_aside();
++	return !!over;
++};
++
+ /* Lines of a list that are not comments. The number for a file is kept in
+  * the run directory while the file is the same. */
+ function adguard_lines(cfg) {
+diff --git a/root/etc/homeproxy/scripts/self_check.uc b/root/etc/homeproxy/scripts/self_check.uc
+index 3552f96b..c8ee3593 100755
+--- a/root/etc/homeproxy/scripts/self_check.uc
++++ b/root/etc/homeproxy/scripts/self_check.uc
+@@ -18,7 +18,7 @@
+ import { access, open, readfile, stat } from 'fs';
+ import { cursor } from 'uci';
+ 
+-import { adguard_status } from 'adguard';
++import { adguard_paused, adguard_status } from 'adguard';
+ import { fetch_running } from 'fetch';
+ import { RUN_DIR, shellQuote } from 'homeproxy';
+ import { dns_ask, dns_ask_past, run_all, ubus_call, wan_dns } from 'probe';
+@@ -276,6 +276,9 @@ uci.foreach('homeproxy', 'ruleset', (cfg) => {
+ 	if (cfg.enabled === '1')
+ 		push(sets, cfg);
+ });
++const paused = adguard_paused().left;
++if (running && paused)
++	found('paused', 'info', { seconds: paused });
+ if (length(sets)) {
+ 	const status = { ...set_status(sets), ...adguard_status(sets) };
+ 	let missing = [], old = [];
+diff --git a/root/etc/homeproxy/scripts/update_rulesets.uc b/root/etc/homeproxy/scripts/update_rulesets.uc
+index 272e627e..c91a258d 100755
+--- a/root/etc/homeproxy/scripts/update_rulesets.uc
++++ b/root/etc/homeproxy/scripts/update_rulesets.uc
+@@ -20,6 +20,8 @@
+  *   and { end } as lines of JSON;
+  * - "prune" (the init script, after a start): deletes the built rule sets
+  *   the running configuration does not have;
++ * - "resume <id>" (rpcd adguard_pause): waits for the end of that pause of
++ *   the AdGuard filters and ends it, unless another one has come;
+  * - "direct": writes the addresses of the rule sets that go past sing-box for
+  *   the firewall (the init script, before it loads the rules), "direct apply":
+  *   puts them into the running rules too, as every update does.
+@@ -38,6 +40,7 @@ import { cursor } from 'uci';
+ import { getTime, RUN_DIR } from 'homeproxy';
+ import {
+ 	adguard_is, adguard_build, adguard_lookup, adguard_alias_cache, adguard_alias_save, adguard_run_prune,
++	adguard_paused, adguard_pause_check, adguard_resume,
+ 	ADGUARD_CACHE, ADGUARD_MANIFEST, ALIAS_RUN
+ } from 'adguard';
+ import { fetch_all, fetch_due, fetch_prune, fetch_running, fetch_state } from 'fetch';
+@@ -56,6 +59,25 @@ function log(msg) {
+ 	}
+ }
+ 
++const RESUMED = 'the pause of the AdGuard filters is over';
++if (mode === 'resume') {
++	for (let p = adguard_paused(); p.id && p.id === only; p = adguard_paused()) {
++		if (p.left <= 1) {
++			sleep(1000);
++			if (adguard_paused().id === only) {
++				adguard_resume();
++				log(RESUMED);
++			}
++			break;
++		}
++		sleep(min(p.left - 1, 30) * 1000);
++	}
++	exit(0);
++}
++
++if (mode in [ 'prune', 'update' ] && adguard_pause_check())
++	log(RESUMED);
++
+ if (mode === 'prune') {
+ 	const m = json(readfile(ADGUARD_MANIFEST) || 'null');
+ 	if (m)
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 51a98502..24701c70 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -10,6 +10,7 @@
+ import { access, error, glob, lsdir, lstat, open, popen, readfile, stat, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+ import { isBinary } from '/etc/homeproxy/scripts/homeproxy.uc';
++import { adguard_pausable, adguard_pause, adguard_paused, adguard_resume } from '/etc/homeproxy/scripts/adguard.uc';
+ import { adguard_find, adguard_is, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
+ import { fetch_state } from '/etc/homeproxy/scripts/fetch.uc';
+ import { lan_has_ipv6, ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
+@@ -990,7 +991,8 @@ const methods = {
+ 
+ 			return {
+ 				result: true, domain: name, type: req.args?.type || 'A', steps: steps,
+-				final: decided ? null : server_label(conf.dns?.final), dnsmasq: dnsmasq
++				final: decided ? null : server_label(conf.dns?.final), dnsmasq: dnsmasq,
++				paused: adguard_paused().left
+ 			};
+ 		}
+ 	},
+@@ -1467,6 +1469,33 @@ const methods = {
+ 		}
+ 	},
+ 
++	/* "Pause" of the AdGuard filters: { minutes } begins one, 0 ends it,
++	 * without them only the state is asked for */
++	adguard_pause: {
++		args: { minutes: 0 },
++		call: function(req) {
++			const minutes = req.args?.minutes;
++			const log = (msg) => system(`echo "$(date '+%Y-%m-%d %H:%M:%S') [RULESET] ${msg}" >> ${RUN_DIR}/homeproxy.log`);
++			if (minutes != null && !(minutes >= 0 && minutes <= 1440))
++				return { result: false, error: 'illegal minutes' };
++			if (minutes > 0) {
++				const id = adguard_pause(minutes * 60);
++				if (!id)
++					return { result: false, error: 'nothing to pause' };
++				log(`the AdGuard filters are paused for ${minutes} min`);
++				/* it ends the pause, also after a restart of rpcd (procd ends
++				 * all that is in its cgroup) */
++				system(`( [ ! -e /sys/fs/cgroup/cgroup.procs ] || echo 0 > /sys/fs/cgroup/cgroup.procs; ` +
++					`exec ucode -S ${HP_DIR}/scripts/update_rulesets.uc resume ${id} ) >/dev/null 2>&1 &`);
++			} else if (minutes === 0 && adguard_paused().left) {
++				adguard_resume();
++				log('the AdGuard filters are switched on again');
++			}
++			const left = adguard_paused().left;
++			return { result: true, left: left, sets: left ? null : adguard_pausable() };
++		}
++	},
++
+ 	adguard_update: {
+ 		args: { section: 'section' },
+ 		call: function(req) {
+-- 
+2.43.0
+

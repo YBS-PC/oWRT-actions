@@ -1,0 +1,508 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 09:33:49 +0000
+Subject: [PATCH] feat(luci): self-check names rules and rule sets without
+ effect
+Requires: 074-self-check 077-dns-and-self-check-pages 080-pages-while-busy 088-adguard-pause 089-connections-page
+
+config.rule_hints (on by default): in the custom routing mode the self-check
+compares the DNS and the routing rules of the running configuration with
+those above them and names
+
+- rules that get nothing, a rule above takes all they are for;
+- names, addresses and rule sets of a rule that a rule above has already;
+- rule sets that are on and in no rule that is on;
+- rule sets with the same link.
+
+Rule sets are compared by name, not by their content. Inverted and logical
+rules, rules about the answer of a DNS server and rules above a sniff or
+resolve action are not taken as those that end the search.
+---
+ .../resources/view/homeproxy/check.js         |   8 +
+ .../resources/view/homeproxy/client.js        |   6 +
+ po/ru/homeproxy.po                            |  64 +++++
+ root/etc/homeproxy/scripts/report.uc          |   2 +-
+ root/etc/homeproxy/scripts/rule_hints.uc      | 253 ++++++++++++++++++
+ root/etc/homeproxy/scripts/self_check.uc      |  65 ++++-
+ 6 files changed, 395 insertions(+), 3 deletions(-)
+ create mode 100644 root/etc/homeproxy/scripts/rule_hints.uc
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/check.js b/htdocs/luci-static/resources/view/homeproxy/check.js
+index 0ffd172c..931c9934 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/check.js
++++ b/htdocs/luci-static/resources/view/homeproxy/check.js
+@@ -98,6 +98,13 @@ function getSelfCheck() {
+ 			bad: _('No node works: %s'),
+ 			info: _('The nodes are not checked: %s')
+ 		},
++		dns_dead: { warn: _('DNS rules that get nothing: a rule above takes all of it (the rule \u2190 the one above). Change their order or delete them:') },
++		dns_part: { info: _('Parts of DNS rules without effect: a rule above has them already (the rule \u2190 the one above: what):') },
++		route_dead: { warn: _('Routing rules that get nothing: a rule above takes all of it (the rule \u2190 the one above). Change their order or delete them:') },
++		route_part: { info: _('Parts of routing rules without effect: a rule above has them already (the rule \u2190 the one above: what):') },
++		sets_unused: { info: _('Rule sets that are on but in no rule that is on, they only take memory and are downloaded: %d (%s)') },
++		sets_twice: { info: _('Rule sets with the same link:') },
++		hints: { ok: _('No rules or rule sets without effect found.') },
+ 		paused: { info: _('The AdGuard filters are paused, time left: %s') },
+ 		sets: { ok: _('Rule sets, all in place: %d') },
+ 		sets_missing: { bad: _('Rule sets that are not used, there is no good file: %s') },
+@@ -121,6 +128,7 @@ function getSelfCheck() {
+ 		[ _('Network'), [ 'wan', 'rules', 'interfaces', 'ipv6' ] ],
+ 		[ _('DNS'), [ 'dns_router', 'dns_client', 'dns_wan', 'dns_servers' ] ],
+ 		[ _('Nodes'), [ 'direct', 'nodes' ] ],
++		[ _('Rules'), [ 'dns_dead', 'route_dead', 'dns_part', 'route_part', 'sets_unused', 'sets_twice', 'hints' ] ],
+ 		[ _('Rule sets'), [ 'paused', 'sets', 'sets_missing', 'sets_download' ] ],
+ 		[ _('Router'), [ 'clock', 'memory', 'flash', 'conntrack' ] ]
+ 	];
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 88a8e3eb..4b42c906 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -625,6 +625,12 @@ return view.extend({
+ 		o = s.taboption('routing', form.Flag, 'connections', _('Page "Connections"'),
+ 			_('The connections that go through sing-box now: the client, where to, the node, the rule, the speed, and a button to close one. sing-box counts them through its Clash API (on 127.0.0.1 when it is not set).'));
+ 
++		o = s.taboption('routing', form.Flag, 'rule_hints', _('Look for rules without effect'),
++			_('The self-check also names DNS and routing rules that get nothing because a rule above them takes it all, parts of rules that are in a rule above already, and rule sets no rule uses. Rule sets are compared by name, not by what is in them. Nothing is changed.'));
++		o.default = o.enabled;
++		o.rmempty = false;
++		o.depends('routing_mode', 'custom');
++
+ 		/* Custom routing settings start */
+ 		/* Routing settings start */
+ 		o = s.taboption('routing', form.SectionValue, '_routing', form.NamedSection, 'routing', 'homeproxy');
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index e043b79d..61266c27 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -5641,3 +5641,67 @@ msgid ""
+ msgstr ""
+ "Только кеш dnsmasq: свой кеш sing-box очищает, когда включены журнал DNS, "
+ "история переключений узлов, страница «Соединения» или Clash API."
++
++#: htdocs/luci-static/resources/view/homeproxy/check.js
++msgid ""
++"DNS rules that get nothing: a rule above takes all of it (the rule ← the one "
++"above). Change their order or delete them:"
++msgstr ""
++"DNS-правила, до которых ничего не доходит: всё забирает правило выше "
++"(правило ← то, что выше). Поменяйте порядок или удалите их:"
++
++#: htdocs/luci-static/resources/view/homeproxy/check.js
++msgid ""
++"Parts of DNS rules without effect: a rule above has them already (the rule ← "
++"the one above: what):"
++msgstr ""
++"Части DNS-правил, которые не действуют: они уже есть в правиле выше (правило "
++"← то, что выше: что именно):"
++
++#: htdocs/luci-static/resources/view/homeproxy/check.js
++msgid ""
++"Routing rules that get nothing: a rule above takes all of it (the rule ← the "
++"one above). Change their order or delete them:"
++msgstr ""
++"Правила маршрутизации, до которых ничего не доходит: всё забирает правило "
++"выше (правило ← то, что выше). Поменяйте порядок или удалите их:"
++
++#: htdocs/luci-static/resources/view/homeproxy/check.js
++msgid ""
++"Parts of routing rules without effect: a rule above has them already (the "
++"rule ← the one above: what):"
++msgstr ""
++"Части правил маршрутизации, которые не действуют: они уже есть в правиле "
++"выше (правило ← то, что выше: что именно):"
++
++#: htdocs/luci-static/resources/view/homeproxy/check.js
++msgid ""
++"Rule sets that are on but in no rule that is on, they only take memory and "
++"are downloaded: %d (%s)"
++msgstr ""
++"Включённые наборы, которых нет ни в одном включённом правиле, они только "
++"занимают память и скачиваются: %d (%s)"
++
++#: htdocs/luci-static/resources/view/homeproxy/check.js
++msgid "Rule sets with the same link:"
++msgstr "Наборы с одной и той же ссылкой:"
++
++#: htdocs/luci-static/resources/view/homeproxy/check.js
++msgid "No rules or rule sets without effect found."
++msgstr "Правил и наборов, которые не действуют, не найдено."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "Look for rules without effect"
++msgstr "Искать правила, которые не действуют"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"The self-check also names DNS and routing rules that get nothing because a "
++"rule above them takes it all, parts of rules that are in a rule above "
++"already, and rule sets no rule uses. Rule sets are compared by name, not by "
++"what is in them. Nothing is changed."
++msgstr ""
++"Самопроверка ещё назовёт DNS-правила и правила маршрутизации, до которых "
++"ничего не доходит, потому что всё забирает правило выше, части правил, "
++"которые уже есть в правиле выше, и наборы, которых нет ни в одном правиле. "
++"Наборы сравниваются по названию, а не по содержимому. Ничего не меняется."
+diff --git a/root/etc/homeproxy/scripts/report.uc b/root/etc/homeproxy/scripts/report.uc
+index 1b382b71..e8ad4aef 100644
+--- a/root/etc/homeproxy/scripts/report.uc
++++ b/root/etc/homeproxy/scripts/report.uc
+@@ -23,7 +23,7 @@ const SAID = [ 'Name: value', 'name address', 'name RCODE', 'Disable DNS cache',
+ const SHOWN = ` enabled type mode action invert network protocol ip_version ip_is_private source_ip_is_private
+ 	query_type format log_level update_interval bind_interface udp_timeout tcpip_stack endpoint_independent_nat
+ 	routing_mode proxy_mode ipv6_support routing_port bypass_cn_traffic listen_interfaces lan_proxy_mode
+-	restart_guard skip_broken reload_in_place auto_rollback auto_rollback_time node_history connections
++	restart_guard skip_broken reload_in_place auto_rollback auto_rollback_time node_history connections rule_hints
+ 	snapshots snapshots_keep
+ 	main_urltest_interval main_urltest_tolerance main_udp_urltest_interval main_udp_urltest_tolerance
+ 	main_fallback_blacklist_timeout fallback_blacklist_timeout urltest_interval urltest_tolerance
+diff --git a/root/etc/homeproxy/scripts/rule_hints.uc b/root/etc/homeproxy/scripts/rule_hints.uc
+new file mode 100644
+index 00000000..5019ed95
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/rule_hints.uc
+@@ -0,0 +1,253 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Rules and rule sets without effect, for the self-check (self_check.uc).
++ * The rules of the running configuration are compared with those above them:
++ * what a rule above takes for sure never gets to the rule. Rule sets are
++ * compared by name, not by what is in them, except for one thing: a DNS rule
++ * with a set of addresses is about the answer, and the server of the next rule
++ * may give another one. In doubt nothing is said.
++ */
++
++'use strict';
++
++const NAMES = [ 'domain', 'domain_suffix', 'domain_keyword', 'domain_regex' ];
++/* For sing-box one match in a group is enough, all the groups have to match.
++ * The other conditions are groups of their own. */
++const GROUPS = {
++	target: [ ...NAMES, 'ip_cidr', 'ip_is_private' ],
++	port: [ 'port', 'port_range' ],
++	source: [ 'source_ip_cidr', 'source_ip_is_private' ],
++	source_port: [ 'source_port', 'source_port_range' ]
++};
++const SINGLE = [ 'inbound', 'ip_version', 'network', 'protocol', 'client', 'query_type', 'process_name', 'process_path',
++	'process_path_regex', 'user' ];
++/* What a DNS rule asks about the answer: sing-box goes on to the next rule
++ * when the answer is another one */
++const ANSWER = [ 'ip_cidr', 'ip_is_private', 'rule_set_ip_cidr_accept_empty', 'match_response' ];
++/* No conditions */
++const ACTION = [ 'type', 'action', 'outbound', 'server', 'strategy', 'disable_cache', 'rewrite_ttl', 'client_subnet',
++	'timeout', 'tag', 'method', 'no_drop', 'rcode', 'answer', 'ns', 'extra', 'invert', 'rule_set',
++	'rule_set_ip_cidr_match_source', 'override_address', 'override_port', 'udp_disable_domain_unmapping', 'udp_connect',
++	'udp_timeout', 'tls_fragment', 'tls_fragment_fallback_delay', 'tls_record_fragment' ];
++/* After these no rule below gets the connection or the query */
++const LAST = [ 'route', 'reject', 'predefined', 'hijack-dns' ];
++
++const as_list = (v) => (type(v) === 'array') ? v : (v == null) ? [] : [ v ];
++
++/* The conditions of a rule: { group: { field: [ values ] } }, rule sets as a
++ * field of theirs. null: with something this does not know */
++function conditions(rule, dns) {
++	let res = {}, known = {};
++	const add = (group, field) => {
++		known[field] = true;
++		const values = as_list(rule[field]);
++		if (length(values)) {
++			res[group] ??= {};
++			res[group][field] = values;
++		}
++	};
++	for (let group, fields in GROUPS)
++		for (let f in fields)
++			if (!dns || !(f in ANSWER))
++				add(group, f);
++	for (let f in SINGLE)
++		add(f, f);
++	add(rule.rule_set_ip_cidr_match_source ? 'source' : 'target', 'rule_set');
++	for (let f in keys(rule))
++		if (!known[f] && !(f in ACTION))
++			return null;
++	return res;
++}
++
++function net_of(cidr) {
++	const m = match(cidr, /^([0-9a-fA-F:.]+)(\/([0-9]+))?$/), ip = m ? iptoarr(m[1]) : null;
++	return ip ? { ip: ip, bits: (m[3] != null) ? int(m[3]) : length(ip) * 8 } : null;
++}
++
++function net_in(a, b) {
++	if (!a || !b || length(a.ip) !== length(b.ip) || a.bits < b.bits)
++		return false;
++	for (let i = 0, bits = b.bits; bits > 0; i++, bits -= 8) {
++		const mask = (bits >= 8) ? 255 : ((255 << (8 - bits)) & 255);
++		if ((a.ip[i] & mask) !== (b.ip[i] & mask))
++			return false;
++	}
++	return true;
++}
++
++function range_of(v) {
++	const m = match(`${v}`, /^([0-9]*):([0-9]*)$/);
++	return m ? [ int(m[1] || 0), int(m[2] || 65535) ] : [ int(v), int(v) ];
++}
++
++/* A question to the conditions of a group above: is a value of the group
++ * below in them for sure? Long lists of subnets are not compared to the end:
++ * the self-check waits for it. */
++let budget = 200000;
++function taker(above) {
++	let same = {}, nets = {};
++	for (let f in [ 'ip_cidr', 'source_ip_cidr' ])
++		nets[f] = map(above[f] || [], net_of);
++	for (let f, values in above) {
++		same[f] = {};
++		for (let v in values)
++			same[f][`${v}`] = true;
++	}
++	/* example.com has its subdomains too, .example.com only them */
++	const suffix = same.domain_suffix, words = above.domain_keyword;
++	const suffixes = (name) => {
++		for (let at = suffix ? 0 : -1; at >= 0; ) {
++			const rest = substr(name, at);
++			if (suffix[rest] || (at && suffix['.' + rest]))
++				return true;
++			const dot = index(rest, '.');
++			at = (dot < 0) ? -1 : at + dot + 1;
++		}
++		return false;
++	};
++	const keyword = (v) => words ? length(filter(words, (k) => index(v, k) >= 0)) > 0 : false;
++	const in_nets = (field, v) => {
++		budget -= length(nets[field]);
++		const net = (budget > 0) ? net_of(v) : null;
++		return net && length(filter(nets[field], (n) => net_in(net, n))) > 0;
++	};
++	const ports = (one, range, v) => {
++		const r = range_of(v);
++		return (r[0] === r[1] && same[one]?.[`${r[0]}`]) || length(filter(above[range] || [], (x) => {
++			const o = range_of(x);
++			return o[0] <= r[0] && o[1] >= r[1];
++		})) > 0;
++	};
++	return (field, v) => {
++		if (same[field]?.[`${v}`])
++			return true;
++		switch (field) {
++		case 'domain':
++			return suffixes(v) || keyword(v);
++		case 'domain_suffix':
++			return suffixes(ltrim(v, '.')) && (substr(v, 0, 1) === '.' || !suffix['.' + v]) || keyword(v);
++		case 'domain_keyword':
++			return keyword(v);
++		case 'ip_cidr':
++		case 'source_ip_cidr':
++			return in_nets(field, v);
++		case 'port':
++		case 'port_range':
++			return !!ports('port', 'port_range', v);
++		case 'source_port':
++		case 'source_port_range':
++			return !!ports('source_port', 'source_port_range', v);
++		}
++		return false;
++	};
++}
++
++/* How many values of a group below are not taken, and those that are.
++ * by_answer(tag): has the rule set addresses? */
++function rest_of(below, taken, by_answer) {
++	let rest = 0, gone = [];
++	for (let f, values in below)
++		for (let v in values)
++			(taken(f, v) && !(f === 'rule_set' && by_answer?.(v))) ? push(gone, [ f, v ]) : rest++;
++	return { rest: rest, gone: gone };
++}
++
++function map_of(dict, fn) {
++	let res = {};
++	for (let k, v in dict)
++		res[k] = fn(v);
++	return res;
++}
++
++/* list: the rules, sections: the section each of them comes from (null: one
++ * of homeproxy). Returns { dead: [ { rule, by } ], part: [ { rule, by,
++ * what: [ [ field, value ] ] } ] } with the names of sections. */
++function compare(list, sections, dns, by_answer) {
++	let above = [], res = { dead: [], part: [] }, seen = {};
++	for (let i, rule in list) {
++		const sec = sections[i];
++		if (!sec) {
++			/* names and protocols are known only from here on */
++			if (rule.action in [ 'sniff', 'resolve' ])
++				above = [];
++			continue;
++		}
++		/* With backup servers a DNS rule is several ones. Its conditions are
++		 * in the first, and in the last, which ends the search. */
++		const cond = (rule.type === 'logical' || rule.match_response != null) ? null : conditions(rule, dns);
++		if (cond && !rule.invert && !seen[sec]) {
++			seen[sec] = true;
++			let part = [], dead = null;
++			for (let a in above) {
++				if (a.section === sec || dead)
++					continue;
++				let others = true, target = null;
++				for (let group, taken in a.takers) {
++					if (!cond[group]) {
++						others = false;
++						break;
++					}
++					const left = rest_of(cond[group], taken, by_answer);
++					if (group === 'target')
++						target = left;
++					else if (left.rest) {
++						others = false;
++						break;
++					}
++				}
++				if (!others)
++					continue;
++				if (!target?.rest)
++					dead = { rule: sec, by: a.section };
++				else if (length(target.gone))
++					push(part, { rule: sec, by: a.section, what: target.gone });
++			}
++			dead ? push(res.dead, dead) : push(res.part, ...part);
++		}
++		if (cond && !rule.invert && (rule.action || 'route') in LAST && length(cond) &&
++		    !(dns && length(filter(ANSWER, (f) => rule[f] != null))))
++			push(above, { section: sec, takers: map_of(cond, taker) });
++		if (rule.action === 'resolve')
++			above = [];
++	}
++	return res;
++}
++
++export function rules_without_effect(conf, dns_map, route_map, has_addresses) {
++	let known = {};
++	return {
++		dns: compare(conf?.dns?.rules || [], map(dns_map || [], (r) => r?.by_answer ? null : r?.section), true,
++			(tag) => (known[tag] ??= !!has_addresses(tag))),
++		route: compare(conf?.route?.rules || [], route_map || [], false)
++	};
++};
++
++/* Rule sets that are on: { unused: [ sections no rule that is on has ],
++ * twice: [ [ section, section ] with the same link ] } */
++export function sets_without_effect(uci) {
++	let used = {}, unused = [], links = {}, twice = [];
++	const use = (list) => {
++		for (let s in as_list(list))
++			used[s] = true;
++	};
++	for (let kind in [ 'routing_rule', 'dns_rule' ])
++		uci.foreach('homeproxy', kind, (cfg) => {
++			if (cfg.enabled === '1')
++				use(cfg.rule_set);
++		});
++	use(uci.get('homeproxy', 'control', 'wan_direct_rule_sets'));
++	uci.foreach('homeproxy', 'ruleset', (cfg) => {
++		if (cfg.enabled !== '1')
++			return;
++		const name = cfg['.name'];
++		if (!used[name])
++			push(unused, name);
++		for (let url in as_list(cfg.url)) {
++			if (links[url] && links[url] !== name)
++				push(twice, [ name, links[url] ]);
++			links[url] ??= name;
++		}
++	});
++	return { unused: unused, twice: twice };
++};
+diff --git a/root/etc/homeproxy/scripts/self_check.uc b/root/etc/homeproxy/scripts/self_check.uc
+index c8ee3593..41287eab 100755
+--- a/root/etc/homeproxy/scripts/self_check.uc
++++ b/root/etc/homeproxy/scripts/self_check.uc
+@@ -15,14 +15,15 @@
+ 
+ 'use strict';
+ 
+-import { access, open, readfile, stat } from 'fs';
++import { access, open, readfile, stat, unlink } from 'fs';
+ import { cursor } from 'uci';
+ 
+-import { adguard_paused, adguard_status } from 'adguard';
++import { ADGUARD_RUN, adguard_paused, adguard_status } from 'adguard';
+ import { fetch_running } from 'fetch';
+ import { RUN_DIR, shellQuote } from 'homeproxy';
+ import { dns_ask, dns_ask_past, run_all, ubus_call, wan_dns } from 'probe';
+ import { masker } from 'report';
++import { rules_without_effect, sets_without_effect } from 'rule_hints';
+ import { lan_has_ipv6, set_status } from 'ruleset';
+ 
+ const URL = 'https://www.gstatic.com/generate_204', URL_DATE = 'http://www.gstatic.com/generate_204';
+@@ -269,6 +270,66 @@ else if (running) {
+ 		found('nodes', length(good) ? 'warn' : 'bad', silent);
+ }
+ 
++/* === the rules === */
++
++/* config.rule_hints: rules and rule sets without effect. A line of them is
++ * "rule <- the one that takes its part", the page has the words around it. */
++if (running && mode === 'custom' && get('config', 'rule_hints') !== '0') {
++	const line = (a, b, more) => ({
++		name: `"${a.name}" \u2190 "${b.name}"${more ? ': ' + more.name : ''}`,
++		masked: `"${a.masked}" <- "${b.masked}"${more ? ': ' + more.masked : ''}`
++	});
++	const set_of = (tag) => {
++		const names = map(split(match(tag, /^cfg-(.+)-rule$/)?.[1] || tag, '+'), (s) => section(replace(s, /-(names|clients)$/, '')));
++		return { name: join(' + ', map(names, (n) => n.name)), masked: join(' + ', map(names, (n) => n.masked)) };
++	};
++	const what = (entries) => {
++		const SHOW = 8, list = map(slice(entries, 0, SHOW), (e) => (e[0] === 'rule_set') ? set_of(e[1]) :
++			{ name: `${e[1]}`, masked: `<${e[0]}>` });
++		const more = (length(entries) > SHOW) ? ` (+${length(entries) - SHOW})` : '';
++		return { name: join(', ', map(list, (e) => e.name)) + more, masked: join(', ', map(list, (e) => e.masked)) + more };
++	};
++	/* only of the sets two DNS rules have; not known counts as yes. The lists
++	 * in the AdGuard format have names only. */
++	const has_addresses = (tag) => {
++		const set = filter(conf.route?.rule_set || [], (s) => s.tag === tag)[0], KEY = '"ip_cidr"';
++		if (set?.type === 'inline')
++			return index(sprintf('%J', set.rules), KEY) >= 0;
++		if (set?.type !== 'local' || !stat(set.path))
++			return true;
++		if (index(set.path, ADGUARD_RUN + '/') === 0)
++			return false;
++		const plain = (set.format === 'source') ? set.path : RUN_DIR + '/self-check-set.json';
++		const bad = (plain !== set.path &&
++			system(`/usr/bin/sing-box rule-set decompile --output ${shellQuote(plain)} ${shellQuote(set.path)} >/dev/null 2>&1`) !== 0);
++		const res = bad || system(`grep -q '${KEY}' ${shellQuote(plain)}`) !== 1;
++		if (plain !== set.path)
++			unlink(plain);
++		return res;
++	};
++	const hints = rules_without_effect(conf, read_json(RUN_DIR + '/dns-rules.json')?.rules,
++		read_json(RUN_DIR + '/route-rules.json')?.rules, has_addresses);
++	const idle = sets_without_effect(uci);
++	let quiet = true;
++	const say = (id, status, list, ...args) => {
++		if (length(list)) {
++			quiet = false;
++			found(id, status, ...args, { lines: list });
++		}
++	};
++	for (let kind in [ 'dns', 'route' ]) {
++		say(`${kind}_dead`, 'warn', map(hints[kind].dead, (h) => line(section(h.rule), section(h.by))));
++		say(`${kind}_part`, 'info', map(hints[kind].part, (h) => line(section(h.rule), section(h.by), what(h.what))));
++	}
++	if (length(idle.unused)) {
++		quiet = false;
++		found('sets_unused', 'info', length(idle.unused), map(idle.unused, section));
++	}
++	say('sets_twice', 'info', map(idle.twice, (p) => line(section(p[0]), section(p[1]))));
++	if (quiet)
++		found('hints', 'ok');
++}
++
+ /* === the rule sets === */
+ 
+ let sets = [];
+-- 
+2.43.0
+

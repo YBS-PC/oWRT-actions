@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 09:19:23 +0000
+Subject: [PATCH] fix(firewall): incoming connections stay out of sing-box
+
+UDP that somebody outside begins, with a port forward to a device of LAN or
+with a server on the router, did not work while homeproxy ran: TPROXY looks
+at every packet, so the answer of the device went to sing-box, which knows
+nothing of the connection and sent it on from another address. TCP is
+redirected by its first packet only and was not affected, but in the TUN
+mode it was the same. The answers of a connection (ct direction reply) are
+now left alone; what LAN and the router begin goes to sing-box as before.
+
+With a public address on WAN and no interfaces chosen in the settings the
+first packet was taken too, as one to some address of the internet: the
+address of the router itself is now local whatever it is, for LAN as well.
+
+With TPROXY sing-box answers from the address of the other side. When such
+a packet was the first one conntrack saw (another peer writes to the open
+port, or the entry has expired in a silence), the entry was the wrong way
+round, and what the client sent afterwards would now count as an answer and
+pass sing-box by. UDP with a foreign source address is therefore not
+tracked on its way out, except to zones with output REJECT: there the
+firewall lets only answers out, so such an entry cannot come into being.
+---
+ root/etc/homeproxy/scripts/firewall_post.ut | 56 ++++++++++++++++++++-
+ 1 file changed, 54 insertions(+), 2 deletions(-)
+
+diff --git a/root/etc/homeproxy/scripts/firewall_post.ut b/root/etc/homeproxy/scripts/firewall_post.ut
+index 4ca97277..986fb69c 100755
+--- a/root/etc/homeproxy/scripts/firewall_post.ut
++++ b/root/etc/homeproxy/scripts/firewall_post.ut
+@@ -1,9 +1,9 @@
+ #!/usr/bin/utpl -S
+ 
+ {%-
+-import { readfile } from 'fs';
++import { popen, readfile } from 'fs';
+ import { cursor } from 'uci';
+-import { isEmpty } from '/etc/homeproxy/scripts/homeproxy.uc';
++import { isEmpty, shellQuote } from '/etc/homeproxy/scripts/homeproxy.uc';
+ 
+ const fw4 = require('fw4');
+ 
+@@ -120,6 +120,25 @@ const dns_redirect = uci.get(cfgname, 'infra', 'dns_redirect') || '1';
+ const dns_hijacked = uci.get('dhcp', '@dnsmasq[0]', 'dns_redirect') || '0',
+       dns_port = (split(readfile('/var/run/homeproxy/lan-dns') || '', '\n')[0] === '53') ? '53' :
+ 	(uci.get('dhcp', '@dnsmasq[0]', 'port') || '53');
++
++/* Devices of zones where the router may only answer (output REJECT): there
++ * what sing-box sends has to belong to a known connection (raw_output).
++ * null: such a zone has other addresses or devices than those known here. */
++let answers_only = [];
++if (tproxy_port) {
++	uci.load('firewall');
++	uci.foreach('firewall', 'zone', (z) => {
++		if (!answers_only || uc(z.output || uci.get('firewall', '@defaults[0]', 'output') || '') === 'ACCEPT')
++			return;
++		const p = popen(`fw4 -q zone ${shellQuote(z.name || '')}`),
++		      devs = filter(split(p?.read('all') || '', '\n'), (dev) => length(dev));
++		p?.close();
++		if (!isEmpty(z.subnet) || !length(devs) || length(filter(devs, (dev) => !match(dev, /^[A-Za-z0-9_.:@*-]+$/))))
++			answers_only = null;
++		else
++			push(answers_only, ...map(devs, (dev) => `"${dev}"`));
++	});
++}
+ /* UCI config end */
+ -%}
+ 
+@@ -341,6 +360,8 @@ chain homeproxy_redirect {
+ 	{% if (ipv6_support === '1'): %}
+ 	ip6 daddr @homeproxy_local_addr_v6 counter return
+ 	{% endif %}
++	{# an address of the router itself, also the public one of WAN #}
++	fib daddr type local counter return
+ 
+ 	{% if (routing_mode !== 'custom'): %}
+ 	{% if (!isEmpty(control_info.lan_global_proxy_ipv4_ips)): %}
+@@ -400,6 +421,19 @@ chain homeproxy_output_redir {
+ 
+ {# UDP tproxy #}
+ {% if (match(proxy_mode, /tproxy/) && (outbound_udp_node !== 'nil' || routing_mode === 'custom')): %}
++{# sing-box answers from the address of the other side. When such a packet is
++    the first one conntrack sees (another peer writes, or the entry has expired
++    in a silence), the connection would count as begun outside, and what the
++    client sends as its answers: these packets make no entry. #}
++{% if (answers_only): %}
++chain raw_output {
++	{% if (length(answers_only)): %}
++	oifname {{ array_to_nftarr(answers_only) }} counter return
++	{% endif %}
++	meta l4proto udp fib saddr type != local counter notrack
++}
++{% endif %}
++
+ chain homeproxy_mangle_tproxy {
+ 	meta l4proto udp meta mark set {{ tproxy_mark }} tproxy ip to 127.0.0.1:{{ tproxy_port }} counter accept
+ 	{% if (ipv6_support === '1'): %}
+@@ -427,6 +461,9 @@ chain homeproxy_mangle_lanac {
+ 	{% endif %}
+ 	meta iifname != lo udp dport 53 counter return
+ 	meta mark {{ self_mark }} counter return
++	{# the answers of connections from outside (a port forward, a server on the
++	    router): sing-box has not seen their first packet #}
++	ct direction reply counter return
+ 
+ 	{% if (control_info.lan_proxy_mode === 'listed_only'): %}
+ 	{% if (!isEmpty(control_info.lan_proxy_ipv4_ips)): %}
+@@ -465,6 +502,7 @@ chain homeproxy_mangle_prerouting {
+ 	{% if (ipv6_support === '1'): %}
+ 	ip6 daddr @homeproxy_local_addr_v6 counter return
+ 	{% endif %}
++	fib daddr type local counter return
+ 
+ 	{% if (routing_mode !== 'custom'): %}
+ 	{% if (!isEmpty(control_info.lan_global_proxy_ipv4_ips)): %}
+@@ -522,6 +560,9 @@ chain homeproxy_mangle_prerouting {
+ 
+ chain homeproxy_mangle_output {
+ 	meta mark {{ self_mark }} counter return
++	{# the answers of sing-box to a client, also one with a public address #}
++	fib saddr type != local counter return
++	ct direction reply counter return
+ 
+ 	ip daddr @homeproxy_wan_proxy_addr_v4 counter goto homeproxy_mangle_mark
+ 	{% if (ipv6_support === '1'): %}
+@@ -532,6 +573,7 @@ chain homeproxy_mangle_output {
+ 	{% if (ipv6_support === '1'): %}
+ 	ip6 daddr @homeproxy_local_addr_v6 counter return
+ 	{% endif %}
++	fib daddr type local counter return
+ 
+ 	ip daddr @homeproxy_wan_direct_addr_v4 counter return
+ 	{% if (ipv6_support === '1'): %}
+@@ -572,6 +614,12 @@ chain mangle_output {
+ 
+ {# TUN #}
+ {% if (match(proxy_mode, /tun/)): %}
++{# The same as above for connections of the router itself. For LAN no such
++    entry is made: the firewall forwards only answers from the TUN device. #}
++chain raw_prerouting {
++	iifname {{ tun_name }} meta l4proto udp fib daddr type local counter notrack
++}
++
+ chain homeproxy_mangle_lanac {
+ 	iifname {{ tun_name }} counter return
+ 	udp dport 53 counter return
+@@ -620,6 +668,9 @@ chain homeproxy_mangle_tun_mark {
+ 
+ chain homeproxy_mangle_tun {
+ 	iifname {{ tun_name }} counter return
++	{# the answers of connections from outside (a port forward, a server on the
++	    router): sing-box has not seen their first packet #}
++	ct direction reply counter return
+ 
+ 	ip daddr @homeproxy_wan_proxy_addr_v4 counter goto homeproxy_mangle_tun_mark
+ 	{% if (ipv6_support === '1'): %}
+@@ -630,6 +681,7 @@ chain homeproxy_mangle_tun {
+ 	{% if (ipv6_support === '1'): %}
+ 	ip6 daddr @homeproxy_local_addr_v6 counter return
+ 	{% endif %}
++	fib daddr type local counter return
+ 
+ 	{% if (routing_mode !== 'custom'): %}
+ 	{% if (!isEmpty(control_info.lan_global_proxy_ipv4_ips)): %}
+-- 
+2.43.0
+
