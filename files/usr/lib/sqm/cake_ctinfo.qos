@@ -17,6 +17,26 @@ INGRESS_CAKE_OPTS="${INGRESS_CAKE_OPTS} diffserv4 dual-dsthost ingress"
 EGRESS_CAKE_OPTS="${EGRESS_CAKE_OPTS} diffserv4 dual-srchost"
 ALL_MODULES="${ALL_MODULES} act_ctinfo"
 
+# Flow offload fw4 перехватывает пакеты соединения на порту, до интерфейса
+# PPPoE и до правил nftables: на PPPoE загрузка идёт мимо SQM без ограничения
+# скорости, а DSCP на отдаче не ставится — все соединения в одном уровне.
+offload_check() {
+    [ "$(uci -q get firewall.@defaults[0].flow_offloading)" = "1" ] || return 0
+    # тип 512 — PPP (ARPHRD_PPP)
+    if [ "$(cat /sys/class/net/$IFACE/type 2>/dev/null)" = "512" ]; then
+        sqm_error "Включён flow offload (Firewall): загрузка $IFACE идёт мимо SQM, приоритеты не действуют. Выключите offload или SQM"
+    else
+        sqm_error "Включён flow offload (Firewall): приоритеты на отдаче $IFACE не действуют"
+    fi
+}
+
+# Вызывается до egress и ingress; в остальном — как в piece_of_cake.qos
+sqm_prepare_script() {
+    offload_check
+    do_modules
+    verify_qdisc $QDISC "cake" || return 1
+}
+
 ingress() {
     local qdisc
     sqm_debug "ingress"
@@ -79,7 +99,9 @@ sqm_stop() {
         ctinfo_filter_del
         SILENT=1 $TC qdisc del dev $IFACE handle ffff: ingress
     fi
-    $TC qdisc del dev $IFACE root
+    # После переподключения PPPoE интерфейс новый, очереди на нём ещё нет:
+    # ошибка удаления ожидаема и в журнал не пишется
+    SILENT=1 $TC qdisc del dev $IFACE root
 
     sqm_cleanup
 }
