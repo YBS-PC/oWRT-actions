@@ -1501,6 +1501,33 @@ if [ -f /etc/config/bandix_plus ] && [ "$(uci -q get bandix_plus.general.iface)"
     fi
 fi
 
+# PPPoE: быстрее переподключаться после обрыва. По умолчанию pppd ждёт ответа
+# провайдера на завершение сессии 6 с (два запроса по 3 с), а потом ищет его
+# с паузами 5, 10 и 20 с. Здесь — один запрос (3 с) и паузы 2, 4 и 8 с.
+# Признак обрыва (keepalive, 5 с без ответа) не меняется, поэтому рабочая
+# сессия рвётся не чаще. Настройки ставятся только парой (первая без второй
+# лишь сдвигает попытки): если одна из них уже задана или pppd_options —
+# список uci, интерфейс не трогается. Так же возвращается прежнее поведение:
+# lcp-max-terminate 2 в pppd_options и padi_timeout='5'.
+_ppp_set=""
+for _net in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)\.proto='pppoe'\$/\1/p"); do
+    [ -z "$(uci -q get "network.$_net.padi_timeout")" ] || continue
+    case "$(uci -q show "network.$_net.pppd_options")" in
+        *lcp-max-terminate*|*"' '"*) continue ;;
+    esac
+    _opts=$(uci -q get "network.$_net.pppd_options")
+    uci set "network.$_net.pppd_options=${_opts:+$_opts }lcp-max-terminate 1"
+    uci set "network.$_net.padi_timeout=2"
+    _ppp_set="$_ppp_set $_net"
+done
+if [ -n "$_ppp_set" ]; then
+    if uci commit network; then
+        log_ok "PPPoE: быстрое переподключение после обрыва —$_ppp_set"
+    else
+        log_err "PPPoE: не удалось записать настройки переподключения"
+    fi
+fi
+
 # SQM: diffserv4 и приоритеты на загрузке — скрипт cake_ctinfo.qos.
 # Он лежит в прошивке (/usr/lib/sqm), в пакет sqm-scripts не входит, поэтому
 # run.sh больше не патчится и apk upgrade sqm-scripts ничего не ломает.
