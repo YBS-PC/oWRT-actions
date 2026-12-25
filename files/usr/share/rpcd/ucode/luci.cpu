@@ -1,0 +1,59 @@
+#!/usr/bin/env ucode
+
+// Загрузка и температура процессора для блока «Процессор» на странице
+// «Статус» → «Обзор» (view/status/include/15_cpu.js). См. files/README.md.
+
+'use strict';
+
+import { lsdir, open, readfile } from 'fs';
+
+const THERMAL = '/sys/class/thermal';
+
+// Время всех ядер с загрузки роутера, в тиках: общее и без работы (простой и
+// ожидание диска). Загрузку по разнице двух ответов считает страница.
+function cpu_time() {
+	const fd = open('/proc/stat', 'r');
+	const line = fd ? fd.read('line') : null;
+	fd?.close();
+
+	// cpu user nice system idle iowait irq softirq steal (guest уже в user)
+	const t = map(slice(split(trim(line ?? ''), /[ \t]+/), 1, 9), (v) => +v);
+	if (length(t) < 5)
+		return {};
+
+	let total = 0;
+	for (let v in t)
+		total += v;
+
+	return { total, idle: t[3] + t[4] };
+}
+
+// Самый горячий датчик процессора, °C. Имена зон зависят от платформы:
+// package-thermal и bigcore0-thermal (RK3588), ap-cpu0-thermal (Armada),
+// cpu-thermal. Если таких нет — самый горячий из всех датчиков.
+function cpu_temp() {
+	let cpu, any;
+
+	for (let zone in lsdir(THERMAL, /^thermal_zone/)) {
+		const type = trim(readfile(`${THERMAL}/${zone}/type`) ?? '');
+		const temp = +trim(readfile(`${THERMAL}/${zone}/temp`) ?? '') / 1000.0;
+
+		// Датчик выключен или показывает заведомую ерунду
+		if (!(temp > 0 && temp < 200))
+			continue;
+
+		any = max(any ?? temp, temp);
+		if (match(type, /cpu|core|cluster|package|pkg|soc/))
+			cpu = max(cpu ?? temp, temp);
+	}
+
+	return cpu ?? any;
+}
+
+return {
+	'luci.cpu': {
+		status: {
+			call: () => ({ ...cpu_time(), temp: cpu_temp() })
+		}
+	}
+};
