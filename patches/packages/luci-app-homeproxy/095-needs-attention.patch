@@ -1,0 +1,887 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 22:00:00 +0000
+Subject: [PATCH] feat(luci): "Needs attention" on the page "Service Status"
+
+What is wrong was spread over the logs, the client settings and the
+self-check. "Service Status" is the last tab now and begins with the block
+"Needs attention": only errors and warnings, in the words of the
+self-check, looked for again each 30 s while the page is open:
+
+- sing-box does not run, new settings refused or taken back, entries
+  switched off;
+- URLTest groups without a node that works, Fallback groups on a backup node
+  (with the history of node switches on; it asks sing-box to test a URLTest
+  group again before it counts as such, and at most each 30 s after that);
+- many failed connections through one outbound and many DNS queries without
+  an answer in the last hour (at least 10, for 3 different addresses or
+  names): a single site or device is no fault of the way;
+- WAN, the firewall rules, DNS of the router, rule sets without a file or
+  not downloaded, memory, flash, the table of connections.
+
+It is the self-check with the argument "problems" (rpcd problems): no node
+and no DNS server of the settings is tested, only DNS of the router is
+asked; its names are left out of the DNS journal. The four new findings are in the full self-check too. The texts of
+the findings moved from check.js to homeproxy/findings.js, both pages use
+them.
+---
+ htdocs/luci-static/resources/homeproxy/findings.js | 159 +++++++++++++++++++++
+ .../luci-static/resources/view/homeproxy/check.js  | 133 +----------------
+ .../luci-static/resources/view/homeproxy/status.js |  48 +++++++
+ po/ru/homeproxy.po                                 |  48 +++++++
+ root/etc/homeproxy/scripts/dns_journal.uc          |   5 +
+ root/etc/homeproxy/scripts/node_history.uc         |  50 ++++++-
+ root/etc/homeproxy/scripts/probe.uc                |   5 +
+ root/etc/homeproxy/scripts/self_check.uc           | 101 +++++++++++--
+ root/usr/share/luci/menu.d/luci-app-homeproxy.json |   2 +-
+ root/usr/share/rpcd/ucode/luci.homeproxy           |  36 ++++-
+ 10 files changed, 431 insertions(+), 156 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/homeproxy/findings.js b/htdocs/luci-static/resources/homeproxy/findings.js
+new file mode 100644
+index 0000000..4d01f9d
+--- /dev/null
++++ b/htdocs/luci-static/resources/homeproxy/findings.js
+@@ -0,0 +1,159 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * The findings of self_check.uc in words: for the page "Self-check" and for
++ * "Needs attention" on the page "Service Status".
++ */
++
++'use strict';
++'require baseclass';
++
++const own = { 'Direct': _('Direct'), 'Main node': _('Main node'), 'Main UDP node': _('Main UDP node'), 'URLTest': _('URLTest'),
++	'default-dns': _('Default DNS (issued by WAN)'), 'system-dns': _('System DNS') };
++/* what homeproxy says itself is translated, of the errors of sing-box only the
++ * usual short ones */
++const error = (text) => String(text).split(', ').map((p) => {
++	const file = p.match(/^no file (.*)$/), wrong = p.match(/^(.*) is (not a rule set of sing-box)$/),
++		less = p.match(/^(\d+) subnets instead of (\d+)$/);
++	return file ? _('no file %s').format(file[1]) : wrong ? '%s: %s'.format(wrong[1], _(wrong[2])) : less ? _('%d subnets instead of %d').format(+less[1], +less[2]) :
++		(p === 'no space') ? _('no space left') : _(p);
++}).join(', ');
++const value = (a, masked) => {
++	if (Array.isArray(a))
++		return a.map((x) => value(x, masked)).join(', ');
++	if (a === null || typeof a !== 'object')
++		return String(a ?? '?');
++	const time = (a.ms == null) ? null : (a.ms < 10) ? _('less than 10 ms') : _('%d ms').format(a.ms);
++	if (a.name != null)
++		return (masked ? a.masked : (own[a.name] || a.name)) + (time ? ' (' + time + ')' : '') + (a.error ? ' (' + error(masked ? a.error.masked : a.error.name) + ')' : '');
++	return time ?? ((a.seconds != null) ? '%t'.format(a.seconds) : (a.bytes != null) ? '%1024.1mB'.format(a.bytes) : '?');
++};
++
++const texts = {
++	client: {
++		ok: _('sing-box %s works, time since its start: %s'),
++		bad: _('sing-box does not run.'),
++		info: _('The client is switched off in the settings.')
++	},
++	server: {
++		ok: _('The sing-box server works (%s), time since its start: %s'),
++		bad: _('The sing-box server does not run.')
++	},
++	applied: { bad: _('The last settings are not applied, sing-box works with the ones before. The reason is in the HomeProxy log on the page "Service Status".') },
++	switched_off: { warn: _('Switched off because of a mistake in them: %s') },
++	rolled_back: { warn: _('The last settings were taken back: DNS did not answer with them.') },
++	errors: {
++		ok: _('No errors in the log of the sing-box client in the last hour.'),
++		info: _('Errors in the log of the sing-box client in the last hour: %d. The most frequent ones:')
++	},
++	groups_none: { bad: _('Groups with no node that works:') },
++	groups_backup: { warn: _('Groups that go through a backup node, the first one does not work (the group \u2192 the node):') },
++	failed_connections: { warn: _('Many connections to different addresses failed in the last hour, through:') },
++	failed_dns: { warn: _('Many DNS queries for different names had no answer in the last hour:') },
++	wan: {
++		ok: _('WAN is up: there is a default route.'),
++		bad: _('WAN is down: there is no default route.')
++	},
++	rules: {
++		ok: _('The firewall rules and routes are in place.'),
++		bad: _('The traffic of LAN does not get to sing-box, there is no %s. Restart HomeProxy.')
++	},
++	interfaces: { warn: _('There is no such network interface, though it is chosen in the settings: %s') },
++	ipv6: { warn: _('LAN has public IPv6 addresses, but IPv6 support is off in the settings: IPv6 goes past sing-box.') },
++	dns_router: {
++		ok: _('DNS of the router answers: %s'),
++		bad: _('DNS of the router does not answer: devices of LAN open nothing by name.')
++	},
++	dns_client: {
++		ok: _('DNS of sing-box answers: %s'),
++		bad: _('DNS of sing-box does not answer. Look at the DNS servers and their outbounds.')
++	},
++	dns_wan: {
++		ok: _('The DNS servers of WAN answer past sing-box: %s'),
++		bad: _('The DNS servers of WAN do not answer past sing-box: perhaps the provider has a failure.')
++	},
++	dns_servers: {
++		ok: _('All DNS servers of the settings answer: %d'),
++		warn: _('Some of the %d DNS servers of the settings do not answer: %s'),
++		bad: _('None of the %d DNS servers of the settings answers: %s')
++	},
++	direct: {
++		ok: _('The direct connection works: %s'),
++		warn: _('The direct connection does not work: %s')
++	},
++	nodes: {
++		ok: _('Nodes that work: %s'),
++		warn: _('Nodes that do not work: %s'),
++		bad: _('No node works: %s'),
++		info: _('The nodes are not checked: %s')
++	},
++	dns_dead: { warn: _('DNS rules that get nothing: a rule above takes all of it (the rule \u2190 the one above). Change their order or delete them:') },
++	dns_part: { info: _('Parts of DNS rules without effect: a rule above has them already (the rule \u2190 the one above: what):') },
++	route_dead: { warn: _('Routing rules that get nothing: a rule above takes all of it (the rule \u2190 the one above). Change their order or delete them:') },
++	route_part: { info: _('Parts of routing rules without effect: a rule above has them already (the rule \u2190 the one above: what):') },
++	sets_unused: { info: _('Rule sets that are on but in no rule that is on, they only take memory and are downloaded: %d (%s)') },
++	sets_twice: { info: _('Rule sets with the same link:') },
++	hints: { ok: _('No rules or rule sets without effect found.') },
++	paused: { info: _('The AdGuard filters are paused, time left: %s') },
++	sets: { ok: _('Rule sets, all in place: %d') },
++	sets_missing: { bad: _('Rule sets that are not used, there is no good file: %s') },
++	sets_download: { warn: _('The last download failed, the copy before it is used: %s') },
++	clock: {
++		ok: _('The clock is right.'),
++		bad: _('The clock is wrong by %s: encrypted connections fail.')
++	},
++	memory: {
++		ok: _('Free memory: %s, sing-box takes %s'),
++		warn: _('Little free memory: %s, sing-box takes %s')
++	},
++	flash: {
++		ok: _('Free flash: %s'),
++		warn: _('Little free flash: %s')
++	},
++	conntrack: { warn: _('The table of connections is nearly full: %d of %d') }
++};
++const groups = [
++	[ _('Service'), [ 'client', 'server', 'applied', 'switched_off', 'rolled_back', 'errors', 'failed_connections' ] ],
++	[ _('Network'), [ 'wan', 'rules', 'interfaces', 'ipv6' ] ],
++	[ _('DNS'), [ 'dns_router', 'dns_client', 'dns_wan', 'dns_servers', 'failed_dns' ] ],
++	[ _('Nodes'), [ 'groups_none', 'groups_backup', 'direct', 'nodes' ] ],
++	[ _('Rules'), [ 'dns_dead', 'route_dead', 'dns_part', 'route_part', 'sets_unused', 'sets_twice', 'hints' ] ],
++	[ _('Rule sets'), [ 'paused', 'sets', 'sets_missing', 'sets_download' ] ],
++	[ _('Router'), [ 'clock', 'memory', 'flash', 'conntrack' ] ]
++];
++/* the text of a finding and the lines below it */
++const describe = (i, masked) => {
++	const lines = i.args.find((a) => a?.lines)?.lines || [];
++	return [
++		(texts[i.id]?.[i.status] || i.id + ': ' + i.status).format(...i.args.map((a) => (typeof a === 'number') ? a : value(a, masked))),
++		lines.map((l) => [
++			(l.count ? '%d × '.format(l.count) : '') + (masked ? l.masked || '' : (l.name || '').split(' \u2192 ').map((n) => own[n] || n).join(' \u2192 ')),
++			l.reason ? error(masked ? l.reason.masked : l.reason.name) : '',
++			/* "since" of a group, the last one of many failures */
++			l.time ? (l.count ? _('the last one %s') : _('since %s')).format(new Date(l.time * 1000).toLocaleString()) : ''
++		].filter((x) => x).join(', ').replace(/ × , /, ' × '))
++	];
++};
++const in_order = (items) => groups.map(([ title, ids ]) => [ title, items.filter((i) => ids.includes(i.id))
++	.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id)) ]).filter((g) => g[1].length);
++const marks = { ok: [ '✔', 'green', '[+]' ], info: [ 'ℹ', 'gray', '[i]' ], warn: [ '⚠', '#c60', '[!]' ], bad: [ '✖', 'red', '[x]' ] };
++
++/* A row per group; on a phone its name is above the findings */
++const render = (items) => E('div', { 'style': 'overflow-wrap: anywhere;' }, in_order(items).map(([ title, list ]) =>
++	E('div', { 'style': 'display: flex; flex-wrap: wrap; padding: 6px 0; border-top: 1px solid rgba(128, 128, 128, .3);' }, [
++		E('strong', { 'style': 'flex: 0 0 9em;' }, [ title ]),
++		E('div', { 'style': 'flex: 1 1 18em; min-width: 0;' }, list.map((i) => {
++			const [ text, lines ] = describe(i, false), mark = marks[i.status] || marks.info;
++			return E('div', {}, [
++				E('span', { 'style': 'color: ' + mark[1] + ';' }, [ mark[0] ]), ' ', text,
++				...lines.map((l) => E('div', { 'style': 'margin-left: 1.5em; font-size: smaller;' }, [ l ]))
++			]);
++		}))
++	])));
++
++return baseclass.extend({
++	describe: describe,
++	in_order: in_order,
++	marks: marks,
++	render: render
++});
+diff --git a/htdocs/luci-static/resources/view/homeproxy/check.js b/htdocs/luci-static/resources/view/homeproxy/check.js
+index 931c993..cc4ff3c 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/check.js
++++ b/htdocs/luci-static/resources/view/homeproxy/check.js
+@@ -13,6 +13,7 @@
+ 'require ui';
+ 'require view';
+ 'require homeproxy.domain_check as domain_check';
++'require homeproxy.findings as findings';
+ 
+ /* Self-check (rpcd self_check, self_check.uc): the findings as they come and
+  * the report, which has other names for the sections and no addresses */
+@@ -24,126 +25,7 @@ function getSelfCheck() {
+ 		expect: { '': {} }
+ 	});
+ 
+-	const own = { 'Direct': _('Direct'), 'Main node': _('Main node'), 'Main UDP node': _('Main UDP node'), 'URLTest': _('URLTest'),
+-		'default-dns': _('Default DNS (issued by WAN)'), 'system-dns': _('System DNS') };
+-	/* what homeproxy says itself is translated, the errors of sing-box are not */
+-	const error = (text) => String(text).split(', ').map((p) => {
+-		const file = p.match(/^no file (.*)$/), wrong = p.match(/^(.*) is (not a rule set of sing-box)$/),
+-			less = p.match(/^(\d+) subnets instead of (\d+)$/);
+-		return file ? _('no file %s').format(file[1]) : wrong ? '%s: %s'.format(wrong[1], _(wrong[2])) : less ? _('%d subnets instead of %d').format(+less[1], +less[2]) :
+-			(p === 'no space') ? _('no space left') : _(p);
+-	}).join(', ');
+-	const value = (a, masked) => {
+-		if (Array.isArray(a))
+-			return a.map((x) => value(x, masked)).join(', ');
+-		if (a === null || typeof a !== 'object')
+-			return String(a ?? '?');
+-		const time = (a.ms == null) ? null : (a.ms < 10) ? _('less than 10 ms') : _('%d ms').format(a.ms);
+-		if (a.name != null)
+-			return (masked ? a.masked : (own[a.name] || a.name)) + (time ? ' (' + time + ')' : '') + (a.error ? ' (' + error(masked ? a.error.masked : a.error.name) + ')' : '');
+-		return time ?? ((a.seconds != null) ? '%t'.format(a.seconds) : (a.bytes != null) ? '%1024.1mB'.format(a.bytes) : '?');
+-	};
+-
+-	const texts = {
+-		client: {
+-			ok: _('sing-box %s works, time since its start: %s'),
+-			bad: _('sing-box does not run.'),
+-			info: _('The client is switched off in the settings.')
+-		},
+-		server: {
+-			ok: _('The sing-box server works (%s), time since its start: %s'),
+-			bad: _('The sing-box server does not run.')
+-		},
+-		applied: { bad: _('The last settings are not applied, sing-box works with the ones before. The reason is in the HomeProxy log on the page "Service Status".') },
+-		switched_off: { warn: _('Switched off because of a mistake in them: %s') },
+-		rolled_back: { warn: _('The last settings were taken back: DNS did not answer with them.') },
+-		errors: {
+-			ok: _('No errors in the log of the sing-box client in the last hour.'),
+-			info: _('Errors in the log of the sing-box client in the last hour: %d. The most frequent ones:')
+-		},
+-		wan: {
+-			ok: _('WAN is up: there is a default route.'),
+-			bad: _('WAN is down: there is no default route.')
+-		},
+-		rules: {
+-			ok: _('The firewall rules and routes are in place.'),
+-			bad: _('The traffic of LAN does not get to sing-box, there is no %s. Restart HomeProxy.')
+-		},
+-		interfaces: { warn: _('There is no such network interface, though it is chosen in the settings: %s') },
+-		ipv6: { warn: _('LAN has public IPv6 addresses, but IPv6 support is off in the settings: IPv6 goes past sing-box.') },
+-		dns_router: {
+-			ok: _('DNS of the router answers: %s'),
+-			bad: _('DNS of the router does not answer: devices of LAN open nothing by name.')
+-		},
+-		dns_client: {
+-			ok: _('DNS of sing-box answers: %s'),
+-			bad: _('DNS of sing-box does not answer. Look at the DNS servers and their outbounds.')
+-		},
+-		dns_wan: {
+-			ok: _('The DNS servers of WAN answer past sing-box: %s'),
+-			bad: _('The DNS servers of WAN do not answer past sing-box: perhaps the provider has a failure.')
+-		},
+-		dns_servers: {
+-			ok: _('All DNS servers of the settings answer: %d'),
+-			warn: _('Some of the %d DNS servers of the settings do not answer: %s'),
+-			bad: _('None of the %d DNS servers of the settings answers: %s')
+-		},
+-		direct: {
+-			ok: _('The direct connection works: %s'),
+-			warn: _('The direct connection does not work: %s')
+-		},
+-		nodes: {
+-			ok: _('Nodes that work: %s'),
+-			warn: _('Nodes that do not work: %s'),
+-			bad: _('No node works: %s'),
+-			info: _('The nodes are not checked: %s')
+-		},
+-		dns_dead: { warn: _('DNS rules that get nothing: a rule above takes all of it (the rule \u2190 the one above). Change their order or delete them:') },
+-		dns_part: { info: _('Parts of DNS rules without effect: a rule above has them already (the rule \u2190 the one above: what):') },
+-		route_dead: { warn: _('Routing rules that get nothing: a rule above takes all of it (the rule \u2190 the one above). Change their order or delete them:') },
+-		route_part: { info: _('Parts of routing rules without effect: a rule above has them already (the rule \u2190 the one above: what):') },
+-		sets_unused: { info: _('Rule sets that are on but in no rule that is on, they only take memory and are downloaded: %d (%s)') },
+-		sets_twice: { info: _('Rule sets with the same link:') },
+-		hints: { ok: _('No rules or rule sets without effect found.') },
+-		paused: { info: _('The AdGuard filters are paused, time left: %s') },
+-		sets: { ok: _('Rule sets, all in place: %d') },
+-		sets_missing: { bad: _('Rule sets that are not used, there is no good file: %s') },
+-		sets_download: { warn: _('The last download failed, the copy before it is used: %s') },
+-		clock: {
+-			ok: _('The clock is right.'),
+-			bad: _('The clock is wrong by %s: encrypted connections fail.')
+-		},
+-		memory: {
+-			ok: _('Free memory: %s, sing-box takes %s'),
+-			warn: _('Little free memory: %s, sing-box takes %s')
+-		},
+-		flash: {
+-			ok: _('Free flash: %s'),
+-			warn: _('Little free flash: %s')
+-		},
+-		conntrack: { warn: _('The table of connections is nearly full: %d of %d') }
+-	};
+-	const groups = [
+-		[ _('Service'), [ 'client', 'server', 'applied', 'switched_off', 'rolled_back', 'errors' ] ],
+-		[ _('Network'), [ 'wan', 'rules', 'interfaces', 'ipv6' ] ],
+-		[ _('DNS'), [ 'dns_router', 'dns_client', 'dns_wan', 'dns_servers' ] ],
+-		[ _('Nodes'), [ 'direct', 'nodes' ] ],
+-		[ _('Rules'), [ 'dns_dead', 'route_dead', 'dns_part', 'route_part', 'sets_unused', 'sets_twice', 'hints' ] ],
+-		[ _('Rule sets'), [ 'paused', 'sets', 'sets_missing', 'sets_download' ] ],
+-		[ _('Router'), [ 'clock', 'memory', 'flash', 'conntrack' ] ]
+-	];
+-	/* the text of a finding and the lines below it */
+-	const describe = (i, masked) => {
+-		const lines = i.args.find((a) => a?.lines)?.lines || [];
+-		return [
+-			(texts[i.id]?.[i.status] || i.id + ': ' + i.status).format(...i.args.map((a) => (typeof a === 'number') ? a : value(a, masked))),
+-			lines.map((l) => (l.count ? '%d × '.format(l.count) : '') + (masked ? l.masked : l.name))
+-		];
+-	};
+-	const in_order = (items) => groups.map(([ title, ids ]) => [ title, items.filter((i) => ids.includes(i.id))
+-		.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id)) ]).filter((g) => g[1].length);
+-	const marks = { ok: [ '✔', 'green', '[+]' ], info: [ 'ℹ', 'gray', '[i]' ], warn: [ '⚠', '#c60', '[!]' ], bad: [ '✖', 'red', '[x]' ] };
+-
++	const { describe, in_order, marks, render } = findings;
+ 	const result_el = E('div', { 'style': 'margin-top: 8px;' });
+ 	const show = (res, state) => {
+ 		const items = (res.items || []).filter((i) => i.id !== 'report');
+@@ -154,16 +36,7 @@ function getSelfCheck() {
+ 				(state === 'broken') ? E('strong', { 'style': 'color: red;' }, [ _('The check has not come to its end.') ]) :
+ 				E('strong', { 'style': 'color: ' + (count('bad') ? 'red' : count('warn') ? '#c60' : 'green') + ';' }, [
+ 					(count('bad') || count('warn')) ? _('Problems: %d, warnings: %d').format(count('bad'), count('warn')) : _('No problems found.') ])),
+-			E('table', { 'class': 'table', 'style': 'overflow-wrap: anywhere;' }, in_order(items).map(([ title, list ]) => E('tr', { 'class': 'tr' }, [
+-				E('td', { 'class': 'td', 'style': 'width: 9em; vertical-align: top;' }, [ E('strong', {}, [ title ]) ]),
+-				E('td', { 'class': 'td' }, list.map((i) => {
+-					const [ text, lines ] = describe(i, false), mark = marks[i.status] || marks.info;
+-					return E('div', {}, [
+-						E('span', { 'style': 'color: ' + mark[1] + ';' }, [ mark[0] ]), ' ', text,
+-						...lines.map((l) => E('div', { 'style': 'margin-left: 1.5em; font-size: smaller;' }, [ l ]))
+-					]);
+-				}))
+-			]))),
++			render(items),
+ 			report ? render_report(items, report) : ''
+ 		]);
+ 	};
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 90997a1..b412925 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -8,6 +8,7 @@
+ 'require dom';
+ 'require form';
+ 'require fs';
++'require homeproxy.findings as findings';
+ 'require poll';
+ 'require rpc';
+ 'require uci';
+@@ -113,6 +114,50 @@ function getResVersion(o, type) {
+ 	});
+ }
+ 
++/* "Needs attention" (rpcd problems): the errors and warnings of the quick part
++ * of the self-check, looked for again each half a minute while the page is
++ * open */
++const callProblems = rpc.declare({
++	object: 'luci.homeproxy',
++	method: 'problems',
++	params: ['refresh'],
++	expect: { '': {} }
++});
++
++function getProblems() {
++	const el = E('div', {}, E('em', { 'class': 'spinning' }, _('Collecting data...')));
++	let begun = 0, shown;
++	const show = (res) => {
++		if (!res.time || res.time === shown || (res.running && shown == null))
++			return;
++		shown = res.time;
++		const list = (res.items || []).filter((i) => [ 'bad', 'warn' ].includes(i.status));
++		dom.content(el, [
++			list.length ? findings.render(list) :
++				E('div', {}, [ E('span', { 'style': 'color: green;' }, '\u2714'), ' ', _('No serious errors or warnings.') ]),
++			E('div', { 'class': 'cbi-value-description', 'style': 'margin-top: 4px;' }, [
++				_('Checked: %s.').format(new Date(res.time * 1000).toLocaleTimeString()), ' ',
++				E('a', { 'href': L.url('admin/services/homeproxy/check') }, [ _('The full check with nodes and DNS servers is on the page "Self-check"') ])
++			])
++		]);
++	};
++	const update = () => {
++		const due = Date.now() - begun > 30000, age = begun ? 25 : 5;
++		if (due)
++			begun = Date.now();
++		return L.resolveDefault(callProblems(due ? age : null), {}).then((res) => {
++			show(res);
++			if (res.running)
++				window.setTimeout(() => L.resolveDefault(callProblems(), {}).then(show), 1500);
++		});
++	};
++	if (poll.active())
++		update();
++	poll.add(update);
++
++	return E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('Needs attention')), el ]);
++}
++
+ /* "Maintenance" (rpcd maintenance): the buttons begin an action in the
+  * background, the page asks how far it is until it has ended. Each row shows
+  * how its last action ended since the reboot. */
+@@ -467,6 +512,9 @@ return view.extend({
+ 
+ 		m = new form.Map('homeproxy');
+ 
++		s = m.section(form.NamedSection, 'config', 'homeproxy');
++		s.render = () => getProblems();
++
+ 		s = m.section(form.NamedSection, 'config', 'homeproxy', _('Connection check'));
+ 		s.anonymous = true;
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index f12c0ea..6355dc3 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -5780,3 +5780,51 @@ msgstr "Выбрать файлы .conf..."
+ #: htdocs/luci-static/resources/view/homeproxy/node.js
+ msgid "\"%s\" is not imported: %s."
+ msgstr "«%s» не импортирована: %s."
++
++msgid "Groups with no node that works:"
++msgstr "Группы, в которых не работает ни один узел:"
++
++msgid "Groups that go through a backup node, the first one does not work (the group → the node):"
++msgstr "Группы, которые идут через резервный узел: первый не работает (группа → узел):"
++
++msgid "Many connections to different addresses failed in the last hour, through:"
++msgstr "За последний час не удалось много соединений с разными адресами, через:"
++
++msgid "Many DNS queries for different names had no answer in the last hour:"
++msgstr "За последний час без ответа осталось много DNS-запросов разных имён:"
++
++msgid "the last one %s"
++msgstr "последнее %s"
++
++msgid "since %s"
++msgstr "с %s"
++
++msgid "No serious errors or warnings."
++msgstr "Серьёзных ошибок и предупреждений нет."
++
++msgid "Checked: %s."
++msgstr "Проверено: %s."
++
++msgid "The full check with nodes and DNS servers is on the page \"Self-check\""
++msgstr "Полная проверка с узлами и DNS-серверами — на странице «Самопроверка»"
++
++msgid "Needs attention"
++msgstr "Требует внимания"
++
++msgid "i/o timeout"
++msgstr "нет ответа за отведённое время"
++
++msgid "context deadline exceeded"
++msgstr "нет ответа за отведённое время"
++
++msgid "connection refused"
++msgstr "соединение отклонено"
++
++msgid "connection reset by peer"
++msgstr "соединение сброшено"
++
++msgid "no route to host"
++msgstr "нет маршрута до адреса"
++
++msgid "network is unreachable"
++msgstr "сеть недоступна"
+diff --git a/root/etc/homeproxy/scripts/dns_journal.uc b/root/etc/homeproxy/scripts/dns_journal.uc
+index c01df36..89305b5 100755
+--- a/root/etc/homeproxy/scripts/dns_journal.uc
++++ b/root/etc/homeproxy/scripts/dns_journal.uc
+@@ -33,6 +33,8 @@
+ 
+ import { access, open, popen, readfile, rename } from 'fs';
+ 
++import { is_probe } from 'probe';
++
+ const RUN_DIR = '/var/run/homeproxy';
+ const JOURNAL = RUN_DIR + '/dns-journal.log';
+ 
+@@ -146,6 +148,9 @@ function emit(conn, q, result, rcode, answer) {
+ 	const own = r?.section || r?.of;
+ 	if (own && excluded_rules[own])
+ 		return;
++	/* the questions of the self-check, a page asks them again and again */
++	if (conn.client in [ '127.0.0.1', '::1' ] && is_probe(q.domain))
++		return;
+ 	const entry = {
+ 		time: q.time,
+ 		client: conn.client,
+diff --git a/root/etc/homeproxy/scripts/node_history.uc b/root/etc/homeproxy/scripts/node_history.uc
+index 2773d3b..abe6073 100755
+--- a/root/etc/homeproxy/scripts/node_history.uc
++++ b/root/etc/homeproxy/scripts/node_history.uc
+@@ -10,10 +10,12 @@
+  *   [id 5.0s] connection: open connection to ... using outbound/vless[TAG]: error
+  *   [id 5.0s] outbound/fallback[group]: error		(the next one follows)
+  *   [id 5.0s] outbound/urltest[group]: error		(older cores)
+- * No node is tested for it. generate_client.uc writes node-history.json with
++ * No node is tested for it, except those of a URLTest group none of which has
++ * passed its last test. generate_client.uc writes node-history.json with
+  * the controller, its secret and the groups. One JSON line per change goes to
+  * node-history.log, the last KEEP are kept; node-history.now has what the
+- * groups use now, and since when. Run by the init script while the option is
++ * groups use now, and since when, and since when none of the nodes of a URLTest
++ * group has passed its test. Run by the init script while the option is
+  * on.
+  */
+ 
+@@ -51,19 +53,21 @@ function load_conf() {
+ 		return false;
+ 	const auth = conf.secret ? `Authorization: Bearer ${conf.secret}` : null;
+ 	fetch_cmd = access('/usr/bin/curl') ?
+-		(path, limit) => `/usr/bin/curl -sN ${limit ? '-m 5' : ''} --noproxy '*' ${auth ? '-H ' + shq(auth) : ''} ${shq('http://' + conf.controller + path)}` :
+-		(path, limit) => `/usr/bin/wget -q -O - ${limit ? '-T 5' : ''} ${auth ? '--header=' + shq(auth) : ''} ${shq('http://' + conf.controller + path)}`;
++		(path, limit) => `/usr/bin/curl -sN ${limit ? '-m ' + limit : ''} --noproxy '*' ${auth ? '-H ' + shq(auth) : ''} ${shq('http://' + conf.controller + path)}` :
++		(path, limit) => `/usr/bin/wget -q -O - ${limit ? '-T ' + limit : ''} ${auth ? '--header=' + shq(auth) : ''} ${shq('http://' + conf.controller + path)}`;
+ 	return true;
+ }
+ if (!load_conf())
+ 	exit(1);
+ 
+-/* what the groups use: { group: { now, since } } */
++/* what the groups use: { group: { now, since, none } } */
+ let state = {}, before = read_json(NOW) || {};
+ /* the last error of an outbound, and of the connections of a group:
+  * a Fallback group writes one line for each outbound it has tried for the
+  * connection, the first one is about the first of them */
+ let down = {}, failed = {};
++/* when a new test of a URLTest group was asked for */
++let tested = {};
+ let count = length(split(trim(readfile(HISTORY) || ''), '\n'));
+ 
+ function write_now() {
+@@ -101,7 +105,7 @@ let started, polled = 0, away = false;
+ function poll() {
+ 	polled = time();
+ 	away = false;
+-	const fd = popen(fetch_cmd('/proxies', true) + ' 2>/dev/null');
++	const fd = popen(fetch_cmd('/proxies', 5) + ' 2>/dev/null');
+ 	let all = null;
+ 	try {
+ 		all = json(fd?.read('all') || 'null')?.proxies;
+@@ -137,10 +141,41 @@ function poll() {
+ 			}
+ 		} else {
+ 			record({ time: time(), group: tag, from: last.now, to: now, ...reason(tag, group, last.now, now, delay) });
+-			state[tag] = { now: now, since: time() };
++			state[tag] = { ...last, now: now, since: time() };
+ 		}
+ 		changed = true;
+ 	}
++	/* sing-box forgets the delay of a node that fails its test. It tests the
++	 * nodes of a group nobody uses only once, after its start (WAN may not be
++	 * up then): ask it for a new test before the group counts as one without a
++	 * node, and as long as it is one. A Fallback group has no tests. */
++	for (let tag, group in conf.groups) {
++		const st = state[tag], asked = tested[tag];
++		if (group.type !== 'urltest' || !st || time() - started < 60)
++			continue;
++		if (length(filter(group.outbounds, (t) => delay(t) != null))) {
++			delete tested[tag];
++			if (st.none) {
++				delete st.none;
++				changed = true;
++			}
++			continue;
++		}
++		/* ten nodes at once, up to 15 s for each of them; with less time the
++		 * rest is not tested and the group keeps its choice */
++		let nodes = 0;
++		for (let t in group.outbounds)
++			nodes += length(conf.groups[t]?.outbounds) || 1;
++		const limit = 16 * int((nodes + 9) / 10);
++		if (asked && !st.none && time() - asked >= limit + 2) {
++			st.none = asked;
++			changed = true;
++		}
++		if (!asked || time() - asked >= max(30, limit + 2)) {
++			tested[tag] = time();
++			system(`${fetch_cmd(`/group/${tag}/delay?timeout=${limit * 1000}`, limit + 1)} >/dev/null 2>&1 &`);
++		}
++	}
+ 	if (changed)
+ 		write_now();
+ }
+@@ -179,6 +214,7 @@ while (true) {
+ 	fd?.close();
+ 	before = { ...before, ...state };
+ 	state = {};
++	tested = {};
+ 	sleep(2000);
+ 	load_conf();
+ }
+diff --git a/root/etc/homeproxy/scripts/probe.uc b/root/etc/homeproxy/scripts/probe.uc
+index 2aae4dd..f639c16 100644
+--- a/root/etc/homeproxy/scripts/probe.uc
++++ b/root/etc/homeproxy/scripts/probe.uc
+@@ -49,6 +49,11 @@ export function dns_ask(servers) {
+ 	});
+ };
+ 
++/* A name of dns_ask() */
++export function is_probe(name) {
++	return !!match(name, /^t[0-9a-f]+\.example\.(com|org|net)\.?$/);
++};
++
+ /* The DNS servers of WAN */
+ export function wan_dns() {
+ 	return filter(ubus_call('network.interface.wan', 'status')?.['dns-server'] || [], (ip) => iptoarr(ip));
+diff --git a/root/etc/homeproxy/scripts/self_check.uc b/root/etc/homeproxy/scripts/self_check.uc
+index 41287ea..480c289 100755
+--- a/root/etc/homeproxy/scripts/self_check.uc
++++ b/root/etc/homeproxy/scripts/self_check.uc
+@@ -11,27 +11,32 @@
+  * settings and the logs without names, addresses and keys (report.uc).
+  * Nothing is changed; the queries and connections go through the running
+  * sing-box, only the DNS servers are tested one by one with rpcd dns_test.
++ * With the argument "problems", for "Needs attention" on the page "Service
++ * Status", it does only what takes no time and asks no server but DNS of the
++ * router; the findings go to problems.json.
+  */
+ 
+ 'use strict';
+ 
+-import { access, open, readfile, stat, unlink } from 'fs';
++import { access, open, readfile, rename, stat, unlink } from 'fs';
+ import { cursor } from 'uci';
+ 
+ import { ADGUARD_RUN, adguard_paused, adguard_status } from 'adguard';
+ import { fetch_running } from 'fetch';
+ import { RUN_DIR, shellQuote } from 'homeproxy';
+-import { dns_ask, dns_ask_past, run_all, ubus_call, wan_dns } from 'probe';
++import { dns_ask, dns_ask_past, is_probe, run_all, ubus_call, wan_dns } from 'probe';
+ import { masker } from 'report';
+ import { rules_without_effect, sets_without_effect } from 'rule_hints';
+ import { lan_has_ipv6, set_status } from 'ruleset';
+ 
+ const URL = 'https://www.gstatic.com/generate_204', URL_DATE = 'http://www.gstatic.com/generate_204';
+ 
+-const lock = open(RUN_DIR + '/self-check.lock', 'a');
++const quick = ARGV[0] === 'problems', FILE = RUN_DIR + (quick ? '/problems' : '/self-check');
++const lock = open(FILE + '.lock', 'a');
+ if (!lock?.lock('xn'))
+ 	exit(1);
+-const out = open(RUN_DIR + '/self-check.json', 'w', 0600);
++/* the page shows the problems found before until the new ones are complete */
++const out = open(FILE + (quick ? '.json.new' : '.json'), 'w', 0600);
+ 
+ function found(id, status, ...args) {
+ 	out.write(sprintf('%J\n', { id: id, status: status, args: args }));
+@@ -79,7 +84,7 @@ const curl = access('/usr/bin/curl');
+ /* === the service === */
+ 
+ const instances = ubus_call('service', 'list', { name: 'homeproxy' })?.homeproxy?.instances || {};
+-const version = match(run('/usr/bin/sing-box version')[0], /^sing-box version ([^\n]+)(\n.*Tags: ([^\n]+))?/s);
++const version = quick ? null : match(run('/usr/bin/sing-box version')[0], /^sing-box version ([^\n]+)(\n.*Tags: ([^\n]+))?/s);
+ 
+ function uptime_of(pid) {
+ 	const fields = split(match(readfile(`/proc/${pid}/stat`) || '', /^.*\) (.*)$/)?.[1] || '', ' ');
+@@ -151,7 +156,73 @@ function errors(lines, since) {
+ 	return { total: total, list: sort(values(groups), (a, b) => b.count - a.count) };
+ }
+ const log = log_lines(LOG, 262144);
++
++/* Connections and DNS queries that failed in the last hour. A few of them, or
++ * many to one address, are a fault of a site or a device, not of the way. */
++function failures(lines, since) {
++	let ways = {}, dns = { count: 0, names: {}, why: {} };
++	const add = (e, name, why, when) => {
++		e.count++;
++		e.names[name] = true;
++		e.why[why] = (e.why[why] || 0) + 1;
++		e.last = when;
++	};
++	for (let l in lines) {
++		const m = match(replace(l, /\x1b\[[0-9;]*m/g, ''), LINE), when = m ? line_time(m) : 0;
++		if (when < since)
++			continue;
++		const conn = match(m[12], /^connection: (open|listen packet) connection( to ([^ ]+))? using outbound\/[^[]+\[([^]]+)\]: (.*)$/);
++		const query = conn ? null : match(m[12], /^dns: exchange failed for ([^ ]+) IN [A-Z0-9]+: (.*)$/);
++		/* "dial tcp 192.0.2.1:443: i/o timeout": the end says why */
++		const why = (text) => match(text, /([^:]+)$/)?.[1] || text;
++		if (conn) {
++			ways[conn[4]] ??= { count: 0, names: {}, why: {} };
++			add(ways[conn[4]], conn[3] || '-', trim(why(conn[5])), when);
++		} else if (query && !is_probe(query[1]))
++			add(dns, query[1], trim(why(query[2])), when);
++	}
++	const line = (e, what) => {
++		const why = sort(keys(e.why), (a, b) => e.why[b] - e.why[a])[0];
++		return { ...what, count: e.count, reason: both(why), time: e.last };
++	};
++	const many = (e) => e.count >= 10 && length(e.names) >= 3;
++	return {
++		ways: map(sort(filter(keys(ways), (t) => many(ways[t])), (a, b) => ways[b].count - ways[a].count),
++			(t) => line(ways[t], outbound(t))),
++		dns: many(dns) ? line(dns, {}) : null
++	};
++}
++
++/* config.node_history: groups that do without their first node or have none */
++function groups() {
++	const conf = read_json(RUN_DIR + '/node-history.json')?.groups || {}, now = read_json(RUN_DIR + '/node-history.now') || {};
++	let backup = [], none = [];
++	for (let tag, group in conf) {
++		const st = now[tag];
++		if (!st)
++			continue;
++		if (st.none)
++			push(none, { ...outbound(tag), time: st.none });
++		else if (group.type === 'fallback' && st.now !== group.outbounds[0]) {
++			const a = outbound(tag), b = outbound(st.now);
++			push(backup, { name: `${a.name} \u2192 ${b.name}`, masked: `${a.masked} -> ${b.masked}`, time: st.since });
++		}
++	}
++	return { backup: backup, none: none };
++}
++
+ if (running) {
++	const failed = failures(log, time() - 3600), g = groups();
++	if (length(g.none))
++		found('groups_none', 'bad', { lines: g.none });
++	if (length(g.backup))
++		found('groups_backup', 'warn', { lines: g.backup });
++	if (length(failed.ways))
++		found('failed_connections', 'warn', { lines: failed.ways });
++	if (failed.dns)
++		found('failed_dns', 'warn', { lines: [ failed.dns ] });
++}
++if (running && !quick) {
+ 	const last = errors(log, time() - 3600);
+ 	if (last.total)
+ 		found('errors', 'info', last.total, { lines: slice(last.list, 0, 5) });
+@@ -204,11 +275,11 @@ const answer = (id, ms) => (ms != null) ? found(id, 'ok', { ms: ms }) : found(id
+ answer('dns_router', dns[0]);
+ if (inbound('dns-in'))
+ 	answer('dns_client', dns[1]);
+-const wan = wan_dns();
++const wan = quick ? [] : wan_dns();
+ if (length(wan))
+ 	answer('dns_wan', sort(filter(dns_ask_past(slice(wan, 0, 3)), (t) => t != null))[0]);
+ 
+-if (running) {
++if (running && !quick) {
+ 	const res = ubus_call('luci.homeproxy', 'dns_test', { names: 'example.com' });
+ 	if (res?.result) {
+ 		const silent = filter(res.servers, (s) => !s.ok);
+@@ -222,10 +293,10 @@ if (running) {
+ 
+ /* === the nodes === */
+ 
+-const ways = fetch_running(CONF);
++const ways = quick ? {} : fetch_running(CONF);
+ const proxy = (tag) => `--noproxy '' -x ${shellQuote(`socks5h://${tag}:${tag}@127.0.0.1:${ways.check}`)}`;
+ 
+-if (curl) {
++if (curl && !quick) {
+ 	const date = match(run(`curl -sI --max-time 6 ${(running && ways.check) ? proxy('direct-out') : ''} ${URL_DATE}`)[0],
+ 		/\n[Dd]ate: [A-Za-z]+, ([0-9]+) ([A-Za-z]+) ([0-9]+) ([0-9]+):([0-9]+):([0-9]+) GMT/);
+ 	if (date) {
+@@ -237,7 +308,9 @@ if (curl) {
+ 	}
+ }
+ 
+-if (running && !(curl && ways.check))
++if (quick)
++	; /* the nodes are not asked */
++else if (running && !(curl && ways.check))
+ 	found('nodes', 'info', curl ? 'infra.check_port = 0' : 'curl');
+ else if (running) {
+ 	const tags = map(filter([ ...(conf?.outbounds || []), ...(conf?.endpoints || []) ],
+@@ -274,7 +347,7 @@ else if (running) {
+ 
+ /* config.rule_hints: rules and rule sets without effect. A line of them is
+  * "rule <- the one that takes its part", the page has the words around it. */
+-if (running && mode === 'custom' && get('config', 'rule_hints') !== '0') {
++if (running && !quick && mode === 'custom' && get('config', 'rule_hints') !== '0') {
+ 	const line = (a, b, more) => ({
+ 		name: `"${a.name}" \u2190 "${b.name}"${more ? ': ' + more.name : ''}`,
+ 		masked: `"${a.masked}" <- "${b.masked}"${more ? ': ' + more.masked : ''}`
+@@ -373,6 +446,12 @@ const conns = int(readfile('/proc/sys/net/netfilter/nf_conntrack_count') || 0),
+ if (conns_max && conns > conns_max * 0.8)
+ 	found('conntrack', 'warn', conns, conns_max);
+ 
++if (quick) {
++	out.close();
++	rename(FILE + '.json.new', FILE + '.json');
++	exit(0);
++}
++
+ /* === the report === */
+ 
+ const board = ubus_call('system', 'board') || {};
+diff --git a/root/usr/share/luci/menu.d/luci-app-homeproxy.json b/root/usr/share/luci/menu.d/luci-app-homeproxy.json
+index fcdf009..c53a91c 100644
+--- a/root/usr/share/luci/menu.d/luci-app-homeproxy.json
++++ b/root/usr/share/luci/menu.d/luci-app-homeproxy.json
+@@ -36,7 +36,7 @@
+ 	},
+ 	"admin/services/homeproxy/status": {
+ 		"title": "Service Status",
+-		"order": 30,
++		"order": 60,
+ 		"action": {
+ 			"type": "view",
+ 			"path": "homeproxy/status"
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index f380723..1024801 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -510,6 +510,17 @@ function node_test_config(file, port, nodes) {
+ 	return trim(msg) || 'check failed';
+ }
+ 
++/* A file with a line of JSON per item */
++function json_lines(file) {
++	let items = [];
++	for (let line in split(readfile(file) || '', '\n'))
++		try {
++			if (length(line))
++				push(items, json(line));
++		} catch (e) { }
++	return items;
++}
++
+ function port_busy(port) {
+ 	const fd = popen('netstat -lntu 2>/dev/null');
+ 	const out = fd ? fd.read('all') : '';
+@@ -1601,13 +1612,24 @@ const methods = {
+ 				unlink(file);
+ 				running = system(`ucode -S ${HP_DIR}/scripts/self_check.uc >/dev/null 2>&1 &`) === 0;
+ 			}
+-			let items = [];
+-			for (let line in split(readfile(file) || '', '\n'))
+-				try {
+-					if (length(line))
+-						push(items, json(line));
+-				} catch (e) { }
+-			return { running: running, items: items };
++			return { running: running, items: json_lines(file) };
++		}
++	},
++
++	/* "Needs attention" on the page "Service Status": what self_check.uc finds
++	 * without asking servers. { refresh: seconds } looks again in the
++	 * background when the last time is longer ago. */
++	problems: {
++		args: { refresh: 30 },
++		call: function(req) {
++			const file = `${RUN_DIR}/problems.json`, refresh = req.args?.refresh;
++			system(`mkdir -p ${RUN_DIR}`);
++			const lock = open(`${RUN_DIR}/problems.lock`, 'a');
++			let running = !lock?.lock('xn');
++			lock?.close();
++			if (refresh != null && !running && time() - (stat(file)?.mtime || 0) >= refresh)
++				running = system(`ucode -S ${HP_DIR}/scripts/self_check.uc problems >/dev/null 2>&1 &`) === 0;
++			return { running: running, time: stat(file)?.mtime, items: json_lines(file) };
+ 		}
+ 	},
+ 
+-- 
+2.43.0

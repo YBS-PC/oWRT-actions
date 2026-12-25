@@ -460,9 +460,10 @@ apk add sing-box && apk upgrade          # opkg: opkg flag user sing-box && opkg
 - Старые строки `Kernel Version:` и `Build Variant:` заменяются новыми:
 ```
  Kernel Version: 6.12.74
- Build Variant: homeproxy (2026-03-19, feeds: tag)
+ Build Variant: homeproxy (2026-03-19, feeds: tag, commit: 1a2b3c4)
 ```
 - `feeds:` — откуда фиды packages/luci/routing/telephony/video: `repo` — хотя бы один заменён на коммит репозитория пакетов (поле `feeds` / `feeds_latest`), иначе `tag` — коммиты релизного тега. Берётся из первой строки `/etc/build_feeds`. Дальше в файле — строки feeds.conf всех фидов сборки с реально скачанными коммитами (годятся как feeds.conf для повторной сборки); без файла (старые сборки) часть не выводится.
+- `commit:` — начало номера коммита этого репозитория, из которого собрана прошивка. Полный номер — в `/etc/build_commit` (пишет workflow). По нему видно, какие исправления уже есть на роутере
 
 **Чтобы откатить:**
 ```sh

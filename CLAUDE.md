@@ -103,6 +103,7 @@
 | `.github/workflows/Universal_WRT_Builder.yml` | сборка: job `setup` (матрица), `build`, `notify` (итог в Telegram) |
 | `.github/workflows/Cleanup.yml` | удаление старых запусков и артефактов |
 | `.github/workflows/Check.yml`, `sh/check-repo.sh`, `sh/ucode-check.sh`, `sh/js-check.sh` | проверка файлов и серий патчей (на `BASE` и на последнем коммите автора; файлы ucode — компиляцией ucode из OpenWrt 25.12, JavaScript — после сжатия, как в сборке): только вручную; итог в Telegram |
+| `sh/vm-check.sh`, `sh/vm-check-router.sh`, `sh/vm-check.js` | второй шаг Check: пакеты с патчами на виртуальном роутере OpenWrt (QEMU) — zz1, работа homeproxy, каждая страница LuCI в браузере |
 | `sh/WRT-part1.sh` … `part3.sh` | шаги сборки: подготовка, фиды и `.config`, сторонние пакеты и патчи |
 | `sh/feeds-from-repo.sh`, `patch-drift.sh`, `verify-sha256.sh` | фиды, сверка патчей с исходниками, проверка загрузок |
 | `config/WRT.config`, `config/conf/<устройство>` | общий и посекционный `.config`; правила записи — `config/config_rules.txt` |
@@ -189,6 +190,10 @@
   `sh/check-repo.sh` (через `sh/js-check.sh`).
 - Всё сразу (как workflow Check, нужна сеть): `bash sh/check-repo.sh <каталог отчёта>`
   на копии `origin/main` с изменёнными файлами.
+- Менялись патчи `luci-*`, homeproxy, internet-detector или `files/` — там же
+  `bash sh/vm-check.sh <каталог отчёта>` (виртуальный роутер; без `/dev/kvm`
+  около 7 минут). Новая страница или функция homeproxy — добавить её
+  проверку в `sh/vm-check-router.sh`, если она не видна при открытии страниц.
 - Перечитать изменённые строки на соответствие правилам 2 и 3.
 - Перед тем как собрать архив outNN, запустить субагента
   `openwrt-ci-reviewer` на этом каталоге (в задании — путь к outNN и что

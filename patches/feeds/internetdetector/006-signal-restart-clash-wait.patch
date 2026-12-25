@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 22:00:00 +0000
+Subject: [PATCH] internet-detector: an open page no longer breaks off checks
+Requires: 001-check-fixes-ip-version-outbound-check 005-homeproxy-groups
+
+"Web UI only": an open page asks for the status each 5 s and sends SIGUSR1
+to every instance, so that they go on. The signal was installed without
+SA_RESTART and interrupted the reading of the answer of a running check
+(curl, ping) or the connection of the TCP check. The check was a failed one
+then, whatever the answer was. An answer that takes some seconds met the
+signal at each attempt, and all instances were "Disconnected" (reason
+"Clash API: curl 1") although each check had succeeded.
+
+- The signal no longer interrupts reading; a TCP connection it breaks off is
+  made again.
+- The signal ended an instance that had just started: its PID file was there
+  before the handler. It is ignored until then.
+- An instance that is gone while others run was not started again as long as
+  the page was open: one busy with a check ends later than the others, a
+  killed one left its PID file. The page starts the ones that are missing.
+- Outbound test (Clash API): the connection timeout was the limit for the
+  whole test, that is the names, the connection to the node, TLS and the
+  answer. Now the limit is twice as long (at least 3 s, at most 30 s), as in
+  the URL check.
+- While nobody answers at the address of the Clash API (sing-box restarts
+  with new settings) the instance keeps its status for up to 15 s and asks
+  again each second. Then it is "Disconnected" as before.
+
+Checked on OpenWrt 25.12 with 11 instances and an open page, each test
+succeeds after 4 s: before 11 of 11 "Disconnected", now 11 of 11
+"Connected"; a restart of the Clash API, killed instances, a host that does
+not answer under the signal each second.
+
+diff --git a/internet-detector/files/usr/lib/lua/internet-detector/main.lua b/internet-detector/files/usr/lib/lua/internet-detector/main.lua
+index 69ec6d8..9313a4c 100644
+--- a/internet-detector/files/usr/lib/lua/internet-detector/main.lua
++++ b/internet-detector/files/usr/lib/lua/internet-detector/main.lua
+@@ -1,5 +1,6 @@
+ 
+ local dirent = require("posix.dirent")
++local errno  = require("posix.errno")
+ local fcntl  = require("posix.fcntl")
+ local signal = require("posix.signal")
+ local socket = require("posix.sys.socket")
+@@ -94,6 +95,7 @@ local InternetDetector = {
+ 	lastOutboundTag  = nil,	-- and its sing-box tag
+ 	-- homeproxy config with the inbound check-in (patch 023 of homeproxy)
+ 	homeproxyConfig  = "/var/run/homeproxy/sing-box-c.json",
++	clashApiWait     = 15,	-- s without the Clash API (sing-box restarts) before it counts
+ 	checkInMtime     = nil,
+ 	checkInPort      = nil,
+ }
+@@ -398,38 +400,63 @@ function InternetDetector:TCPConnectionToHost(host, port)
+ 	return retCode, nil, "tcp"
+ end
+ 
++-- timeout (ms): what is left of connection_timeout
++function InternetDetector:TCPSocket(family, timeout)
++	local sock, errMsg, errNum = socket.socket(family, socket.SOCK_STREAM, 0)
++
++	if not sock then
++		self:debugOutput(string.format(
++			"SOCKET ERROR: %s, %s", errMsg, errNum))
++		return
++	end
++
++	local sec, usec = math.floor(timeout / 1000), timeout % 1000 * 1000
++	socket.setsockopt(sock, socket.SOL_SOCKET, socket.SO_SNDTIMEO, sec, usec)
++	socket.setsockopt(sock, socket.SOL_SOCKET, socket.SO_RCVTIMEO, sec, usec)
++
++	if self.serviceConfig.iface then
++		local ok, errMsg, errNum = socket.setsockopt(sock, socket.SOL_SOCKET,
++			socket.SO_BINDTODEVICE, self.serviceConfig.iface)
++		if not ok then
++			self:debugOutput(string.format(
++				"SOCKET ERROR: %s, %s", errMsg, errNum))
++			unistd.close(sock)
++			return
++		end
++	end
++	return sock
++end
++
+ function InternetDetector:TCPConnectionToAddr(host, port, sa)
+ 	local retCode = 1
+ 	do
+ 		local family = sa.family
+ 
+ 		if family then
+-			local sock, errMsg, errNum = socket.socket(family, socket.SOCK_STREAM, 0)
+-
++			local timeout = self.serviceConfig.connection_timeout * 1000
++			local endMs = self:monotonicMs() + timeout
++			local sock = self:TCPSocket(family, timeout)
+ 			if not sock then
+-				self:debugOutput(string.format(
+-					"SOCKET ERROR: %s, %s", errMsg, errNum))
+ 				return retCode
+ 			end
+ 
+-			socket.setsockopt(sock, socket.SOL_SOCKET,
+-				socket.SO_SNDTIMEO, self.serviceConfig.connection_timeout, 0)
+-			socket.setsockopt(sock, socket.SOL_SOCKET,
+-				socket.SO_RCVTIMEO, self.serviceConfig.connection_timeout, 0)
+-
+-			if self.serviceConfig.iface then
+-				local ok, errMsg, errNum = socket.setsockopt(sock, socket.SOL_SOCKET,
+-					socket.SO_BINDTODEVICE, self.serviceConfig.iface)
+-				if not ok then
+-					self:debugOutput(string.format(
+-						"SOCKET ERROR: %s, %s", errMsg, errNum))
+-					unistd.close(sock)
++			-- A signal breaks off a connection with a timeout (SIGUSR1 of
++			-- the web interface): that is no answer, it is made again in
++			-- the time that is left
++			local success, _, errNum
++			while true do
++				success, _, errNum = socket.connect(sock, sa)
++				timeout = endMs - self:monotonicMs()
++				if success or errNum ~= errno.EINTR or timeout <= 0 then
++					break
++				end
++				unistd.close(sock)
++				sock = self:TCPSocket(family, timeout)
++				if not sock then
+ 					return retCode
+ 				end
+ 			end
+ 
+-			local success = socket.connect(sock, sa)
+-
+ 			if self.debug then
+ 				if not success then
+ 					self:debugOutput(string.format(
+@@ -642,17 +669,20 @@ function InternetDetector:checkClashOutbound(tag)
+ 	end
+ 	tag = self:resolveOutboundTag(tag)
+ 	local base = self.clashApiUrl
++	-- As long as the URL test may take: the name of the test URL and of the
++	-- node, the connection to the node, TLS and the answer
++	local maxTime = math.min(self:curlMaxTime(), 30)
+ 	local url  = string.format("%s/proxies/%s/delay?url=%s&timeout=%d",
+ 		base,
+ 		self:urlEncode(tag),
+ 		self:urlEncode(sc.clash_api_test_url or "https://www.gstatic.com/generate_204"),
+-		sc.connection_timeout * 1000)
++		maxTime * 1000)
+ 	local auth = ""
+ 	if self.clashApiSecret ~= "" then
+ 		auth = " -H " .. self:shellQuote("Authorization: Bearer " .. self.clashApiSecret)
+ 	end
+ 	local curl = string.format("%s -s -g --max-time %d%s -w '\\n%%{http_code}' %s",
+-		self.curlExec, sc.connection_timeout + 3, auth, self:shellQuote(url))
++		self.curlExec, maxTime + 3, auth, self:shellQuote(url))
+ 	local retCode, data = self:runCommand(curl)
+ 	local httpCode, delay
+ 	if data then
+@@ -730,7 +760,10 @@ function InternetDetector:mainLoop()
+ 	signal.signal(signal.SIGTERM, function(signo) self:exit(signo) end)
+ 	signal.signal(signal.SIGINT, function(signo) self:exit(signo) end)
+ 	signal.signal(signal.SIGQUIT, function(signo) self:exit(signo) end)
+-	signal.signal(signal.SIGUSR1, function(signo) self:resetUiCounter(signo) end)
++	-- SA_RESTART: an open page sends this signal every 5 s. Without it the
++	-- signal broke off the reading of the answer of a running check (curl,
++	-- ping), and a check that had an answer was a failed one.
++	signal.signal(signal.SIGUSR1, function(signo) self:resetUiCounter(signo) end, signal.SA_RESTART)
+ 
+ 	local mTimeNow, mTimeDiff, mLastTime, uiTimeNow, uiLastTime
+ 	local lastStatus    = -1
+@@ -742,6 +775,7 @@ function InternetDetector:mainLoop()
+ 	local checking      = false
+ 	local hostNum       = 1
+ 	local attempt       = 1
++	local apiGone       = nil
+ 	local loopLast      = time.clock_gettime(time.CLOCK_MONOTONIC).tv_sec
+ 	-- "Web UI only": an instance exits when its config changes, the next
+ 	-- poll of the page starts it again with the new settings
+@@ -807,7 +841,16 @@ function InternetDetector:mainLoop()
+ 						if self.serviceConfig.check_type == 3 then
+ 							self.lastOutbound = addr
+ 						end
++						apiGone = nil
++					elseif reason == "clash-curl:7" and
++						self:monotonicMs() - (apiGone or self:monotonicMs()) < self.clashApiWait * 1000 then
++						-- Nobody answers at the address of the Clash API:
++						-- sing-box restarts, this says nothing about the outbound
++						apiGone = apiGone or self:monotonicMs()
+ 					else
++						if reason ~= "clash-curl:7" then
++							apiGone = nil
++						end
+ 						self.lastError = reason
+ 						attempt = attempt + 1
+ 						if attempt > self.serviceConfig.connection_attempts then
+@@ -938,6 +981,24 @@ function InternetDetector:status()
+ 	return "stoped"
+ end
+ 
++function InternetDetector:instanceRunning(instance)
++	local ok, commonDir = pcall(dirent.files, self.commonDir)
++	if ok then
++		local pattern = "^" .. self.appNamePattern .. "%." .. instance .. "%.([%d]+)%.pid$"
++		for item in commonDir do
++			local pid = item:match(pattern)
++			if pid then
++				if signal.kill(tonumber(pid), 0) then
++					return true
++				end
++				-- It was killed and left its file
++				os.remove(string.format("%s/%s", self.commonDir, item))
++			end
++		end
++	end
++	return false
++end
++
+ function InternetDetector:inetStatus()
+ 	local inetStat      = '{"instances":[]}'
+ 	local ok, commonDir = pcall(dirent.files, self.commonDir)
+@@ -1061,6 +1122,9 @@ function InternetDetector:run()
+ 		"%s/%s.%s.%s.pid", self.commonDir, self.appName, self.serviceConfig.instance, pidValue)
+ 	self.statusFile     = string.format(
+ 		"%s/%s.%s.status", self.commonDir, self.appName, self.serviceConfig.instance)
++	-- From now on an open page finds the process: its signal would end it
++	-- until mainLoop() handles it
++	signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+ 	self:writeValueToFile(self.pidFile, pidValue)
+ 
+ 	if self.loggingLevel > 0 then
+diff --git a/luci-app-internet-detector/root/usr/libexec/rpcd/luci.internet-detector b/luci-app-internet-detector/root/usr/libexec/rpcd/luci.internet-detector
+index ee89662..b3a452f 100755
+--- a/luci-app-internet-detector/root/usr/libexec/rpcd/luci.internet-detector
++++ b/luci-app-internet-detector/root/usr/libexec/rpcd/luci.internet-detector
+@@ -59,7 +59,7 @@ local function startUiInstances()
+ 			appName,
+ 			"instance",
+ 			function(s)
+-				if s.enabled == "1" then
++				if s.enabled == "1" and not InternetDetector:instanceRunning(s[".name"]) then
+ 					os.execute(string.format("%s -a daemon -i %s", appExec, s[".name"]))
+ 				end
+ 			end
+@@ -68,11 +68,10 @@ local function startUiInstances()
+ end
+ 
+ local function uiPoll()
+-	if InternetDetector:status() == "stoped" then
+-		startUiInstances()
+-	else
+-		InternetDetector:setSIGUSR()
+-	end
++	-- An instance busy with a check ends some seconds after the others: the
++	-- ones that are gone start even while it still runs
++	InternetDetector:setSIGUSR()
++	startUiInstances()
+ 	return InternetDetector:inetStatus()
+ end
+ 

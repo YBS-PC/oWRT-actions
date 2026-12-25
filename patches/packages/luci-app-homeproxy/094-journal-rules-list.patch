@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 22:00:00 +0000
+Subject: [PATCH] feat(dns): the DNS rules left out of the journal one per line
+
+"DNS rules left out of the journal" was one drop-down that showed all chosen
+rules in a row: with a few of them the field was wide and it was hard to see
+what is in it. Now each rule is on its own line with a button to remove it,
+like the clients left out of the journal. The option and its values are the
+same. A rule that is gone is not shown and leaves the list when the settings
+are saved, as before.
+---
+ htdocs/luci-static/resources/view/homeproxy/client.js | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index b80500f..943536c 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1446,7 +1446,7 @@ return view.extend({
+ 		addHostHints(so, hosts);
+ 		so.depends('journal', '1');
+ 
+-		so = ss.option(form.MultiValue, 'journal_exclude_rule', _('DNS rules left out of the journal'),
++		so = ss.option(hp.CBIStaticList, 'journal_exclude_rule', _('DNS rules left out of the journal'),
+ 			_('The queries these DNS rules decide are not written to the journal and are not in the statistics; the rules work as before. More of the other queries fit in the journal then. What such a rule blocks is not seen there: "Check a domain or an address" on the page DNS Status shows it.'));
+ 		so.load = function(section_id) {
+ 			delete this.keylist;
+@@ -1460,8 +1460,9 @@ return view.extend({
+ 			this.value('-dnsmasq', _('dnsmasq (names of LAN)'));
+ 			this.value('-DNS-SD', _('DNS-SD (service discovery)'));
+ 
+-			/* the list does not show a rule that is gone, so it is not saved again */
+-			return this.super('load', section_id);
++			/* a rule that is gone is not shown, so it is not saved again */
++			return Promise.resolve(this.super('load', section_id)).then((list) =>
++				L.toArray(list).filter((name) => this.keylist.includes(name)));
+ 		}
+ 		so.depends('journal', '1');
+ 		/* DNS settings end */
+-- 
+2.43.0

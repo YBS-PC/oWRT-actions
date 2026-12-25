@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 22:00:00 +0000
+Subject: [PATCH] fix(init): dnsmasq goes back to port 53 after sing-box left it
+
+With the "DNS server of LAN" on port 53, "stop" restarted dnsmasq for its
+usual port while sing-box still had it: procd ends sing-box only after
+stop_service. dnsmasq failed ("failed to create listening socket ...:
+Address in use") and LAN was without DNS until procd started it once more,
+5 s later. Now dnsmasq is restarted when sing-box has left the port (looked
+for each second, for up to 10 s).
+
+---
+ root/etc/init.d/homeproxy | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 135cde5..f9a676a 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -57,10 +57,21 @@ restart_dnsmasq() {
+ 	[ -n "$HP_DNSMASQ_DEFER" ] || /etc/init.d/dnsmasq restart >"/dev/null" 2>&1
+ }
+ 
++# sing-box ends some time after stop_service
++wait_for_dns_port() {
++	local i=0
++	while [ "$i" -lt 10 ] && netstat -lnup 2>"/dev/null" | grep -q ':53 .*/sing-box'; do
++		sleep 1
++		i=$((i + 1))
++	done
++}
++
+ restart_dnsmasq_if_changed() {
+ 	HP_DNSMASQ_DEFER=""
+ 	if [ "$(dnsmasq_files_digest)" != "$1" ] || \
+ 	   grep -qs "^nftset=" "$DNSMASQ_DIR"/*; then
++		# the client is switched off now
++		[ -s "$RUN_DIR/sing-box-c.json" ] || wait_for_dns_port
+ 		/etc/init.d/dnsmasq restart >"/dev/null" 2>&1
+ 	fi
+ }
+@@ -525,7 +536,10 @@ stop_service() {
+ 
+ 	# Remove DNS hijack
+ 	rm -rf "$DNSMASQ_DIR/../dnsmasq-homeproxy.conf" "$DNSMASQ_DIR"
+-	restart_dnsmasq
++	# sing-box still runs here (procd ends it after this function). If it has
++	# port 53, dnsmasq cannot go back there yet: see service_stopped.
++	HP_DNSMASQ_LATER="$(sed -n 2p "$RUN_DIR/lan-dns" 2>"/dev/null")"
++	[ -n "$HP_DNSMASQ_LATER" ] || restart_dnsmasq
+ 
+ 	# Within a reload or restart the files of the new configuration are
+ 	# there already, start_service takes them.
+@@ -548,6 +562,14 @@ service_started() {
+ }
+ 
+ service_stopped() {
++	if [ -n "$HP_DNSMASQ_LATER" ]; then
++		HP_DNSMASQ_LATER=
++		if [ -z "$HP_DNSMASQ_DEFER" ]; then
++			wait_for_dns_port
++			restart_dnsmasq
++		fi
++	fi
++
+ 	# Load config
+ 	config_load "$CONF"
+ 	local tun_name
+-- 
+2.43.0

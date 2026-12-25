@@ -79,7 +79,7 @@ index 3d593422..66451805 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index f12c0ea8..82e865fe 100644
+index 6355dc32..11e85178 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3682,6 +3682,21 @@ msgstr "без изменений"
@@ -185,7 +185,7 @@ index 96c13d18..01cb5f36 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index dd9f10f9..0db85921 100644
+index 4a613875..7999c2cc 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -14,7 +14,7 @@ import { adguard_pausable, adguard_pause, adguard_paused, adguard_resume } from
