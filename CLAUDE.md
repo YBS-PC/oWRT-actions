@@ -111,6 +111,7 @@
 | `files/` | копируется в корень образа (кроме `README.md`) |
 | `files/etc/uci-defaults/zz1-final-offline-setup.sh` | настройка при первой загрузке; справочник — `files/README.md` |
 | `files/usr/lib/sqm/cake_ctinfo.qos` | скрипт SQM |
+| `files/www/`, `files/usr/share/rpcd/` | блок «Процессор» на странице LuCI «Обзор» (`files/README.md`, раздел 19) |
 | `docs/` | справочник по сборке (`wrt-builder-reference.html`, GitHub Pages) и схемы устройств |
 | `.claude/agents/openwrt-ci-reviewer.md` | субагент-ревьюер изменённых файлов (см. «Проверки») |
 
