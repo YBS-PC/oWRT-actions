@@ -88,7 +88,7 @@ limits and a bad table inside downloadSettings.
  5 files changed, 426 insertions(+), 10 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index e9008d9b..4ff877c6 100644
+index 3cd283e4..3d593422 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
 @@ -128,14 +128,44 @@ function allowInsecureConfirm(ev, _section_id, value) {

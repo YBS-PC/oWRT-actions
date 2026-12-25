@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 14:45:43 +0000
+Subject: [PATCH] fix(luci): logs and the DNS journal are shown at once
+
+poll of LuCI calls only the first function of a page at once: one that is
+added when it runs already waits for the next round, up to 5 s. So the DNS
+journal (after the pause of the AdGuard filters), the second and the third
+log of the page "Service Status" and the notice about records that are
+switched off came 5 s after the page.
+
+They are asked for once by themselves now. When the router is busy at that
+moment, the logs and the journal are asked for again in a second.
+---
+ .../luci-static/resources/view/homeproxy/client.js | 14 +++++++++-----
+ htdocs/luci-static/resources/view/homeproxy/dns.js | 12 ++++++++++--
+ .../luci-static/resources/view/homeproxy/status.js | 14 ++++++++++++--
+ 3 files changed, 31 insertions(+), 9 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 4b42c906..63ecc53e 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -314,15 +314,19 @@ return view.extend({
+ 					view.innerHTML = renderStatus(res, features.version);
+ 				});
+ 			});
+-			poll.add(function () {
+-				return L.resolveDefault(callSwitchedOff(), {}).then((res) => {
+-					dom.content(document.getElementById('switched_off'), renderSwitchedOff(res));
+-				});
++			const switched_off = E('div');
++			const update = () => L.resolveDefault(callSwitchedOff(), {}).then((res) => {
++				dom.content(switched_off, renderSwitchedOff(res));
+ 			});
++			/* poll calls only the first function of a page at once, the others
++			 * wait for the next round (5 s) */
++			if (poll.active())
++				update();
++			poll.add(update);
+ 
+ 			return E('div', { class: 'cbi-section', id: 'status_bar' }, [
+ 					E('p', { id: 'service_status' }, _('Collecting data...')),
+-					E('div', { id: 'switched_off' })
++					switched_off
+ 			]);
+ 		}
+ 
+diff --git a/htdocs/luci-static/resources/view/homeproxy/dns.js b/htdocs/luci-static/resources/view/homeproxy/dns.js
+index f3495f7f..54866278 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/dns.js
++++ b/htdocs/luci-static/resources/view/homeproxy/dns.js
+@@ -404,7 +404,7 @@ function getDnsJournal() {
+ 		draw();
+ 	});
+ 
+-	poll.add(L.bind(() => {
++	const update = () => {
+ 		return fs.read_direct(hp_dir + '/dns-journal.log', 'text').catch((err) => {
+ 			/* no file is an empty journal. Any other error is no answer: a
+ 			 * file is not read while rpcd is busy, as with a check of a
+@@ -414,6 +414,9 @@ function getDnsJournal() {
+ 			/* for a minute: at a call LuCI sees that the login has expired */
+ 			if (++misses % 12 === 0)
+ 				L.resolveDefault(callHostHints(), {});
++			/* the page has nothing to show yet: it does not wait for the next round */
++			if (journal == null && misses < 10)
++				window.setTimeout(update, 1000);
+ 			return null;
+ 		}).then((res) => {
+ 			if (res == null)
+@@ -433,7 +436,12 @@ function getDnsJournal() {
+ 			if (!paused)
+ 				draw();
+ 		});
+-	}));
++	};
++	/* poll calls only the first function of a page at once, the others wait
++	 * for the next round (5 s) */
++	if (poll.active())
++		update();
++	poll.add(update);
+ 	draw();
+ 
+ 	return E('div', { 'class': 'cbi-map' }, [
+diff --git a/htdocs/luci-static/resources/view/homeproxy/status.js b/htdocs/luci-static/resources/view/homeproxy/status.js
+index 4aed6763..90997a15 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/status.js
++++ b/htdocs/luci-static/resources/view/homeproxy/status.js
+@@ -373,7 +373,7 @@ function getRuntimeLog(o, name, _option_index, section_id, _in_table) {
+ 	);
+ 
+ 	let log, misses = 0;
+-	poll.add(L.bind(() => {
++	const update = () => {
+ 		return fs.read_direct(String.format('%s/%s.log', hp_dir, filename), 'text')
+ 		.then((res) => {
+ 			misses = 0;
+@@ -391,6 +391,11 @@ function getRuntimeLog(o, name, _option_index, section_id, _in_table) {
+ 			 * stays as it is until the next time */
+ 			if (log && !gone)
+ 				return;
++			/* nothing to show yet: it does not wait for the next round */
++			if (!gone && misses < 10) {
++				window.setTimeout(update, 1000);
++				return;
++			}
+ 
+ 			if (gone)
+ 				log = E('pre', { 'wrap': 'pre' }, [
+@@ -403,7 +408,12 @@ function getRuntimeLog(o, name, _option_index, section_id, _in_table) {
+ 
+ 			dom.content(log_textarea, log);
+ 		});
+-	}));
++	};
++	/* poll calls only the first function of a page at once, the others wait
++	 * for the next round (5 s) */
++	if (poll.active())
++		update();
++	poll.add(update);
+ 
+ 	return E([
+ 		E('style', [ css ]),
+-- 
+2.43.0
+

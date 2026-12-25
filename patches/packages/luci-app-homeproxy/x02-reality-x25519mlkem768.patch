@@ -51,7 +51,7 @@ support-x25519mlkem768=true and only for REALITY.
  6 files changed, 61 insertions(+), 3 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index 4ff877c6..1b62856c 100644
+index 3d593422..66451805 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
 @@ -437,6 +437,9 @@ function parseShareLink(uri, features) {

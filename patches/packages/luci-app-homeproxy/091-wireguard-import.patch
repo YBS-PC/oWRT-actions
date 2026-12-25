@@ -18,7 +18,7 @@ server stays, the new one gets a number.
  2 files changed, 172 insertions(+), 4 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index a0ca0e3f..e9008d9b 100644
+index a0ca0e3f..3cd283e4 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
 @@ -11,6 +11,7 @@
@@ -140,7 +140,7 @@ index a0ca0e3f..e9008d9b 100644
 +							const confs = parseWireGuardConf(textarea.getValue(), features);
 +							/* the lines of a configuration are no links */
 +							if (confs.length)
-+								input_links = input_links.filter((l) => /^\s*[\w+.-]+:\/\//.test(l));
++								input_links = input_links.filter((l) => l.match(/^\s*[\w+.-]+:\/\//));
 +							if (confs.length || (input_links && input_links[0])) {
  								/* Remove duplicate lines */
  								input_links = input_links.reduce((pre, cur) =>

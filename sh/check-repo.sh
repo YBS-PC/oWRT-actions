@@ -16,6 +16,9 @@
 #    - там же файлы ucode из патчей компилируются ucode из OpenWrt 25.12
 #      (двух последних выпусков и ветки, с патчами пакета OpenWrt;
 #      sh/ucode-check.sh; нужны cmake и libjson-c-dev) — иначе ошибка;
+#    - там же файлы JavaScript из патчей проходят сжатие jsmin из фида LuCI,
+#      как в сборке, и остаются тем же кодом (sh/js-check.sh; нужны cc и
+#      node) — иначе ошибка;
 #    - последний коммит ветки: сколько новых коммитов и что сделала бы с
 #      серией сборка на этом коде (проверки — в том же порядке, что в
 #      part2/part3). Патч не лёг бы — предупреждение и что это значит для
@@ -285,6 +288,27 @@ ucode_prepare() {
 }
 ucode_prepare
 
+# jsmin из фида LuCI той же ветки: им сборка сжимает файлы JavaScript
+JSMIN=
+jsmin_prepare() {
+    local _l=$WORK/luci-jsmin _d=modules/luci-base/src
+    if ! have node || ! have cc; then
+        warn "JavaScript: нет node или cc — проверка файлов после сжатия пропущена"
+        return
+    fi
+    if retry git clone -q --depth 1 --filter=blob:none --sparse -b "$UC_BR" https://github.com/openwrt/luci.git "$_l" 2>/dev/null &&
+       git -C "$_l" sparse-checkout set "$_d" 2>/dev/null &&
+       cc -O2 -w -o "$WORK/jsmin" "$_l/$_d/jsmin.c" 2>/dev/null; then
+        JSMIN=$WORK/jsmin
+        node --expose-internals -e "require('internal/deps/acorn/acorn/dist/acorn')" 2>/dev/null ||
+            warn "JavaScript: в node нет acorn — после сжатия проверено только, что файлы читаются (sh/js-check.sh)"
+    else
+        warn "JavaScript: не удалось собрать jsmin из фида LuCI — проверка файлов после сжатия пропущена"
+    fi
+    rm -rf "$_l"
+}
+jsmin_prepare
+
 # Файлы ucode из files/ (попадают в образ как есть)
 _ucf=()
 while IFS= read -r _f; do _ucf+=("${_f#files/}"); done < <(find files -type f \( -name '*.uc' -o -path '*/rpcd/ucode/*' \) | sort)
@@ -383,6 +407,17 @@ for _s in "${SERIES[@]}"; do
                 done < <(bash "$ROOT/sh/ucode-check.sh" "${_v%%|*}" "$_pkg" "${_ucf[@]}")
             done
         fi
+    fi
+
+    # --- файлы JavaScript после серии на BASE: сжатие в сборке их не портит ---
+    if [ "$_bres" = ok ] && [ -n "$JSMIN" ]; then
+        _jsf=()
+        while IFS= read -r _f; do
+            case "/$_f" in */htdocs/*.js) _jsf+=("$_f") ;; esac
+        done < <(sed "s|^/||; s|^${_sub:+$_sub/}||" "$WORK/paths")
+        [ ${#_jsf[@]} -gt 0 ] && while IFS= read -r _l; do
+            [ -n "$_l" ] && err "$_s: JavaScript — $_l"
+        done < <(bash "$ROOT/sh/js-check.sh" "$JSMIN" "$_pkg" "${_jsf[@]}")
     fi
 
     # --- последний коммит ветки: как сделала бы сборка ---
