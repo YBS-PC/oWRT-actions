@@ -5,9 +5,10 @@
 #
 # 1. Файлы: workflow (разбор YAML, длина выражений run — см. CLAUDE.md),
 #    bash -n для sh/*.sh, busybox ash -n для скриптов из files/, shellcheck
-#    -S error; в патчах — строка index в каждом diff, «Requires:» на патч
-#    той же серии выше по порядку, коммит в первой строке BASE, таблица и
-#    числа патчей в patches/README.md.
+#    -S error; файлы JSON и ucode из files/ (ucode — как в пункте 2);
+#    в патчах — строка index в каждом diff, «Requires:» на патч той же
+#    серии выше по порядку, коммит в первой строке BASE, таблица и числа
+#    патчей в patches/README.md.
 # 2. Серии патчей и репозитории авторов (адрес и ветка — из таблицы в
 #    patches/README.md, без ветки — ветка автора по умолчанию):
 #    - коммит из BASE: серия ложится по очереди, «хеш до» каждого файла
@@ -104,6 +105,11 @@ if have shellcheck; then
 else
     err "нет shellcheck: скрипты не проверены"
 fi
+
+while IFS= read -r _f; do
+    _o=$(python3 -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$_f" 2>&1) ||
+        err "$_f: JSON не разбирается: $(printf '%s\n' "$_o" | tail -n 1)"
+done < <(find files -type f -name '*.json' | sort)
 
 # Таблица «Папка | Репозиторий | Коммит | Дата» из patches/README.md:
 # <папка> <владелец/репозиторий> <ветка или -> <коммит или ->
@@ -278,6 +284,15 @@ ucode_prepare() {
     done
 }
 ucode_prepare
+
+# Файлы ucode из files/ (попадают в образ как есть)
+_ucf=()
+while IFS= read -r _f; do _ucf+=("${_f#files/}"); done < <(find files -type f \( -name '*.uc' -o -path '*/rpcd/ucode/*' \) | sort)
+[ ${#_ucf[@]} -gt 0 ] && for _v in "${UCV[@]}"; do
+    while IFS= read -r _l; do
+        [ -n "$_l" ] && err "files/: не компилируется ucode ${_v#*|} — $_l"
+    done < <(bash "$ROOT/sh/ucode-check.sh" "${_v%%|*}" "$ROOT/files" "${_ucf[@]}")
+done
 
 for _s in "${SERIES[@]}"; do
     _dir=patches/$_s/
