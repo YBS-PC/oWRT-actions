@@ -287,6 +287,11 @@ sed -i 's/ct original packets ge 30 flow offload @ft/flow offload @ft/' /usr/sha
   `ingress` рядом с ним ядро не создаёт. Тогда фильтр перенаправления в IFB добавляется к `clsact`, а при
   остановке SQM снимается отдельно: фильтр, оставшийся после удаления IFB, отбрасывал бы весь входящий трафик.
 
+  С включённым flow offload (Firewall → Routing/NAT Offloading) SQM работает не полностью: пакеты соединения
+  идут мимо правил nftables, и DSCP на отдаче не ставится, а на PPPoE загрузка обходит и SQM — без ограничения
+  скорости. Соединения, которые взял на себя порт (аппаратный offload), до SQM не доходят вовсе. Скрипт пишет
+  об этом ошибку в журнал. zz1 в варианте `clear` offload не включает.
+
   | Уровень cake | DSCP | `ct mark` |
   |--------------|------|-----------|
   | Voice — высший, без очереди до 25% канала | EF | `0xb9000000` |
@@ -305,7 +310,7 @@ chain priority_mangle_prerouting_dscp {
 	ip saddr 192.168.150.0/24 counter ip dscp set lephb ct mark set 0x05000000 return comment "Outdoor: Bulk"
 }
 ```
-  Проверка: `fw4 check && service firewall restart`; `tc filter show dev <wan> parent ffff:` — есть `ctinfo`;
+  Проверка: `fw4 check && service firewall restart`; `tc filter show dev <wan> ingress` — есть `ctinfo`;
   `tc -s qdisc show dev ifb4<wan>` — под нагрузкой пакеты во всех четырёх колонках.
 
   **Чтобы откатить:** `uci set sqm.<очередь>.script='piece_of_cake.qos'; uci commit sqm; service sqm restart`.
@@ -479,7 +484,7 @@ uci get system.@system[0].hostname
 ```
 ### SQM (вариант clear)
 ```
-uci show sqm | grep script; tc filter show dev pppoe-wan parent ffff: | grep ctinfo
+uci show sqm | grep script; tc filter show dev pppoe-wan ingress | grep ctinfo
 ```
 ### BBR
 ```
