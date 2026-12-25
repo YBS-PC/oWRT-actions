@@ -79,7 +79,7 @@ index 3d593422..66451805 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 95e2083c..47d7cce1 100644
+index f12c0ea8..82e865fe 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3682,6 +3682,21 @@ msgstr "без изменений"
@@ -105,7 +105,7 @@ index 95e2083c..47d7cce1 100644
  msgid "Local DNS records"
  msgstr "Локальные DNS-записи"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 116338a2..d2b13724 100755
+index d9e038ca..75dfdbc8 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';

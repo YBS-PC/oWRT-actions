@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 19:04:38 +0000
+Subject: [PATCH] feat(dns): leave the queries of chosen DNS rules out of the
+ journal
+
+A DNS rule that blocks a type of query is asked again and again, and its
+entries push the others out of the DNS journal.
+
+New list dns.journal_exclude_rule ("DNS rules left out of the journal",
+empty by default): the queries these DNS rules decide are not written, so
+they are not in the statistics either; the rules work as before. Besides the
+DNS rules of the settings it has the two homeproxy makes itself: "-dnsmasq"
+(names of LAN) and "-DNS-SD" (service discovery). The answer sing-box gives
+for the strategy of a rule belongs to that rule. A rule that is gone is
+ignored and leaves the list when the settings are saved.
+
+The journal named a rule "route-options" as the one that decided when the
+DNS server answered after it: such a rule only sets options, so the query
+has no rule now, and the list does not offer these rules.
+---
+ .../resources/view/homeproxy/client.js        | 19 +++++++++++++++
+ po/ru/homeproxy.po                            | 24 +++++++++++++++++++
+ root/etc/homeproxy/scripts/dns_journal.uc     | 18 +++++++++++---
+ root/etc/homeproxy/scripts/generate_client.uc | 13 +++++-----
+ root/etc/homeproxy/scripts/report.uc          |  2 +-
+ 5 files changed, 66 insertions(+), 10 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 63ecc53e..b80500f2 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1445,6 +1445,25 @@ return view.extend({
+ 		so.value('127.0.0.1', _('this router'));
+ 		addHostHints(so, hosts);
+ 		so.depends('journal', '1');
++
++		so = ss.option(form.MultiValue, 'journal_exclude_rule', _('DNS rules left out of the journal'),
++			_('The queries these DNS rules decide are not written to the journal and are not in the statistics; the rules work as before. More of the other queries fit in the journal then. What such a rule blocks is not seen there: "Check a domain or an address" on the page DNS Status shows it.'));
++		so.load = function(section_id) {
++			delete this.keylist;
++			delete this.vallist;
++
++			/* route-options decides nothing */
++			uci.sections(data[0], 'dns_rule', (res) => {
++				if (res.action !== 'route-options')
++					this.value(res['.name'], res.label || res['.name']);
++			});
++			this.value('-dnsmasq', _('dnsmasq (names of LAN)'));
++			this.value('-DNS-SD', _('DNS-SD (service discovery)'));
++
++			/* the list does not show a rule that is gone, so it is not saved again */
++			return this.super('load', section_id);
++		}
++		so.depends('journal', '1');
+ 		/* DNS settings end */
+ 
+ 		/* DNS servers start */
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 95e2083c..f12c0ea8 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -4140,6 +4140,30 @@ msgstr "вручную"
+ msgid "Clients left out of the journal"
+ msgstr "Клиенты вне журнала"
+ 
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "DNS rules left out of the journal"
++msgstr "DNS-правила вне журнала"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid ""
++"The queries these DNS rules decide are not written to the journal and are not "
++"in the statistics; the rules work as before. More of the other queries fit in "
++"the journal then. What such a rule blocks is not seen there: \"Check a domain "
++"or an address\" on the page DNS Status shows it."
++msgstr ""
++"Запросы, по которым решило такое DNS-правило, не пишутся в журнал и не "
++"попадают в статистику; сами правила работают как прежде. Остальных запросов "
++"тогда помещается больше. Блокировок по такому правилу в журнале не видно: их "
++"покажет «Проверка домена или адреса» на странице «Состояние DNS»."
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "dnsmasq (names of LAN)"
++msgstr "dnsmasq (имена LAN)"
++
++#: htdocs/luci-static/resources/view/homeproxy/client.js
++msgid "DNS-SD (service discovery)"
++msgstr "DNS-SD (поиск служб)"
++
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+ msgid ""
+ "How many queries the journal keeps (in RAM, about 150 bytes each). The "
+diff --git a/root/etc/homeproxy/scripts/dns_journal.uc b/root/etc/homeproxy/scripts/dns_journal.uc
+index 9e037a35..c01df369 100755
+--- a/root/etc/homeproxy/scripts/dns_journal.uc
++++ b/root/etc/homeproxy/scripts/dns_journal.uc
+@@ -8,8 +8,8 @@
+  * decided and the result. generate_client.uc writes dns-journal.json with
+  * the controller, its secret and the DNS rules by index. The file keeps the
+  * last JOURNAL_KEEP (dns.journal_size) queries, the clients of
+- * dns.journal_exclude are left out. Run by the init script while the option
+- * is on.
++ * dns.journal_exclude and the DNS rules of dns.journal_exclude_rule are left
++ * out. Run by the init script while the option is on.
+  *
+  * The lines of sing-box this reads (one id per connection):
+  *   [id 0ms] inbound/direct[dns-in]: inbound packet connection from IP:port
+@@ -59,7 +59,7 @@ const RE = {
+ 
+ /* dns-journal.json of the running configuration. Read again for each stream:
+  * sing-box may have taken a new one (config.reload_in_place) */
+-let map, JOURNAL_KEEP, excluded, dns_inbound, wanted, by_address, cmd;
++let map, JOURNAL_KEEP, excluded, excluded_rules, dns_inbound, wanted, by_address, cmd;
+ function load_map() {
+ 	let m = null;
+ 	try {
+@@ -77,6 +77,11 @@ function load_map() {
+ 	excluded = {};
+ 	for (let a in (map.exclude || []))
+ 		excluded[a] = true;
++	/* dns.journal_exclude_rule: sections of DNS rules; "-dnsmasq", "-DNS-SD":
++	 * the rules of homeproxy itself */
++	excluded_rules = {};
++	for (let s in (map.exclude_rules || []))
++		excluded_rules[s] = true;
+ 
+ 	/* The log has all sing-box does: a line without one of "wanted" is not
+ 	 * about a DNS query, it is left out before it is parsed */
+@@ -137,6 +142,10 @@ function trim_journal() {
+ 
+ function emit(conn, q, result, rcode, answer) {
+ 	const r = (q.rule != null) ? map.rules?.[q.rule] : null;
++	/* of: the rule whose strategy has answered, or a rule of homeproxy itself */
++	const own = r?.section || r?.of;
++	if (own && excluded_rules[own])
++		return;
+ 	const entry = {
+ 		time: q.time,
+ 		client: conn.client,
+@@ -287,6 +296,9 @@ function parse(msg) {
+ 			return;
+ 		conn.last = q;
+ 		q.at = max(q.at, n);
++		/* only options of the query, a later rule or the DNS server decides */
++		if (c[3] === 'route-options')
++			return;
+ 		if (c[3] === 'evaluate') {
+ 			if (!q.waiting++)
+ 				q.before = q.rule;
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index ea57b94f..764ff36c 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -1316,7 +1316,7 @@ if (!isEmpty(main_node)) {
+ 		const r = { domain_regex: [ '^(b|db|r|dr|lb)\\._dns-sd\\._udp\\.' ], action: 'predefined', rcode: 'NXDOMAIN' };
+ 		config.dns.rules = [ r, ...(config.dns.rules || []) ];
+ 		dns_rules_backup = [ r, ...dns_rules_backup ];
+-		push(dns_rule_origin, [ r, { label: 'DNS-SD', kind: 'answer' } ]);
++		push(dns_rule_origin, [ r, { label: 'DNS-SD', kind: 'answer', of: '-DNS-SD' } ]);
+ 	}
+ 
+ 	if (isEmpty(config.dns.rules))
+@@ -2257,7 +2257,7 @@ function dns_rules_for_core(rules, force) {
+ 		if (other && !emptied[key] && length(types_of(before, [ other ]))) {
+ 			emptied[key] = true;
+ 			put({ ...queries([ other ]), action: 'predefined', rcode: 'NOERROR' },
+-				{ label: `${uci.get(uciconfig, sec, 'label') || sec}, ${strategy}`, kind: 'answer' });
++				{ label: `${uci.get(uciconfig, sec, 'label') || sec}, ${strategy}`, kind: 'answer', of: sec });
+ 		}
+ 
+ 		if (!by_answer) {
+@@ -2645,8 +2645,8 @@ if (routing_mode === 'custom') {
+ 			by_answer = sec.by_answer;
+ 			sec = sec.section;
+ 		}
+-		push(dns_rule_map, (sec === '') ? { section: null, label: 'dnsmasq', action: 'route' } :
+-			(type(sec) === 'object') ? { section: null, label: sec.label, action: 'predefined', kind: sec.kind } : sec ? {
++		push(dns_rule_map, (sec === '') ? { section: null, label: 'dnsmasq', action: 'route', of: '-dnsmasq' } :
++			(type(sec) === 'object') ? { section: null, label: sec.label, action: 'predefined', kind: sec.kind, of: sec.of } : sec ? {
+ 			section: sec,
+ 			label: uci.get(uciconfig, sec, 'label') || sec,
+ 			action: uci.get(uciconfig, sec, 'action') || 'route',
+@@ -2682,9 +2682,10 @@ if (dns_journal) {
+ 		rules: logged_rules,
+ 		strategy: dns_default_strategy,
+ 		/* dns.journal_size: the queries kept; dns.journal_exclude: clients
+-		 * whose queries are not written */
++		 * whose queries are not written; dns.journal_exclude_rule: DNS rules */
+ 		keep: journal_keep(),
+-		exclude: filter(uci.get(uciconfig, ucidnssetting, 'journal_exclude') || [], (a) => iptoarr(a))
++		exclude: filter(uci.get(uciconfig, ucidnssetting, 'journal_exclude') || [], (a) => iptoarr(a)),
++		exclude_rules: uci.get(uciconfig, ucidnssetting, 'journal_exclude_rule') || []
+ 	}));
+ 	system(`chmod 600 ${RUN_DIR}/dns-journal.json`);
+ } else
+diff --git a/root/etc/homeproxy/scripts/report.uc b/root/etc/homeproxy/scripts/report.uc
+index e8ad4aef..735f69ad 100644
+--- a/root/etc/homeproxy/scripts/report.uc
++++ b/root/etc/homeproxy/scripts/report.uc
+@@ -16,7 +16,7 @@ const KINDS = { node: 'node', server: 'server', routing_node: 'routing node', ro
+ 
+ /* Values that are no section but say what is used */
+ const WORDS = [ 'nil', 'same', 'urltest', 'fallback', 'direct-out', 'block-out', 'default-dns', 'system-dns',
+-	'block-dns', 'common', 'all', 'any', 'auto' ];
++	'block-dns', 'common', 'all', 'any', 'auto', '-dnsmasq', '-DNS-SD' ];
+ /* What the messages of homeproxy itself have in quotes besides names */
+ const SAID = [ 'Name: value', 'name address', 'name RCODE', 'Disable DNS cache', 'Disable cache expire' ];
+ 
+-- 
+2.43.0
+
