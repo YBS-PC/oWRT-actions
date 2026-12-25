@@ -1438,6 +1438,8 @@ jobs:
 
         mkdir -p files/etc
         date +'%Y-%m-%d' > files/etc/build_date
+        # Коммит этого репозитория: zz1 пишет его начало в баннер.
+        echo "$GITHUB_SHA" > files/etc/build_commit
         
         # 1. Запуск Part 1 (Добавление репозиториев)
         chmod +x $GITHUB_WORKSPACE/$DIY_P1_SH

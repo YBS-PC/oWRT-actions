@@ -1,11 +1,17 @@
 name: Check
 
-#  Проверка репозитория (sh/check-repo.sh): файлы и серии патчей против кода авторов.
+#  Проверка репозитория: файлы и серии патчей против кода авторов (sh/check-repo.sh),
+#  затем пакеты с патчами на запущенном виртуальном роутере (sh/vm-check.sh).
 #  Когда приходит сообщение в Telegram — docs/wrt-builder-reference.html.
 on:
   #push:
   #  branches: [main]
   workflow_dispatch:
+    inputs:
+      vm:
+        description: 'Запустить виртуальный роутер: homeproxy и страницы LuCI'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -18,7 +24,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
     - name: Wait for further uploads
       if: github.event_name == 'push'
@@ -58,6 +64,7 @@ jobs:
       run: |
         rc=0
         bash sh/check-repo.sh "$RUNNER_TEMP/check" || rc=$?
+        [ -f "$RUNNER_TEMP/check/summary.md" ] || echo "проверка файлов и серий патчей не дошла до отчёта — см. лог" >> "$RUNNER_TEMP/check/errors.txt"
         # Ключ кеша — по собранным версиям ucode (имена каталогов)
         l=$(ls "$UCODE_CACHE" 2>/dev/null)
         echo "ucode=${l:+check-ucode-$(printf '%s' "$l" | sha1sum | cut -c1-16)}" >> "$GITHUB_OUTPUT"
@@ -69,6 +76,46 @@ jobs:
       with:
         path: ${{ runner.temp }}/check-ucode
         key: ${{ steps.check.outputs.ucode }}
+
+    - name: Install virtual router tools
+      id: vm-tools
+      if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.vm) }}
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-system-data seabios ipxe-qemu
+        # Аппаратное ускорение: на раннере /dev/kvm есть, но не для всех
+        if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+        # Только управление браузером; сам Chrome в образе раннера есть
+        npm install --silent --no-save --ignore-scripts --prefix "$RUNNER_TEMP/pw" playwright-core@1.63.0
+
+    - name: Virtual router
+      id: vm
+      if: ${{ !cancelled() && steps.vm-tools.outcome == 'success' }}
+      env:
+        NODE_PATH: ${{ runner.temp }}/pw/node_modules
+        VM_CACHE: ${{ runner.temp }}/vm-cache
+        GITHUB_TOKEN: ${{ github.token }}
+        CHECK: ${{ steps.check.outcome }}
+      run: |
+        rc=0
+        if [ "$CHECK" = skipped ]; then
+          mkdir -p "$RUNNER_TEMP/check"
+          echo "проверка файлов и серий патчей не запускалась — см. лог" >> "$RUNNER_TEMP/check/errors.txt"
+        fi
+        timeout 900 bash sh/vm-check.sh "$RUNNER_TEMP/check" || rc=$?
+        if ! grep -qs '^### Виртуальный роутер' "$RUNNER_TEMP/check/summary.md"; then
+          echo "роутер: проверка не дошла до отчёта — см. лог" >> "$RUNNER_TEMP/check/errors.txt"
+        fi
+        exit "$rc"
+
+    - name: Virtual router logs
+      if: ${{ !cancelled() && steps.vm.outcome == 'failure' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: vm-check
+        path: ${{ runner.temp }}/check/vm
+        retention-days: 5
+        if-no-files-found: ignore
 
     - name: Summary
       if: ${{ !cancelled() }}
