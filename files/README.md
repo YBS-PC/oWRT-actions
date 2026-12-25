@@ -114,11 +114,33 @@ uci set dhcp.@dnsmasq[0].port='53'
 uci commit dhcp
 ```
 
-## 5. `/etc/config/network` — только `switch` (firstboot)
+## 5. `/etc/config/network`
+**`switch` (firstboot):**
 - Удаляются интерфейсы `lan`, `wan`, `wan6`
 - Все физические порты собираются в мост `br-lan` (IGMP snooping, multicast querier, без IPv6; STP выключен —
   у коммутатора один uplink, а с STP каждый поднявшийся порт ~17 с не пропускает трафик)
 - `lan` получает адрес по DHCP, `packet_steering='2'`, ULA-префикс удаляется
+
+**Интерфейсы PPPoE (`proto='pppoe'`, любой вариант):** быстрее переподключаться после обрыва.
+- `pppd_options='lcp-max-terminate 1'` — ответа на завершение оборванной сессии pppd ждёт 3 с, а не 6.
+  Свои опции pppd остаются, эта дописывается к ним
+- `padi_timeout='2'` — повторные запросы к провайдеру при подключении идут через 2, 4 и 8 с, а не
+  через 5, 10 и 20 с. Если ответа нет 14 с (было 35), pppd начинает подключение заново
+
+После долгого обрыва связь возвращается в среднем на несколько секунд раньше, а наибольшее
+ожидание короче. Отдельный обрыв может и затянуться на несколько секунд: моменты попыток
+сдвинулись. Признак обрыва (`keepalive`, по умолчанию 5 с без ответа) не меняется, рабочая сессия
+рвётся не чаще.
+
+Настройки ставятся только вместе. Если `lcp-max-terminate` или `padi_timeout` уже заданы (или
+`pppd_options` — список uci), интерфейс не трогается.
+
+**Чтобы откатить** (для интерфейса `wan`; удалённые настройки zz1 поставит снова, поэтому задаются
+прежние значения; свои опции в `pppd_options`, если они есть, нужно оставить в строке):
+```sh
+uci set network.wan.pppd_options='lcp-max-terminate 2'; uci set network.wan.padi_timeout='5'
+uci commit network; ifup wan
+```
 
 ## 6. AdGuardHome
 **Если есть `/usr/bin/AdGuardHome` и `/etc/config/adguardhome`:**
@@ -481,6 +503,10 @@ uci get dhcp.@dnsmasq[0].port
 ### Hostname
 ```
 uci get system.@system[0].hostname
+```
+### PPPoE
+```
+uci show network | grep -E 'pppd_options|padi_timeout'
 ```
 ### SQM (вариант clear)
 ```
