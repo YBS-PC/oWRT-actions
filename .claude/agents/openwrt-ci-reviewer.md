@@ -59,6 +59,8 @@ tools: Read, Grep, Glob, Bash
 - Серия ложится на коммит из `BASE` по порядку (`patch -p1 -F0`).
 - Файлы ucode компилируются ucode из OpenWrt 25.12 (обе версии; старая
   требует `;` после `export function … {}`).
+- Файлы JavaScript после сжатия `jsmin`, как в сборке, остаются тем же кодом
+  (`sh/js-check.sh`).
 - Всё это делает `bash sh/check-repo.sh <каталог отчёта>` на копии
   `origin/main` с изменёнными файлами (нужна сеть). Запусти его, если сеть есть.
 - Число патчей в `patches/README.md` и в `docs/wrt-builder-reference.html`
