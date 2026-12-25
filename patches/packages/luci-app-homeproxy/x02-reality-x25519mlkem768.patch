@@ -173,10 +173,10 @@ index 749b96d3..a9fcd89c 100644
 +		'"public_key":"tqhSkeDR6jsqC-BYCnZWBrdL33g705ba8tV5-ZboWTM","support_x25519mlkem768":true}}}]}');
 +};
 diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
-index 99d0191d..97da9ac6 100755
+index 96c13d18..01cb5f36 100755
 --- a/root/etc/homeproxy/scripts/update_subscriptions.uc
 +++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
-@@ -436,6 +436,8 @@ function parse_uri(uri) {
+@@ -450,6 +450,8 @@ function parse_uri(uri) {
  				tls_reality: (params.security === 'reality') ? '1' : '0',
  				tls_reality_public_key: params.pbk ? urldecode(params.pbk) : null,
  				tls_reality_short_id: params.sid,
@@ -186,10 +186,10 @@ index 99d0191d..97da9ac6 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 39893923..ad6f4b50 100644
+index 02bccdac..b3ba20e7 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
-@@ -12,7 +12,7 @@ import { cursor } from 'uci';
+@@ -13,7 +13,7 @@ import { isBinary } from '/etc/homeproxy/scripts/homeproxy.uc';
  import { adguard_find, adguard_is, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
  import { fetch_state } from '/etc/homeproxy/scripts/fetch.uc';
  import { lan_has_ipv6, ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
@@ -198,7 +198,7 @@ index 39893923..ad6f4b50 100644
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1613,6 +1613,7 @@ const methods = {
+@@ -1625,6 +1625,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = core_has_xhttp();

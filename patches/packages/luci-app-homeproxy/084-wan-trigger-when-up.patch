@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 22:47:18 +0000
+Subject: [PATCH] fix(init): no reload for WAN that is not up yet
+Requires: 017-wan-dns-fallback 054-restart-once 072-auto-rollback
+
+netifd sends interface.update not only when WAN is up or its data changes,
+but also when the link is there and WAN is not yet, when a lost session is
+cleaned up and after each attempt of PPPoE that failed, all with "up": false.
+Every such event was a full reload: the configuration made and checked
+again with the last known DNS server, and then once more when WAN was up.
+
+The trigger now runs "reload wan", which goes on only when WAN is up. So one
+loss of WAN is one reload, when it is back. "reload" by hand, by LuCI and
+by the background jobs works as before.
+---
+ root/etc/init.d/homeproxy | 18 ++++++++++++++----
+ 1 file changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index dfe473e1..3bc952ad 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -857,9 +857,17 @@ reload_in_place() {
+ 	return 0
+ }
+ 
+-# "bg": a reload of a background job; a service stopped meanwhile stays so
++# "bg": a reload of a background job; a service stopped meanwhile stays so.
++# "wan": the trigger of WAN, see service_triggers.
+ reload_service() {
+-	[ "$1" != "bg" ] || [ -e "$RUN_DIR/sing-box-c.json" ] || return 0
++	case "$1" in
++	"bg")
++		[ -e "$RUN_DIR/sing-box-c.json" ] || return 0
++		;;
++	"wan")
++		[ "$(ubus call network.interface.wan status 2>"/dev/null" | jsonfilter -e '@.up')" = "false" ] && return 0
++		;;
++	esac
+ 	log "Reloading service..."
+ 
+ 	trial_check || return 1
+@@ -912,6 +920,8 @@ service_triggers() {
+ 	procd_add_reload_trigger "$CONF"
+ 	# procd reads "interface.*.up" as "interface" and anything after it, so
+ 	# WAN going down reloaded too, with no DNS and for nothing. netifd sends
+-	# interface.update when WAN is up and when its data (DNS) changes.
+-	procd_add_interface_trigger "interface.update" wan /etc/init.d/$CONF reload
++	# interface.update when WAN is up and when its data (DNS) changes, but
++	# also when the link is there and WAN is not yet, and after each attempt
++	# of PPPoE that failed: "reload wan" goes on only when WAN is up.
++	procd_add_interface_trigger "interface.update" wan /etc/init.d/$CONF reload wan
+ }

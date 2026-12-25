@@ -597,7 +597,7 @@ index ef283a15..749b96d3 100644
 +		'"uuid":"00000000-0000-0000-0000-000000000000","transport":{"type":"xhttp","x_padding_bytes":"100-1000"}}]}');
 +};
 diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
-index 9e7a3ea6..99d0191d 100755
+index c6ca771e..96c13d18 100755
 --- a/root/etc/homeproxy/scripts/update_subscriptions.uc
 +++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
 @@ -72,17 +72,24 @@ const sing_features = ubus.call('luci.homeproxy', 'singbox_get_features', {}) ||
@@ -627,7 +627,7 @@ index 9e7a3ea6..99d0191d 100755
  /* Common var end */
  
  /* Log */
-@@ -126,6 +133,34 @@ function apply_update() {
+@@ -140,6 +147,34 @@ function apply_update(force) {
  	return true;
  }
  
@@ -662,7 +662,7 @@ index 9e7a3ea6..99d0191d 100755
  function parse_uri(uri) {
  	let config, url, params;
  
-@@ -337,6 +372,10 @@ function parse_uri(uri) {
+@@ -351,6 +386,10 @@ function parse_uri(uri) {
  					config.ws_path = split(config.ws_path, '?ed=')[0];
  				}
  				break;
@@ -673,7 +673,7 @@ index 9e7a3ea6..99d0191d 100755
  			}
  
  			break;
-@@ -416,6 +455,10 @@ function parse_uri(uri) {
+@@ -430,6 +469,10 @@ function parse_uri(uri) {
  				config.httpupgrade_host = params.host ? urldecode(params.host) : null;
  				config.http_path = params.path ? urldecode(params.path) : null;
  				break;
@@ -684,7 +684,7 @@ index 9e7a3ea6..99d0191d 100755
  			case 'ws':
  				config.ws_host = params.host ? urldecode(params.host) : null;
  				config.ws_path = params.path ? urldecode(params.path) : null;
-@@ -497,6 +540,13 @@ function parse_uri(uri) {
+@@ -511,6 +554,13 @@ function parse_uri(uri) {
  				config.httpupgrade_host = uri.host;
  				config.http_path = uri.path;
  				break;
@@ -699,10 +699,10 @@ index 9e7a3ea6..99d0191d 100755
  				config.ws_host = uri.host;
  				config.ws_path = uri.path;
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 7365cedc..39893923 100644
+index 51a98502..02bccdac 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
-@@ -12,6 +12,7 @@ import { cursor } from 'uci';
+@@ -13,6 +13,7 @@ import { isBinary } from '/etc/homeproxy/scripts/homeproxy.uc';
  import { adguard_find, adguard_is, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
  import { fetch_state } from '/etc/homeproxy/scripts/fetch.uc';
  import { lan_has_ipv6, ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
@@ -710,7 +710,7 @@ index 7365cedc..39893923 100644
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1611,6 +1612,7 @@ const methods = {
+@@ -1623,6 +1624,7 @@ const methods = {
  			features.hp_has_tcp_brutal = hasKernelModule('brutal.ko');
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');

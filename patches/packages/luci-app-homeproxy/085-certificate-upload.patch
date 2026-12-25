@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 23:01:51 +0000
+Subject: [PATCH] fix(rpcd): upload of certificates
+
+The upload of a certificate, a key and an ECH config did not work:
+- the check of the file called is_binary(), which is not there: an
+  exception each time, LuCI showed "error: undefined";
+- only one certificate was taken, without those of its issuers, keys only
+  as "RSA PRIVATE KEY" and "EC PRIVATE KEY", not as "PRIVATE KEY" (PKCS#8,
+  the default of openssl and ACME clients), an ECH config not at all;
+- rpcd makes files for root only, and in the jail sing-box runs as its own
+  user: the server stopped with "permission denied". Its ACME could not
+  write there either.
+
+A file is now one or more PEM blocks of the kind that is asked for, the
+text around them is left out. The lines are not checked with b64dec(): in
+ucode of OpenWrt 25.12 it writes past its buffer when the length of the text
+is not a multiple of 4, and rpcd crashed on a file cut short.
+---
+ root/etc/init.d/homeproxy                |  2 +
+ root/usr/share/rpcd/ucode/luci.homeproxy | 52 +++++++++++++++---------
+ 2 files changed, 34 insertions(+), 20 deletions(-)
+
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index 3bc952ad..135cde58 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -420,6 +420,8 @@ start_service() {
+ 	if [ "$server_enabled" = "1" ]; then
+ 		echo > "$RUN_DIR/sing-box-s.log"
+ 		mkdir -p "$HP_DIR/certs"
++		# read by the server and written by its ACME
++		chown -Rh sing-box:sing-box "$HP_DIR/certs"
+ 	fi
+ 
+ 	# Update permissions for ujail
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 7365cedc..51a98502 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -9,6 +9,7 @@
+ 
+ import { access, error, glob, lsdir, lstat, open, popen, readfile, stat, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
++import { isBinary } from '/etc/homeproxy/scripts/homeproxy.uc';
+ import { adguard_find, adguard_is, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
+ import { fetch_state } from '/etc/homeproxy/scripts/fetch.uc';
+ import { lan_has_ipv6, ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
+@@ -549,7 +550,7 @@ const methods = {
+ 	certificate_write: {
+ 		args: { filename: 'filename' },
+ 		call: function(req) {
+-			const writeCertificate = (filename, priv) => {
++			const writeCertificate = (filename, kind) => {
+ 				const tmpcert = '/tmp/homeproxy_certificate.tmp';
+ 				const filestat = lstat(tmpcert);
+ 
+@@ -559,37 +560,45 @@ const methods = {
+ 				}
+ 
+ 				let filecontent = readfile(tmpcert);
+-				if (is_binary(filecontent)) {
++				if (isBinary(filecontent)) {
+ 					system(`rm -f ${tmpcert}`);
+ 					return { result: false, error: 'illegal file type: binary' };
+ 				}
+ 
+-				/* Kanged from luci-proto-openconnect */
+-				const beg = priv ? /^-----BEGIN (RSA|EC) PRIVATE KEY-----$/ : /^-----BEGIN CERTIFICATE-----$/,
+-				      end = priv ? /^-----END (RSA|EC) PRIVATE KEY-----$/ : /^-----END CERTIFICATE-----$/,
+-				      lines = split(trim(filecontent), /[\r\n]/);
+-				let start = false, i;
+-
+-				for (i = 0; i < length(lines); i++) {
+-					if (match(lines[i], beg))
+-						start = true;
+-					else if (start && !b64dec(lines[i]) && length(lines[i]) !== 64)
++				/* PEM: one or more blocks of this kind (a certificate and those
++				 * of its issuers). Only they are kept, not the text around */
++				const beg = regexp(`^-----BEGIN ${kind}-----$`), end = regexp(`^-----END ${kind}-----$`);
++				let inside = false, data = false, blocks = 0, lines = [];
++
++				/* some editors begin a text file with a byte order mark */
++				if (substr(filecontent, 0, 3) === '\xef\xbb\xbf')
++					filecontent = substr(filecontent, 3);
++				for (let line in split(filecontent, /[\r\n]+/)) {
++					line = trim(line);
++					if (!inside && !match(line, beg))
++						continue;
++					if (inside && data && match(line, end))
++						blocks++;
++					else if (inside && !match(line, /^([A-Za-z0-9+\/]+={0,2})?$/))
+ 						break;
++					data = inside && (data || length(line) > 0);
++					inside = !match(line, end);
++					push(lines, line);
+ 				}
+ 
+-				if (!start || i < length(lines) - 1 || !match(lines[i], end)) {
++				if (inside || !blocks) {
+ 					system(`rm -f ${tmpcert}`);
+ 					return { result: false, error: 'this does not look like a correct PEM file' };
+ 				}
+ 
+-				/* Sanitize certificate */
+-				filecontent = trim(filecontent);
+-				filecontent = replace(filecontent, /\r\n?/g, '\n');
+-				if (!match(filecontent, /\n$/))
+-					filecontent += '\n';
++				filecontent = join('\n', lines) + '\n';
+ 
+ 				system(`mkdir -p ${HP_DIR}/certs`);
++				/* a new file: sing-box may write here, a link of it is not followed */
++				unlink(`${HP_DIR}/certs/${filename}.pem`);
+ 				writefile(`${HP_DIR}/certs/${filename}.pem`, filecontent);
++				/* rpcd makes files for root only, in the jail sing-box is not root */
++				system(`chown -Rh sing-box:sing-box ${HP_DIR}/certs`);
+ 				system(`rm -f ${tmpcert}`);
+ 
+ 				return { result: true };
+@@ -599,10 +608,13 @@ const methods = {
+ 			switch (filename) {
+ 			case 'client_ca':
+ 			case 'server_publickey':
+-				return writeCertificate(filename, false);
++				return writeCertificate(filename, 'CERTIFICATE');
++				break;
++			case 'client_ech_conf':
++				return writeCertificate(filename, 'ECH CONFIGS');
+ 				break;
+ 			case 'server_privatekey':
+-				return writeCertificate(filename, true);
++				return writeCertificate(filename, '((RSA|EC) )?PRIVATE KEY');
+ 				break;
+ 			default:
+ 				return { result: false, error: 'illegal cerificate filename' };

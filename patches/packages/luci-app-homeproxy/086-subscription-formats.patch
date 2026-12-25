@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 23:03:23 +0000
+Subject: [PATCH] fix(subscription): base64 in lines, plain links and changed
+ nodes
+Requires: 020-subscription-check
+
+- A subscription in base64 with line breaks was read only by chance: the
+  padding was counted with the line breaks. They are removed first.
+- A subscription of links as they are, not in base64, had no nodes. It is
+  now read by lines. A http(s) link alone is no node: it is rather a
+  message of the server.
+- Of a known node only the settings it already had were updated: after a
+  change from TLS to REALITY or from TCP to WebSocket the public key or the
+  path was missing. All settings of the link are taken now. What the link
+  has no value for stays, it may be of the user, unless the node is of
+  another kind (type, transport, TLS, REALITY).
+- With "Update via proxy" the service goes on while updating and was
+  restarted only when the main node was gone: new settings of a node (its
+  address, a password) were saved, but not used until the next restart.
+  They are applied now when the configuration of sing-box becomes another
+  one by them. A service that does not run is not started.
+---
+ root/etc/homeproxy/scripts/homeproxy.uc       |  3 +-
+ .../homeproxy/scripts/update_subscriptions.uc | 47 +++++++++++++++----
+ 2 files changed, 40 insertions(+), 10 deletions(-)
+
+diff --git a/root/etc/homeproxy/scripts/homeproxy.uc b/root/etc/homeproxy/scripts/homeproxy.uc
+index 6c2c8c4e..95519948 100644
+--- a/root/etc/homeproxy/scripts/homeproxy.uc
++++ b/root/etc/homeproxy/scripts/homeproxy.uc
+@@ -149,7 +149,8 @@ export function decodeBase64Str(str) {
+ 	if (isEmpty(str))
+ 		return null;
+ 
+-	str = trim(str);
++	/* the padding below counts letters, not line breaks */
++	str = replace(str, /[ \t\r\n]+/g, '');
+ 	str = replace(str, '_', '/');
+ 	str = replace(str, '-', '+');
+ 
+diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
+index 9e7a3ea6..c6ca771e 100755
+--- a/root/etc/homeproxy/scripts/update_subscriptions.uc
++++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
+@@ -8,7 +8,7 @@
+ 'use strict';
+ 
+ import { md5 } from 'digest';
+-import { open } from 'fs';
++import { open, readfile } from 'fs';
+ import { connect } from 'ubus';
+ import { cursor } from 'uci';
+ 
+@@ -103,9 +103,19 @@ function service_action(action) {
+  * without the proxy until someone noticed. Now the new configuration is
+  * checked first, and on an error the previous nodes are put back. */
+ const config_file = `/etc/config/${uciconfig}`,
+-      config_backup = `${RUN_DIR}/${uciconfig}.subscription.bak`;
++      config_backup = `${RUN_DIR}/${uciconfig}.subscription.bak`,
++      client_config = `${RUN_DIR}/sing-box-c.json`;
++
++/* Via the proxy the service was not stopped. One that does not run stays so,
++ * and changed nodes that sing-box does not use are nothing to restart for;
++ * force: the main node is another one, or none is left. */
++function apply_update(force) {
++	const running = readfile(client_config);
++	if (via_proxy === '1' && running == null) {
++		log('The service does not run, the updated nodes are for its next start.');
++		return true;
++	}
+ 
+-function apply_update() {
+ 	if (service_action('check_config') !== 0) {
+ 		log('The updated nodes give a configuration that fails the check, the previous nodes are restored.');
+ 		system([ 'cp', '-p', config_backup, config_file ]);
+@@ -119,6 +129,10 @@ function apply_update() {
+ 	if (via_proxy !== '1') {
+ 		log('Starting service...');
+ 		service_action('start');
++	} else if (!force && readfile(client_config) === running) {
++		/* the same file, but a new one: for sing-box again, as a reload does */
++		system(`chown -R sing-box:sing-box ${RUN_DIR}; rm -f ${RUN_DIR}/sing-box-?.json.checked`);
++		log('The running configuration does not use the changed nodes.');
+ 	} else {
+ 		log('Applying the updated nodes...');
+ 		service_action('reload');
+@@ -554,7 +568,10 @@ function main() {
+ 			if (nodes[0].server && nodes[0].method)
+ 				map(nodes, (_, i) => nodes[i].nodetype = 'sip008');
+ 		} catch(e) {
+-			nodes = decodeBase64Str(res);
++			/* base64, or the links as they are; a line with a http(s) link
++			 * alone is rather a message of the server */
++			nodes = decodeBase64Str(res) ||
++				(match(res, /^(anytls|hy2|hysteria2?|socks[45]?[ah]?|ss|trojan|tuic|vless|vmess):\/\//) ? res : null);
+ 			nodes = nodes ? split(trim(replace(nodes, / /g, '_')), '\n') : [];
+ 		}
+ 
+@@ -625,13 +642,22 @@ function main() {
+ 
+ 			log(sprintf('Removing node: %s.', cfg.label || cfg['name']));
+ 		} else {
++			/* All settings of the link are taken, also those the node did not
++			 * have. What the link has no value for may be of the user and
++			 * stays, but not when the node is of another kind now. */
++			const node = node_cache[cfg.grouphash][cfg['.name']],
++			      text = (v) => sprintf('%J', (type(v) === 'array') ? map(v, (x) => `${x}`) : `${v}`),
++			      other = length(filter([ 'type', 'transport', 'tls', 'tls_reality' ], (v) => (cfg[v] || '0') !== (node[v] || '0')));
+ 			map(keys(cfg), (v) => {
+-				if (v in node_cache[cfg.grouphash][cfg['.name']])
+-					uci.set(uciconfig, cfg['.name'], v, node_cache[cfg.grouphash][cfg['.name']][v]);
+-				else
++				if (substr(v, 0, 1) !== '.' && (!(v in node) || (other && node[v] == null)))
+ 					uci.delete(uciconfig, cfg['.name'], v);
+ 			});
+-			node_cache[cfg.grouphash][cfg['.name']].isExisting = true;
++			/* setting a list again would move it to the end of the section */
++			map(keys(node), (v) => {
++				if (node[v] != null && (cfg[v] == null || text(node[v]) !== text(cfg[v])))
++					uci.set(uciconfig, cfg['.name'], v, node[v]);
++			});
++			node.isExisting = true;
+ 		}
+ 	});
+ 	for (let nodes in node_result)
+@@ -648,7 +674,10 @@ function main() {
+ 		});
+ 	uci.commit(uciconfig);
+ 
++	/* the service runs while updating: the new nodes and the new settings of
++	 * known ones are applied, without changes nothing is */
+ 	let need_restart = (via_proxy !== '1');
++	const changed = need_restart || system([ 'cmp', '-s', config_backup, config_file ]) !== 0;
+ 	if (!isEmpty(main_node)) {
+ 		const first_server = uci.get_first(uciconfig, ucinode);
+ 		if (first_server) {
+@@ -712,7 +741,7 @@ function main() {
+ 		}
+ 	}
+ 
+-	if (need_restart && !apply_update())
++	if ((need_restart || changed) && !apply_update(need_restart))
+ 		return false;
+ 
+ 	log(sprintf('%s nodes added, %s removed.', added, removed));
