@@ -344,6 +344,11 @@ if [ -f /root/apps/sing-box ] && [ ! -f /usr/share/sing-box-forkop/version ]; th
     rm /root/apps/sing-box
 fi
 
+# Установка архивированных локальных файлов
+if [ -f /root/apps/edge-panel.tar.gz ]; then
+    tar xzf /root/apps/edge-panel.tar.gz -C / && edge-panel install
+fi
+
 if [ -f /root/apps/AdGuardHome ]; then
     # stop — только если служба запущена: на первой загрузке её ещё нет, и
     # stop печатал «Command failed: ubus call service delete … (Not found)»
