@@ -1276,10 +1276,11 @@ fi
 
 # Свои пункты меню LuCI (Lua-контроллеры) из /root/apps/luci-controllers/.
 # Папка есть только на роутере (в репозитории её нет: там личные ссылки) и
-# переживает sysupgrade через /etc/sysupgrade.conf. Копируются, только если
-# в прошивке есть и AdGuardHome, и sing-box, и только те файлы, которых на
-# роутере ещё нет: правки, сделанные на роутере, не затираются. Нужен
-# Lua-рантайм LuCI (luci-lua-runtime / luci-compat).
+# переживает sysupgrade через /etc/sysupgrade.conf. Копируются только те
+# файлы, которых на роутере ещё нет: правки, сделанные на роутере, не
+# затираются. Нужен Lua-рантайм LuCI (luci-lua-runtime / luci-compat).
+# Пункты самих программ — adguardhome_net.lua и yacd.lua — пропускаются, если
+# в прошивке нет AdGuard Home или sing-box: они вели бы на пустой порт.
 LUCI_CTRL_SRC="/root/apps/luci-controllers"
 LUCI_CTRL_DST="/usr/lib/lua/luci/controller"
 if [ -d "$LUCI_CTRL_SRC" ]; then
@@ -1289,12 +1290,19 @@ if [ -d "$LUCI_CTRL_SRC" ]; then
         || { echo "$LUCI_CTRL_SRC" >> /etc/sysupgrade.conf && log_ok "$LUCI_CTRL_SRC добавлен в /etc/sysupgrade.conf"; }
 fi
 if ls "$LUCI_CTRL_SRC"/*.lua >/dev/null 2>&1; then
-    if [ -x /usr/bin/AdGuardHome ] && [ -x /usr/bin/sing-box ] && [ -f /usr/lib/lua/luci/dispatcher.lua ]; then
+    if [ -f /usr/lib/lua/luci/dispatcher.lua ]; then
         mkdir -p "$LUCI_CTRL_DST"
         _CTRL_NEW=0
         for _ctrl in "$LUCI_CTRL_SRC"/*.lua; do
             _ctrl_name=$(basename "$_ctrl")
-            if [ -f "$LUCI_CTRL_DST/$_ctrl_name" ]; then
+            case "$_ctrl_name" in
+                adguardhome_net.lua) _CTRL_BIN=/usr/bin/AdGuardHome ;;
+                yacd.lua)            _CTRL_BIN=/usr/bin/sing-box ;;
+                *)                   _CTRL_BIN="" ;;
+            esac
+            if [ -n "$_CTRL_BIN" ] && [ ! -x "$_CTRL_BIN" ]; then
+                log_info "Контроллер LuCI $_ctrl_name пропущен: нет $_CTRL_BIN"
+            elif [ -f "$LUCI_CTRL_DST/$_ctrl_name" ]; then
                 log_ok "Контроллер LuCI $_ctrl_name уже есть, не трогаем"
             elif cp "$_ctrl" "$LUCI_CTRL_DST/$_ctrl_name"; then
                 chmod 644 "$LUCI_CTRL_DST/$_ctrl_name"
@@ -1306,7 +1314,7 @@ if ls "$LUCI_CTRL_SRC"/*.lua >/dev/null 2>&1; then
         done
         [ "$_CTRL_NEW" = 1 ] && rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
     else
-        log_info "Свои контроллеры LuCI пропущены: нет AdGuardHome, sing-box или Lua-рантайма LuCI"
+        log_info "Свои контроллеры LuCI пропущены: нет Lua-рантайма LuCI"
     fi
 fi
 
