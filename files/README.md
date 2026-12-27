@@ -425,6 +425,7 @@ cp /etc/apk/repositories.d/distfeeds.list.bak /etc/apk/repositories.d/distfeeds.
 |------|------|
 | `sing-box.tar.gz`, `sing-box` | `/usr/bin/sing-box` (сервис sing-box останавливается). Если стоит пакет `sing-box-forkop` (ядро forkop 2.x), не ставится: forkop на другом sing-box не запускается, файл остаётся в `/root/apps` |
 | `AdGuardHome` | `/usr/bin/AdGuardHome` (сервис останавливается) |
+| `edge-panel.tar.gz` | страница состояния роутера `/edge/` и её служба: `/usr/sbin/edge-panel`, `/etc/init.d/edge-panel`, `/www/cgi-bin/edge-panel`, `/www/edge/`. Архив распаковывается в `/`, затем `edge-panel install`. Если WAN — PPPoE, ставится и `/etc/hotplug.d/iface/05-wan-log` (журнал обрывов `/root/wan-outages.log`). В варианте switch не ставится, архив удаляется. Подписи портов — в `/root/edge-panel/ports` на роутере, строка «порт подпись» |
 
 Исходный файл удаляется только после успешной установки.
 
