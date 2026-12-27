@@ -429,6 +429,10 @@ cp /etc/apk/repositories.d/distfeeds.list.bak /etc/apk/repositories.d/distfeeds.
 
 Исходный файл удаляется только после успешной установки.
 
+**Свои пункты меню LuCI.** Файлы `*.lua` из `/root/apps/luci-controllers/` (папка есть только на роутере) копируются в
+`/usr/lib/lua/luci/controller/`, если там ещё нет файла с таким именем и есть Lua-рантайм LuCI. `adguardhome_net.lua`
+пропускается без AdGuard Home, `yacd.lua` — без sing-box. Исходные файлы не удаляются.
+
 **Закрепление пакетов с подменённым бинарником.** Скачанный при сборке sing-box (`sb` = версия, extended,
 podkop-engine) и AdGuard Home (`agh` = latest или номер выпуска), как и бинарники из `/root/apps/`, лежат поверх пакета из
 фида: пакет в базе своей версии, а `/usr/bin` — другой. `apk upgrade` поставил бы новый пакет и вернул бинарник
