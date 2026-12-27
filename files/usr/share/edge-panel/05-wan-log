@@ -1,0 +1,115 @@
+#!/bin/sh
+# /etc/hotplug.d/iface/05-wan-log — журнал обрывов интернета (RB5009 edge)
+#
+# Зачем: при обрыве dnsmasq за полминуты забивает системный журнал, и причина
+# из него вытесняется. Здесь она сохраняется отдельно, в /root/wan-outages.log.
+# Только наблюдает: сеть не перезапускает, настройки не меняет.
+#
+# Запускает система сама, когда wan пропал, не смог подняться или поднялся.
+# Как читать:
+#   ОБРЫВ       ниже последние строки pppd: «No response to … echo-requests» —
+#               провайдер замолчал, «Modem hangup» — сессию закрыл провайдер,
+#               «Terminating on signal 15» — переподключил сам роутер
+#               (wan-refresh.sh в 04:30, сторож или кнопка в LuCI)
+#   НЕТ ОТВЕТА  провайдер не ответил на поиск. Счётчики — с прошлой записи:
+#               «адресных» — пришло одному устройству (обычно этому роутеру),
+#               «общих» — рассылка всем в сети провайдера,
+#               «отправлено» — ушло из гнезда к провайдеру.
+#               «кабель: нет» — пропал линк в гнезде
+#   ПОДНЯЛСЯ    сколько не было интернета с момента, когда pppd заметил обрыв
+#               (замечает он с задержкой до 50 с, keepalive '5 10')
+#   ОБМЕН       сколько запросов ушло и сколько ответов пришло за обрыв, ниже —
+#               первые и последние пакеты, только этого роутера. Порядок: PADI
+#               (ищу сервер) → PADO (сервер ответил) → PADR (прошу сессию) →
+#               PADS (сессия выдана), PADT — сессия закрыта, LCP — служебные
+#               пакеты внутри сессии. PADI есть, а PADO появился только в конце —
+#               провайдер молчал; PADO есть, а сессии нет — смотреть роутер.
+#               Логина и пароля в этих пакетах нет, другие не пишутся.
+#   СОСЕДИ      сколько других абонентов в эти минуты тоже искали сервер.
+#               Намного больше, чем в обычное время, — обрыв не только у вас.
+# Удалить: rm /etc/hotplug.d/iface/05-wan-log
+
+[ "$INTERFACE" = wan ] || exit 0
+case "$ACTION" in ifdown|ifup-failed|ifup) ;; *) exit 0 ;; esac
+
+LOG=/root/wan-outages.log
+ST=/tmp/wan-outage          # время начала обрыва и счётчики пакетов
+CAP=/tmp/wan-outage.cap     # обмен с сервером PPPoE за текущий обрыв
+CPID=/tmp/wan-outage.pid    # tcpdump, который его пишет
+MAX=2000                    # строк в журнале
+P=$(uci -q get network.wan.device); S=/sys/class/net/$P
+
+up=$(cut -d. -f1 /proc/uptime)
+# Счётчики гнезда: адресные, общие (broadcast + multicast), отправленные
+cnt=$(ethtool -S "$P" 2>/dev/null | awk '
+    $1 == "in_unicast:" { u = $2 }
+    $1 == "in_broadcasts:" || $1 == "in_multicasts:" { b += $2 }
+    $1 ~ /^out_(unicast|broadcasts|multicasts):$/ { o += $2 }
+    END { printf "%.0f %.0f %.0f", u, b, o }')
+if [ "$(cat "$S/carrier" 2>/dev/null)" = 1 ]; then link=есть; else link=нет; fi
+port="$P кабель: $link, смен линка: $(cat "$S/carrier_changes" 2>/dev/null), ошибок приёма: $(cat "$S/statistics/rx_errors" 2>/dev/null)"
+t0=; u0=; b0=; o0=; [ -f "$ST" ] && read -r t0 u0 b0 o0 < "$ST"
+now=$(date '+%F %T')
+
+cap_alive() { [ -f "$CPID" ] && grep -q tcpdump "/proc/$(cat "$CPID")/cmdline" 2>/dev/null; }
+cap_start() {       # запросы соседей идут по 3 в секунду, поэтому запись до ~1 МБ
+    command -v tcpdump >/dev/null || return 0
+    cap_alive && return 0
+    [ "$(wc -c 2>/dev/null < "$CAP" || echo 0)" -gt 1000000 ] && return 0
+    tcpdump -i "$P" -nn -e -tttt -l -c 3000 \
+        'ether proto 0x8863 or (ether proto 0x8864 and ether[20:2] = 0xc021)' </dev/null >> "$CAP" 2>/dev/null &
+    echo $! > "$CPID"
+}
+cap_report() {
+    cap_alive && { sleep 1; kill "$(cat "$CPID")" 2>/dev/null; }
+    if [ -s "$CAP" ]; then
+        awk -v me="$(cat "$S/address")" '
+            NF < 5 { next }
+            { to = $5; sub(/,$/, "", to) }
+            $3 != me && to != me {
+                if (/ PADI/) { a++; if (!($3 in seen)) { seen[$3]; m++ } }
+                next
+            }
+            { n++; l[n] = $0 }
+            / PADI/ { i++ } / PADO/ { o++ } / PADR/ { r++ } / PADS/ { s++ } / PADT/ { t++ } / LCP/ { c++ }
+            END {
+                printf "    ОБМЕН: PADI %d, PADO %d, PADR %d, PADS %d, PADT %d, LCP %d\n", i, o, r, s, t, c
+                printf "    СОСЕДИ: запросов PADI %d, устройств %d\n", a, m
+                for (k = 1; k <= n; k++) {
+                    if (k <= 6 || k > n - 12) print "    " l[k]
+                    else if (k == 7) print "    ..."
+                }
+            }' "$CAP" >> "$LOG"
+    fi
+    rm -f "$CAP" "$CPID"
+}
+
+case "$ACTION" in
+ifdown)
+    cap_start
+    echo "$up $cnt" > "$ST"
+    {
+        echo "$now ОБРЫВ       $port"
+        # Строки не обрезать: cut режет русские буквы пополам, и редактор
+        # после этого показывает весь файл иероглифами
+        logread 2>/dev/null | grep -E "pppd\[|WAN-REBOOT|[ ']$P[:'].*[Ll]ink" | tail -n 8 | sed 's/^/    /'
+    } >> "$LOG"
+    ;;
+ifup-failed)
+    cap_start
+    set -- $cnt
+    echo "${t0:-$up} $cnt" > "$ST"
+    echo "$now НЕТ ОТВЕТА  $port, пришло адресных: $(($1 - ${u0:-$1})), общих: $(($2 - ${b0:-$2})), отправлено: $(($3 - ${o0:-$3}))" >> "$LOG"
+    ;;
+ifup)
+    [ -n "$t0" ] && d="через $((up - t0)) с" || d="после загрузки"
+    echo "$now ПОДНЯЛСЯ    $d, $port" >> "$LOG"
+    cap_report
+    rm -f "$ST"
+    ;;
+esac
+
+if [ "$(wc -l < "$LOG")" -gt "$MAX" ]; then
+    tail -n "$MAX" "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+fi
+exit 0
