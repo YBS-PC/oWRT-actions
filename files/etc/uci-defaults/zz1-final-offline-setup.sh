@@ -344,9 +344,21 @@ if [ -f /root/apps/sing-box ] && [ ! -f /usr/share/sing-box-forkop/version ]; th
     rm /root/apps/sing-box
 fi
 
-# Установка архивированных локальных файлов
+# Страница состояния роутера /edge/ (edge-panel) из архива.
+# Архив после установки удаляется: /root часто целиком вписан в
+# /etc/sysupgrade.conf, и архив прежней прошивки из резервной копии иначе
+# лёг бы поверх нового, а запуск в режиме maintenance возвращал бы старую
+# версию. В варианте switch страница не нужна: там нет WAN.
 if [ -f /root/apps/edge-panel.tar.gz ]; then
-    tar xzf /root/apps/edge-panel.tar.gz -C / && edge-panel install
+    if [ "$CURRENT_VARIANT" = "switch" ]; then
+        log_info "edge-panel не ставим: вариант switch"
+        rm -f /root/apps/edge-panel.tar.gz
+    elif run_cmd "Распаковка edge-panel" tar -xzf /root/apps/edge-panel.tar.gz -C / \
+         && run_cmd "Установка edge-panel" /usr/sbin/edge-panel install; then
+        rm -f /root/apps/edge-panel.tar.gz
+    else
+        log_err "edge-panel не установлен, архив сохранён"
+    fi
 fi
 
 if [ -f /root/apps/AdGuardHome ]; then
