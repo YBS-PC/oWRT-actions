@@ -25,7 +25,8 @@ echo -e "\nsrc-git internetdetector https://github.com/gSpotx2f/luci-app-interne
 # =========================================================
 # bandix и bandix-plus: со сборкой с патчами (apply_patches) — с коммита из
 # patches/feeds/<фид>/BASE, на котором сняты патчи; без патчей — последний
-# коммит автора.
+# коммит автора. Сейчас отключены (строки ниже закомментированы): трафик
+# устройств показывает edge-panel. Как вернуть — config/WRT.config.
 bandix_feed() {   # <фид> <URL>
     local _c=""
     [ "$M_PATCHES" = "true" ] && _c=$(grep -m1 -oE '^[0-9a-f]{40}' "$GITHUB_WORKSPACE/patches/feeds/$1/BASE" 2>/dev/null)
@@ -36,10 +37,10 @@ bandix_feed() {   # <фид> <URL>
         echo -e "\nsrc-git $1 $2" >> feeds.conf.default
     fi
 }
-bandix_feed bandix https://github.com/timsaya/openwrt-bandix.git
-bandix_feed luciappbandix https://github.com/timsaya/luci-app-bandix.git
-bandix_feed bandixplus https://github.com/timsaya/openwrt-bandix-plus.git
-bandix_feed luciappbandixplus https://github.com/timsaya/luci-app-bandix-plus.git
+# bandix_feed bandix https://github.com/timsaya/openwrt-bandix.git
+# bandix_feed luciappbandix https://github.com/timsaya/luci-app-bandix.git
+# bandix_feed bandixplus https://github.com/timsaya/openwrt-bandix-plus.git
+# bandix_feed luciappbandixplus https://github.com/timsaya/luci-app-bandix-plus.git
 # =========================================================
 
 # =========================================================

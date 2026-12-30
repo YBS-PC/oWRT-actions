@@ -10,7 +10,8 @@
 #    серии выше по порядку, коммит в первой строке BASE, таблица и числа
 #    патчей в patches/README.md.
 # 2. Серии патчей и репозитории авторов (адрес и ветка — из таблицы в
-#    patches/README.md, без ветки — ветка автора по умолчанию):
+#    patches/README.md, без ветки — ветка автора по умолчанию), кроме
+#    фидов, отключённых в sh/WRT-part1.sh:
 #    - коммит из BASE: серия ложится по очереди, «хеш до» каждого файла
 #      совпадает (sh/patch-drift.sh) — иначе ошибка;
 #    - там же файлы ucode из патчей компилируются ucode из OpenWrt 25.12
@@ -190,6 +191,10 @@ impact() {
     esac
 }
 
+# Фид отключён в сборке (строка bandix_feed в sh/WRT-part1.sh закомментирована):
+# его серия хранится на будущее, с кодом автора не сверяется.
+feed_off() { grep -qE "^[[:space:]]*#[[:space:]]*bandix_feed ${1#feeds/} " sh/WRT-part1.sh; }
+
 # Папка пакета в репозитории автора (у фида LuCI — подкаталог).
 subdir() {
     case "$1:$2" in
@@ -324,6 +329,13 @@ for _s in "${SERIES[@]}"; do
     _base=$(head -n 1 "${_dir}BASE" 2>/dev/null | tr -d '\r')
     # Без строки в таблице или без коммита в BASE — ошибка уже записана выше.
     if [ -z "${_repo:-}" ] || ! [[ "$_base" =~ ^[0-9a-f]{40}$ ]]; then continue; fi
+    if feed_off "$_s"; then
+        echo "  $_s: фид отключён в сборке, серия не проверяется"
+        # shellcheck disable=SC2016  # обратные кавычки — разметка Markdown
+        printf '| `%s` | [%s](https://github.com/%s) | `%s` | — | отключён в сборке |\n' \
+            "$_s" "$_repo" "$_repo" "${_base:0:7}" >> "$WORK/series.md"
+        continue
+    fi
     _url="https://github.com/$_repo.git"
     _sub=$(subdir "$_s" "$_repo")
     if ! _ls=$(retry git ls-remote --symref "$_url" HEAD 2>/dev/null); then
