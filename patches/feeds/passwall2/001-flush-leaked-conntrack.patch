@@ -19,10 +19,10 @@ redirect (по умолчанию) он попадает в redirect, соеди
 Проверено в сетевых пространствах имён с conntrack-tools 1.4.8.
 ---
 diff --git a/luci-app-passwall2/root/usr/share/passwall2/app.sh b/luci-app-passwall2/root/usr/share/passwall2/app.sh
-index 8bb931b..df3782c 100755
+index 745de13..c025f35 100755
 --- a/luci-app-passwall2/root/usr/share/passwall2/app.sh
 +++ b/luci-app-passwall2/root/usr/share/passwall2/app.sh
-@@ -929,6 +929,15 @@ start() {
+@@ -941,6 +941,15 @@ start() {
  		else
  			source $APP_PATH/${USE_TABLES}.sh start
  			set_cache_var "USE_TABLES" "$USE_TABLES"

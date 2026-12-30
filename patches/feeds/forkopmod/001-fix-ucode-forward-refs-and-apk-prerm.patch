@@ -9,7 +9,7 @@ Content-Transfer-Encoding: 8bit
 
 ucode связывает имя функции в момент её объявления. Если функция A
 вызывает функцию B, объявленную ниже в том же файле, A получает null и
-падает с «left-hand side is not a function». Таких мест 14.
+падает с «left-hand side is not a function». Таких мест 16.
 Часть мест автор исправил сам (в singbox/generator.uc — исключённые
 устройства, восстановление входа OpenConnect и dns_action_server_tag; в
 config/validator.uc — uci_core); остальные на месте:
@@ -26,6 +26,9 @@ config/validator.uc — uci_core); остальные на месте:
   server/service.uc      safe_filename_string
   diagnostics/runtime.uc remember_probe_delay — задержки узлов группы
                          Xray (remember_group_probe)
+  xray/home_panel.uc     remember_error, person_of — ответ панели с
+                         ошибкой: вместо её текста интерфейс показывал
+                         «left-hand side is not a function»
   service/lifecycle.uc   log_message — сообщение после сброса соединений
                          FakeIP (drop_stale_fakeip_connections) при
                          старте: исключение прерывает старт до перехвата
@@ -39,29 +42,36 @@ status_view» в start_test) вместо {"success": true, "message":
 интервале и кэше списков во флеше вызывает list_update_if_due,
 объявленную ниже.
 
+Ещё две функции в components/action.uc автор вызывает, но не объявил
+вовсе: array_or_empty и str_endswith. Из-за этого список версий
+sing-box-extended («list_versions») падал с той же ошибкой. Добавлены
+такими же, как в components/updater.uc.
+
 Функции перенесены без изменения кода (list_update_if_missing —
 ниже list_update_if_due, start_test — ниже status_view). После патча
 вызовов до объявления нет (кроме filter() в routing/list_cache.uc: там
 вызов до объявления берёт встроенную filter() ucode с тем же
-результатом). Проверено ucode обеих версий из OpenWrt 25.12: все 84
-файла ucode компилируются.
+результатом). Проверено ucode обеих версий из OpenWrt 25.12: все 86
+файлов ucode компилируются.
 
 prerm: с apk (OpenWrt 25.12+) тело Package/forkop/prerm встраивается в
 общий /bin/sh-скрипт pre-deinstall, поэтому ucode-код там — синтаксическая
 ошибка, и «apk del forkop» падал. Переписан на POSIX sh, логика прежняя.
 
-Тесты проекта (обе версии ucode): с патчем из 96 проходят 93.
-installer_owner.sh и sing_box_runtime.sh падают и без патча (среда
-проверки); package_lifecycle.sh требует ucode-обработчик в Makefile, а
-prerm выше нарочно на sh. Места выше тестами не покрыты.
+Тесты проекта (обе версии ucode): из 97 не проходят home_access.sh и
+installer_owner.sh, они падают и без патча (среда проверки);
+xray_geodata.sh иногда не укладывается во время, тоже и без патча;
+package_lifecycle.sh требует ucode-обработчик в Makefile, а prerm выше
+нарочно на sh. Места выше тестами не покрыты; ответ панели с ошибкой
+проверен на поддельной панели, список версий — на поддельном ответе
+GitHub.
 
-Перевыпуск: код патча прежний; у автора изменились Makefile,
-diagnostics/runtime.uc, nft/apply.uc, service/lifecycle.uc,
-service/state.uc и service/ui.uc — перенесены строки index и номера
-строк.
+Перевыпуск: добавлен xray/home_panel.uc (новый у автора); в nft/apply.uc
+и service/state.uc автор изменил другие места — перенесены строки index и
+номера строк.
 ---
  forkop/Makefile                                    | 12 ++--
- forkop/files/usr/lib/components/action.uc          |  8 ++-
+ forkop/files/usr/lib/components/action.uc          | 18 ++++-
  forkop/files/usr/lib/components/updates.uc         | 40 +++++------
  forkop/files/usr/lib/diagnostics/runtime.uc        | 42 ++++++------
  forkop/files/usr/lib/nft/apply.uc                  | 10 +--
@@ -71,7 +81,8 @@ service/state.uc и service/ui.uc — перенесены строки index и
  forkop/files/usr/lib/service/lifecycle.uc          | 10 +--
  forkop/files/usr/lib/service/state.uc              | 18 ++---
  forkop/files/usr/lib/service/ui.uc                 | 42 ++++++------
- 11 files changed, 157 insertions(+), 153 deletions(-)
+ forkop/files/usr/lib/xray/home_panel.uc            | 22 +++---
+ 12 files changed, 178 insertions(+), 164 deletions(-)
 
 diff --git a/forkop/Makefile b/forkop/Makefile
 index d8a6f71e..55bebe4a 100644
@@ -97,10 +108,27 @@ index d8a6f71e..55bebe4a 100644
  
  define Package/forkop/postinst
 diff --git a/forkop/files/usr/lib/components/action.uc b/forkop/files/usr/lib/components/action.uc
-index 5210a316..45f91c8c 100644
+index 5210a316..e0f4efb0 100644
 --- a/forkop/files/usr/lib/components/action.uc
 +++ b/forkop/files/usr/lib/components/action.uc
-@@ -1557,6 +1557,10 @@ function fail_package_sing_box_install(action, tiny, reason, current_version, la
+@@ -34,6 +34,16 @@ function as_string(value) {
+     return value == null ? "" : "" + value;
+ }
+ 
++function array_or_empty(value) {
++    return type(value) == "array" ? value : [];
++}
++
++function str_endswith(value, suffix) {
++    value = as_string(value);
++    suffix = as_string(suffix);
++    return length(value) >= length(suffix) && substr(value, length(value) - length(suffix)) == suffix;
++}
++
+ function shell_quote(value) {
+     return "'" + replace(as_string(value), /'/g, "'\\''") + "'";
+ }
+@@ -1557,6 +1567,10 @@ function fail_package_sing_box_install(action, tiny, reason, current_version, la
      action_fail("sing_box", action, prefix + " " + reason + " and previous sing-box variant could not be restored", current_version, latest_version);
  }
  
@@ -111,7 +139,7 @@ index 5210a316..45f91c8c 100644
  function install_sing_box_extended_package(action, requested_tag) {
      init_tmp_dir() || action_fail("sing_box", action, "Failed to create temporary directory");
      let current_version = sing_box_runtime_output("version", []);
-@@ -1638,7 +1642,7 @@ function install_sing_box_extended_package(action, requested_tag) {
+@@ -1638,7 +1652,7 @@ function install_sing_box_extended_package(action, requested_tag) {
      action_success("sing_box", action, "sing-box-extended has been installed", new_version, latest_version, new_version == current_version ? 0 : 1, "latest", release.release_url);
  }
  
@@ -120,7 +148,7 @@ index 5210a316..45f91c8c 100644
      if (!compressed) {
          install_sing_box_extended_package(action, requested_tag);
          return;
-@@ -1779,7 +1783,7 @@ function install_sing_box_extended(action, compressed, requested_tag) {
+@@ -1779,7 +1793,7 @@ function install_sing_box_extended(action, compressed, requested_tag) {
      clear_version_caches();
      updates_log("Installed " + label + " " + (new_version != "" ? new_version : "unknown"));
      action_success("sing_box", action, label + " has been installed", new_version, latest_version, 1, "latest", release.release_url);
@@ -262,10 +290,10 @@ index 409625a4..472dc286 100644
      let base_url = clash_api_url();
      let test_url = latency_test_url();
 diff --git a/forkop/files/usr/lib/nft/apply.uc b/forkop/files/usr/lib/nft/apply.uc
-index b45c4a76..cc3a7f38 100644
+index 9dc4cac1..0fd4d684 100644
 --- a/forkop/files/usr/lib/nft/apply.uc
 +++ b/forkop/files/usr/lib/nft/apply.uc
-@@ -2652,11 +2652,6 @@ function apply_hostname_key(value) {
+@@ -2705,11 +2705,6 @@ function apply_hostname_key(value) {
      return value;
  }
  
@@ -277,7 +305,7 @@ index b45c4a76..cc3a7f38 100644
  function apply_lease_paths() {
      return [
          "/tmp/dhcp.leases",
-@@ -2719,6 +2714,11 @@ function apply_ips_from_lease_name(name) {
+@@ -2772,6 +2767,11 @@ function apply_ips_from_lease_name(name) {
      return index.name_to_ips[wanted];
  }
  
@@ -514,7 +542,7 @@ index 73caf92e..ed090b9e 100644
      return {
          FORKOP_CONFIG_NAME: CONFIG_NAME,
 diff --git a/forkop/files/usr/lib/service/state.uc b/forkop/files/usr/lib/service/state.uc
-index 63460e20..658de1bf 100644
+index 8e5e6ce7..6aafe09b 100644
 --- a/forkop/files/usr/lib/service/state.uc
 +++ b/forkop/files/usr/lib/service/state.uc
 @@ -286,6 +286,15 @@ function lock_dir_write_owner(lock_dir, owner_pid) {
@@ -630,6 +658,60 @@ index ccd7d940..2509abcf 100644
  function forkop_running() {
      return module_success(LIB_DIR + "/service/state.uc", [
          "forkop-stably-running",
+diff --git a/forkop/files/usr/lib/xray/home_panel.uc b/forkop/files/usr/lib/xray/home_panel.uc
+index 117fa121..53fbe050 100644
+--- a/forkop/files/usr/lib/xray/home_panel.uc
++++ b/forkop/files/usr/lib/xray/home_panel.uc
+@@ -286,6 +286,12 @@ function login(panel, user, pass, otp) {
+         csrf = fresh;
+ }
+ 
++function remember_error() {
++    let payload = parse_body();
++    if (type(payload) == "object" && trim(payload.msg) != "")
++        panel_error = trim(payload.msg);
++}
++
+ function api_get(panel, paths) {
+     for (let path in paths) {
+         curl("GET", panel + path, "", "");
+@@ -299,12 +305,6 @@ function api_get(panel, paths) {
+     return null;
+ }
+ 
+-function remember_error() {
+-    let payload = parse_body();
+-    if (type(payload) == "object" && trim(payload.msg) != "")
+-        panel_error = trim(payload.msg);
+-}
+-
+ function api_post_json(panel, paths, value) {
+     fs.writefile(work + "/post.json", sprintf("%J", value));
+     for (let path in paths) {
+@@ -556,11 +556,6 @@ function find_remark(list, remark) {
+     return null;
+ }
+ 
+-function client_of(item) {
+-    let person = person_of(item);
+-    return as_string(person.id);
+-}
+-
+ function person_of(item) {
+     if (type(item) != "object")
+         return {};
+@@ -571,6 +566,11 @@ function person_of(item) {
+     return clients[0];
+ }
+ 
++function client_of(item) {
++    let person = person_of(item);
++    return as_string(person.id);
++}
++
+ function reverse_tag_of(person) {
+     if (type(person) != "object")
+         return "";
 -- 
 2.43.0
 

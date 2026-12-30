@@ -5,7 +5,8 @@
 // «Изменить» каждой таблицы и его вкладки; ничего не сохраняется.
 // Ошибка — исключение JavaScript, ответ сервера 4xx/5xx, красное сообщение
 // LuCI, страница или окно, которые не открылись. Снимок страницы с ошибкой —
-// в каталоге. Вывод: «СТРАНИЦА …», «ОШИБКА …»; код 1 — есть ошибки.
+// в каталоге. Так же — страница /edge/ (files/root/apps/edge-panel.tar.gz), в
+// ней ошибка — и сообщение в консоли. Вывод: «СТРАНИЦА …», «ОШИБКА …»; код 1 — есть ошибки.
 //=================================================
 'use strict';
 const fs = require('fs');
@@ -103,6 +104,14 @@ function pages(node, path, out) {
 		return false;
 	});
 	let bad = 0;
+	const report = async (path) => {
+		if (!errs.length)
+			return;
+		bad++;
+		await page.screenshot({ path: `${shots}/${path.replace(/\//g, '_')}.png`, fullPage: true }).catch(() => { });
+		for (const m of errs)
+			console.log(`ОШИБКА страница ${path}: ${m}`);
+	};
 
 	// Перевод из патчей проверяется, только если страницы на русском
 	if (await page.evaluate(() => document.documentElement.lang) !== 'ru') {
@@ -170,12 +179,19 @@ function pages(node, path, out) {
 			console.log(`СТРАНИЦА ${path}: не открылась`);
 		}
 		where = '';
-		if (errs.length) {
-			bad++;
-			await page.screenshot({ path: `${shots}/${path.replace(/\//g, '_')}.png`, fullPage: true }).catch(() => { });
-			for (const m of errs)
-				console.log(`ОШИБКА страница ${path}: ${m}`);
-		}
+		await report(path);
+	}
+
+	if (fs.existsSync('files/root/apps/edge-panel.tar.gz')) {
+		errs = [];
+		page.on('console', (m) => { if (m.type() === 'error') add(`консоль: ${m.text()}`); });
+		const t = Date.now();
+		await page.goto(`${base}/edge/`, { waitUntil: 'load', timeout: WAIT })
+			.then(() => page.waitForFunction(() => /^обновлено/.test(document.querySelector('#upd')?.textContent), null, { timeout: WAIT }))
+			.then(() => console.log(`СТРАНИЦА edge: ${Date.now() - t} мс`))
+			.catch((e) => add(`нет данных роутера: ${e.message.split('\n')[0]}`));
+		await settle(2000);
+		await report('edge');
 	}
 	await browser.close();
 	process.exit(bad ? 1 : 0);
