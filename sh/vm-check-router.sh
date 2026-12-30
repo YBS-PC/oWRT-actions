@@ -4,7 +4,8 @@
 # Запускает sh/vm-check.sh: vm-check-router.sh firstboot|service|detector|logs
 #   firstboot — чем закончились uci-defaults и zz1;
 #   service   — homeproxy с пробными настройками: запуск, DNS, соединение
-#               клиента LAN, счётчики трафика, остановка и повторный запуск;
+#               клиента LAN, счётчики трафика (и в edge-panel), остановка и
+#               повторный запуск;
 #   detector  — internet-detector с открытой страницей;
 #   logs      — ошибки в журналах после всех проверок.
 # Вывод: «ОШИБКА текст», «ВНИМАНИЕ текст», «ЕСТЬ/НЕТ проверка | итог»,
@@ -213,6 +214,12 @@ traffic_ok() {
     done
 }
 traffic_kept() { traffic_get; [ "$_group" -ge 65536 ]; }
+# Страница /edge/: счётчик nftables видит клиента LAN, хотя его соединение ведёт sing-box
+panel_ok() {
+    lan curl -s -m 5 -o /dev/null http://node.example/64k
+    _pan=$(nft list set inet edge_panel down 2>/dev/null | sed -n 's/.*192\.168\.1\.50 counter packets [0-9]* bytes \([0-9]*\).*/\1/p')
+    [ "${_pan:=0}" -ge 65536 ] && curl -s 'http://127.0.0.1/cgi-bin/edge-panel?live' | grep -q '"192\.168\.1\.50":\['
+}
 hp_log() { grep -iE 'error|unable to|fatal|not found' $RUN/homeproxy.log 2>/dev/null | tail -n 3 | tr '\n' ' '; }
 
 service() {
@@ -254,6 +261,13 @@ service() {
             if [ "$_rule" -lt 1000 ] && [ "$_group" -ge 65536 ]; then yes "Счётчики трафика" "правило, группа и узел считаются, сброс действует"
             else no "Счётчики трафика" "после сброса правила — правило: $_rule, группа: $_group"; fi
         fi
+    fi
+
+    if [ -x /usr/sbin/edge-panel ]; then
+        # Метка сверенных часов: без NTP служба начала бы считать только через 10 минут
+        mkdir -p /var/state; touch /var/state/dnsmasqsec; /etc/init.d/edge-panel restart >/dev/null 2>&1
+        if wait_for 30 panel_ok; then yes "Трафик устройств в edge-panel" "клиент LAN считается и через sing-box"
+        else no "Трафик устройств в edge-panel" "после 64 КиБ — счётчик клиента: $_pan"; fi
     fi
 
     # Изменение настроек без перезапуска sing-box и перезагрузка правил firewall
