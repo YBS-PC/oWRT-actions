@@ -97,6 +97,12 @@
   на виртуальный роутер OpenWrt, запускает homeproxy и открывает все
   страницы LuCI; серии остальных вариантов на нём не запускаются.
 
+Фиды `bandix`, `luciappbandix`, `bandixplus` и `luciappbandixplus` сейчас
+отключены: строки `bandix_feed` в `sh/WRT-part1.sh` закомментированы, трафик
+устройств показывает edge-panel. Их патчи хранятся на будущее, сборка их
+пропускает, Check с кодом авторов не сверяет. Как вернуть — в
+`config/WRT.config`.
+
 Для каких коммитов авторов актуальны патчи (из файлов `BASE`):
 
 | Папка | Репозиторий | Коммит | Дата коммита |
@@ -170,8 +176,8 @@
 ### bandix — `feeds/bandix/` (1)
 
 Служба `bandix` из фида [timsaya/openwrt-bandix](https://github.com/timsaya/openwrt-bandix)
-(bandix 0.12.12) — во всех сборках, кроме `clear` (там bandix-plus),
-`crystal_clear` и `switch`.
+(bandix 0.12.12) — сейчас отключена; включённая — во всех сборках, кроме
+`clear` (там bandix-plus), `crystal_clear` и `switch`.
 Сборка с патчами берёт фид с коммита из `BASE` (`sh/WRT-part1.sh`), без
 патчей — с последнего коммита автора.
 
@@ -191,7 +197,8 @@
 ### bandix-plus — `feeds/bandixplus/` (1)
 
 Служба `bandix-plus` из фида [timsaya/openwrt-bandix-plus](https://github.com/timsaya/openwrt-bandix-plus)
-(bandix-plus 0.1.3) — только в `clear`: считает трафик нескольких
+(bandix-plus 0.1.3) — сейчас отключена; включённая — только в `clear`:
+считает трафик нескольких
 интерфейсов сразу (мосты и VLAN локальных сетей, WAN). Какие интерфейсы
 считать, при первой загрузке выбирает zz1 (`files/README.md`, раздел 11).
 Сборка с патчами берёт фид с коммита из `BASE` (`sh/WRT-part1.sh`), без
@@ -435,7 +442,7 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 
 Интерфейс `luci-app-bandix` (Сеть → Bandix) из фида
 [timsaya/luci-app-bandix](https://github.com/timsaya/luci-app-bandix) —
-вместе со службой `bandix`, коммит выбирается так же.
+вместе со службой `bandix` (сейчас отключены), коммит выбирается так же.
 
 Патчи сняты с коммита [`108369b`](https://github.com/timsaya/luci-app-bandix/commit/108369b8da05f01296a3ed0210a2ab60809712e5) от 27.10.2026 (файл `BASE`): на нём серия ложится точно.
 
@@ -476,7 +483,7 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 
 Интерфейс `luci-app-bandix-plus` (Сеть → Bandix Plus) из фида
 [timsaya/luci-app-bandix-plus](https://github.com/timsaya/luci-app-bandix-plus) — вместе со службой
-`bandix-plus` (только `clear`), коммит выбирается так же.
+`bandix-plus` (только `clear`, сейчас отключены), коммит выбирается так же.
 
 Патчи сняты с коммита [`c4f002f`](https://github.com/timsaya/luci-app-bandix-plus/commit/c4f002f74f3a0f4aeb79fb5d35f5a7bbd3392a1f) от 21.10.2026 (файл `BASE`): на нём серия ложится точно.
 
