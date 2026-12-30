@@ -269,7 +269,9 @@ if ! R "sed -i 's|$MIRROR|http://192.168.1.2:$REL_PORT|' /etc/apk/repositories.d
     grep -E "ERROR|required by" "$OUT/vm/apk.log" | head -n 5
     fail "пакеты из репозитория OpenWrt не установились (apk.log)"
 fi
+# /etc/config/luci из luci-base заменяет файл, в который пакет перевода записал язык
 R 'tar -xzf - -C / && for s in /etc/init.d/*; do "$s" enable; done 2>/dev/null; true' < "$W/tree.tgz" &&
+    R "uci set luci.languages.ru='Русский (Russian)'; uci commit luci" </dev/null &&
     R 'cat > /root/vm-check.sh' < sh/vm-check-router.sh || fail "файлы пакетов не скопированы"
 
 #=================================================
@@ -309,7 +311,7 @@ reboot_vm 180 || fail "роутер не загрузился после zz1 (co
 #=================================================
 say "6. homeproxy с пробными настройками"
 #=================================================
-router service 240
+router service 300
 router detector 60
 
 #=================================================
@@ -331,5 +333,7 @@ else row "Страницы LuCI" "❌ открыто $_np, ошибок $_nb"; f
 
 router logs 60
 R 'logread' </dev/null > "$OUT/vm/logread.txt" 2>/dev/null
-R 'cat /var/run/homeproxy/homeproxy.log' </dev/null > "$OUT/vm/homeproxy.log" 2>/dev/null
+for _l in homeproxy.log sing-box-c.log dns-journal.log; do
+    R "cat /var/run/homeproxy/$_l" </dev/null > "$OUT/vm/$_l" 2>/dev/null
+done
 report

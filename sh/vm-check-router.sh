@@ -4,7 +4,7 @@
 # Запускает sh/vm-check.sh: vm-check-router.sh firstboot|service|detector|logs
 #   firstboot — чем закончились uci-defaults и zz1;
 #   service   — homeproxy с пробными настройками: запуск, DNS, соединение
-#               клиента LAN, остановка и повторный запуск;
+#               клиента LAN, счётчики трафика, остановка и повторный запуск;
 #   detector  — internet-detector с открытой страницей;
 #   logs      — ошибки в журналах после всех проверок.
 # Вывод: «ОШИБКА текст», «ВНИМАНИЕ текст», «ЕСТЬ/НЕТ проверка | итог»,
@@ -73,6 +73,7 @@ UCI
     /etc/init.d/network reload
     mkdir -p /tmp/inet /tmp/netns-lan
     echo "vm-check" > /tmp/inet/index.html
+    head -c 65536 /dev/zero > /tmp/inet/64k
     printf '%s\n' '! Title: vm-check' '||ads.example^' '@@||ok.ads.example^' > /tmp/inet/list.txt
     ip netns exec inet uhttpd -p $OUTIP:80 -h /tmp/inet
     # --local: на AAAA — пустой ответ, а не REFUSED
@@ -90,6 +91,7 @@ set homeproxy.config.routing_mode='custom'
 set homeproxy.config.main_node='nil'
 set homeproxy.config.ipv6_support='0'
 set homeproxy.config.log_level='info'
+set homeproxy.config.traffic='1'
 set homeproxy.routing.default_outbound='direct-out'
 set homeproxy.routing.default_outbound_dns='d_up'
 set homeproxy.dns.default_server='d_up'
@@ -174,9 +176,43 @@ UCI
 }
 
 answers() { ask "$1" | grep -q "$OUTIP"; }
-blocks()  { answers site.example && ! answers "$1"; }
-# Журнал заново подключается к sing-box после смены списка: запрос повторяется
-journal_blocked() { ask ads.example >/dev/null; grep -q '"ads.example".*"blocked"' $RUN/dns-journal.log; }
+# Проверки ниже повторяет wait_for. Список AdGuard скачивается после запуска, и
+# homeproxy применяет его: DNS и соединения при этом ненадолго пропадают, а
+# журнал подключается к sing-box заново. Поэтому блокировка — это отказ
+# (REFUSED), а не молчание.
+blocks()  { ask "$1" | grep -q REFUSED; }
+dns_ok() {
+    _bad=
+    answers site.example || _bad="$_bad обычное имя;"
+    answers a.back.example || _bad="$_bad правило с резервными серверами;"
+    blocks ads.example || _bad="$_bad домен из списка AdGuard не заблокирован;"
+    answers ok.ads.example || _bad="$_bad исключение @@ из списка AdGuard;"
+    [ -z "$_bad" ]
+}
+pages_ok() {
+    _page=$(lan curl -s -m 10 http://site.example/ 2>&1); _node=$(lan curl -s -m 20 http://node.example/ 2>&1)
+    [ "$_page" = vm-check ] && [ "$_node" = vm-check ]
+}
+journal_ok() {
+    ask site.example >/dev/null; ask ads.example >/dev/null
+    grep -q '"site.example"' $RUN/dns-journal.log && grep -q '"ads.example".*"blocked"' $RUN/dns-journal.log
+}
+# Принято через правило, группу Fallback и её второй узел («Напрямую»).
+# Запрос нужен, чтобы sing-box прислал новые данные.
+traffic_get() {
+    lan curl -s -m 5 -o /dev/null http://site.example/
+    _tr=$(ubus call luci.homeproxy traffic 2>/dev/null)
+    set -- "$(echo "$_tr" | jsonfilter -e '@.rules.rr_own[0]')" "$(echo "$_tr" | jsonfilter -e '@.groups.r_fb[0]')" \
+           "$(echo "$_tr" | jsonfilter -e '@.nodes["direct-out"][0]')"
+    _rule=${1:-0}; _group=${2:-0}; _direct=${3:-0}
+}
+traffic_ok() {
+    traffic_get
+    for _v in "$_rule" "$_group" "$_direct"; do
+        [ "$_v" -ge 65536 ] && [ "$_v" -lt 70000 ] || return 1
+    done
+}
+traffic_kept() { traffic_get; [ "$_group" -ge 65536 ]; }
 hp_log() { grep -iE 'error|unable to|fatal|not found' $RUN/homeproxy.log 2>/dev/null | tail -n 3 | tr '\n' ' '; }
 
 service() {
@@ -195,26 +231,30 @@ service() {
         no "homeproxy запускается" "sing-box не работает или DNS не отвечает: $(hp_log)$(tail -n 2 $RUN/sing-box-c.log 2>/dev/null | tr '\n' ' ')$(tail -n 2 /tmp/start.log | tr '\n' ' ')"
         return
     fi
-    # Список AdGuard скачивается после запуска, потом homeproxy применяет его
-    wait_for 60 blocks ads.example
 
-    _bad=
-    answers site.example || _bad="$_bad обычное имя;"
-    answers a.back.example || _bad="$_bad правило с резервными серверами;"
-    answers ads.example && _bad="$_bad домен из списка AdGuard не заблокирован;"
-    answers ok.ads.example || _bad="$_bad исключение @@ из списка AdGuard;"
-    if [ -z "$_bad" ]; then yes "DNS для LAN" "отвечает, список AdGuard блокирует, исключение действует"
+    if wait_for 45 dns_ok; then yes "DNS для LAN" "отвечает, список AdGuard блокирует, исключение действует"
     else no "DNS для LAN" "не так:$_bad"; fi
 
-    _page=$(lan curl -s -m 10 http://site.example/ 2>&1); _node=$(lan curl -s -m 20 http://node.example/ 2>&1)
+    wait_for 5 pages_ok
     if [ "$_page" != vm-check ]; then no "Соединение клиента LAN" "страница не открылась: $_page"
     elif ! grep -qE 'inbound/(redirect|tproxy|tun|mixed)' $RUN/sing-box-c.log; then no "Соединение клиента LAN" "прошло мимо sing-box"
     elif [ "$_node" != vm-check ]; then no "Соединение клиента LAN" "через группу Fallback не открылась (первый узел не отвечает): $_node"
     else yes "Соединение клиента LAN" "идёт через sing-box, группа Fallback перешла на второй узел"; fi
 
-    _j=$RUN/dns-journal.log
-    if wait_for 15 journal_blocked && grep -q '"site.example"' $_j; then yes "Журнал DNS" "запросы и блокировки записаны"
+    if wait_for 20 journal_ok; then yes "Журнал DNS" "запросы и блокировки записаны"
     else no "Журнал DNS" "нет записи о запросе или блокировке"; fi
+
+    if [ ! -s $RUN/traffic.json ]; then
+        note "счётчики трафика не проверены: $(grep 'Traffic counters' $RUN/homeproxy.log | tail -n 1 | cut -d']' -f2-)"
+    else
+        lan curl -s -m 20 -o /dev/null http://node.example/64k
+        if ! wait_for 20 traffic_ok; then no "Счётчики трафика" "после 64 КиБ — правило: $_rule, группа: $_group, узел: $_direct"
+        else
+            ubus call luci.homeproxy traffic_reset '{"table":"rules","rows":["rr_own"]}' >/dev/null 2>&1; traffic_get
+            if [ "$_rule" -lt 1000 ] && [ "$_group" -ge 65536 ]; then yes "Счётчики трафика" "правило, группа и узел считаются, сброс действует"
+            else no "Счётчики трафика" "после сброса правила — правило: $_rule, группа: $_group"; fi
+        fi
+    fi
 
     # Изменение настроек без перезапуска sing-box и перезагрузка правил firewall
     _pid=$(pgrep -f 'sing-box.*run' | head -n 1)
@@ -238,6 +278,7 @@ service() {
     uci set homeproxy.dr_fb.enabled='1'; uci commit homeproxy
     /etc/init.d/homeproxy start >/dev/null 2>&1
     wait_for 60 answers site.example || no "Повторный запуск homeproxy" "DNS не отвечает: $(hp_log)"
+    [ ! -s $RUN/traffic.json ] || wait_for 10 traffic_kept || no "Счётчики трафика" "после остановки и запуска — группа: $_group"
 }
 
 # internet-detector в режиме «Web UI only»: страница открыта, ответ приходит

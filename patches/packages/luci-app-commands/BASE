@@ -1,4 +1,4 @@
-f0e78916dcfd91d5a93e26fa04bd8f10bb77fe3f
+fab54ab5f11b0d8018876436bed6b9d0bd6f7b19
 # openwrt/luci, ветка openwrt-25.12: коммит, с которого сняты патчи этой папки.
 # Пакет luci-app-commands берётся из фида LuCI выпуска (OpenWrt или ImmortalWrt), галочка
 # use_base_commit на него не действует. Серия проверена и на openwrt/luci master,

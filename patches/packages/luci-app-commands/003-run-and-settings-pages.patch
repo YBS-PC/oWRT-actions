@@ -22,8 +22,8 @@ Run page (view commands/dashboard):
   lines on or off, following the end, Stop, Copy (also over http),
   Save (the whole output as a file), Run again. A command keeps running
   when the window or the page is closed and can be opened again;
-- confirmation before commands marked so; Download and the public link
-  as before.
+- confirmation before commands marked so; Download (a POST with the CSRF
+  token) and the public link.
 
 Settings page (view commands/config): the rows can be dragged (also by
 touch) to change the order; new options in the edit dialog: description,
@@ -50,13 +50,15 @@ against the versions of openwrt-25.12 and of master (description and
 sortable rows), a newer version leaves the pages of the author in place:
 
 Requires: 002-background-jobs
-Supersedes: ucode/template/commands.ut 5191e4b d3f4344 f7965a1
+Supersedes: ucode/template/commands.ut 5191e4b d3f4344 f7965a1 4c35bbf 0768b14
 Supersedes: htdocs/luci-static/resources/view/commands.js 0161653 44ca5b8
 ---
- .../resources/view/commands/config.js            | 103 +++
- .../resources/view/commands/dashboard.js         | 868 +++++++++++++++++++
- .../usr/share/luci/menu.d/luci-app-commands.json |   8 +-
- 3 files changed, 975 insertions(+), 4 deletions(-)
+ .../resources/view/commands/config.js         | 103 +++
+ .../resources/view/commands/dashboard.js      | 875 ++++++++++++++++++
+ .../luci/menu.d/luci-app-commands_shell.json  |  18 +
+ 3 files changed, 996 insertions(+)
+ create mode 100644 htdocs/luci-static/resources/view/commands/config.js
+ create mode 100644 htdocs/luci-static/resources/view/commands/dashboard.js
 
 diff --git a/htdocs/luci-static/resources/view/commands/config.js b/htdocs/luci-static/resources/view/commands/config.js
 new file mode 100644
@@ -169,10 +171,10 @@ index 0000000..b69c776
 +});
 diff --git a/htdocs/luci-static/resources/view/commands/dashboard.js b/htdocs/luci-static/resources/view/commands/dashboard.js
 new file mode 100644
-index 0000000..8a127c5
+index 0000000..a3893b3
 --- /dev/null
 +++ b/htdocs/luci-static/resources/view/commands/dashboard.js
-@@ -0,0 +1,868 @@
+@@ -0,0 +1,875 @@
 +'use strict';
 +'require view';
 +'require rpc';
@@ -1016,7 +1018,14 @@ index 0000000..8a127c5
 +	download(id) {
 +		const args = this.argsOf(id);
 +
-+		location.href = L.url('admin/system/commands/download', id) + (args ? '?args=' + encodeURIComponent(args) : '');
++		/* the address takes a POST with the token only, as in LuCI */
++		const field = (name, value) => E('input', { 'type': 'hidden', 'name': name, 'value': value });
++		const form = E('form', { 'method': 'post', 'action': L.url('admin/system/commands/download', id), 'style': 'display:none' },
++			[ field('token', L.env.token), args ? field('args', args) : '' ]);
++
++		document.body.appendChild(form);
++		form.submit();
++		form.remove();
 +	},
 +
 +	showLink(id) {
@@ -1041,34 +1050,33 @@ index 0000000..8a127c5
 +	handleSave: null,
 +	handleReset: null
 +});
-diff --git a/root/usr/share/luci/menu.d/luci-app-commands.json b/root/usr/share/luci/menu.d/luci-app-commands.json
-index 3885276..d92b6e6 100644
---- a/root/usr/share/luci/menu.d/luci-app-commands.json
-+++ b/root/usr/share/luci/menu.d/luci-app-commands.json
-@@ -11,11 +11,11 @@
- 	},
- 
- 	"admin/system/commands/dashboard": {
--		"title": "Dashboard",
+diff --git a/root/usr/share/luci/menu.d/luci-app-commands_shell.json b/root/usr/share/luci/menu.d/luci-app-commands_shell.json
+index 348dbb7..317cbbd 100644
+--- a/root/usr/share/luci/menu.d/luci-app-commands_shell.json
++++ b/root/usr/share/luci/menu.d/luci-app-commands_shell.json
+@@ -1,4 +1,22 @@
+ {
++	"admin/system/commands/dashboard": {
 +		"title": "Commands",
- 		"order": 1,
- 		"action": {
--			"type": "template",
--			"path": "commands"
++		"order": 1,
++		"action": {
 +			"type": "view",
 +			"path": "commands/dashboard"
- 		}
- 	},
- 
-@@ -24,7 +24,7 @@
- 		"order": 2,
- 		"action": {
- 			"type": "view",
--			"path": "commands"
++		}
++	},
++
++	"admin/system/commands/config": {
++		"title": "Configure",
++		"order": 2,
++		"action": {
++			"type": "view",
 +			"path": "commands/config"
- 		}
- 	},
- 
++		}
++	},
++
+ 	"admin/system/commands/run/*": {
+ 		"order": 3,
+ 		"action": {
 -- 
 2.43.0
 

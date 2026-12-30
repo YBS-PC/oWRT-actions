@@ -42,19 +42,19 @@ REALITY node only when the core has it and follows the REALITY flag, no
 errors. The share link import and the subscription parser set it from
 support-x25519mlkem768=true and only for REALITY.
 ---
- .../resources/view/homeproxy/node.js          | 10 ++++++++
- po/ru/homeproxy.po                            | 15 ++++++++++++
- root/etc/homeproxy/scripts/generate_client.uc | 23 +++++++++++++++++--
- root/etc/homeproxy/scripts/singbox.uc         | 11 +++++++++
- .../homeproxy/scripts/update_subscriptions.uc |  2 ++
- root/usr/share/rpcd/ucode/luci.homeproxy      |  3 ++-
+ .../luci-static/resources/view/homeproxy/node.js   | 10 ++++++++++
+ po/ru/homeproxy.po                                 | 15 ++++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc      | 23 ++++++++++++++++++++--
+ root/etc/homeproxy/scripts/singbox.uc              | 11 +++++++++++
+ root/etc/homeproxy/scripts/update_subscriptions.uc |  2 ++
+ root/usr/share/rpcd/ucode/luci.homeproxy           |  3 ++-
  6 files changed, 61 insertions(+), 3 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index 3d593422..66451805 100644
+index 19f1ea6..d045ed4 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
-@@ -437,6 +437,9 @@ function parseShareLink(uri, features) {
+@@ -438,6 +438,9 @@ function parseShareLink(uri, features) {
  				tls_reality: (params.get('security') === 'reality') ? '1' : '0',
  				tls_reality_public_key: params.get('pbk') ? decodeURIComponent(params.get('pbk')) : null,
  				tls_reality_short_id: params.get('sid'),
@@ -64,7 +64,7 @@ index 3d593422..66451805 100644
  				tls_utls: features.with_utls ? params.get('fp') : null,
  				vless_flow: ['tls', 'reality'].includes(params.get('security')) ? params.get('flow') : null
  			};
-@@ -1485,6 +1488,13 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+@@ -1488,6 +1491,13 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
  		o.password = true;
  		o.depends('tls_reality', '1');
  		o.modalonly = true;
@@ -79,7 +79,7 @@ index 3d593422..66451805 100644
  	/* TLS config end */
  
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 6355dc32..11e85178 100644
+index 4f450e0..00b013d 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3682,6 +3682,21 @@ msgstr "без изменений"
@@ -105,7 +105,7 @@ index 6355dc32..11e85178 100644
  msgid "Local DNS records"
  msgstr "Локальные DNS-записи"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index d9e038ca..75dfdbc8 100755
+index 2ac6fd3..9785e1b 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
@@ -153,7 +153,7 @@ index d9e038ca..75dfdbc8 100755
  		} : null,
  		transport: (node.transport === 'xhttp') ? xhttp_transport(node) : !isEmpty(node.transport) ? {
 diff --git a/root/etc/homeproxy/scripts/singbox.uc b/root/etc/homeproxy/scripts/singbox.uc
-index 749b96d3..a9fcd89c 100644
+index 749b96d..a9fcd89 100644
 --- a/root/etc/homeproxy/scripts/singbox.uc
 +++ b/root/etc/homeproxy/scripts/singbox.uc
 @@ -74,3 +74,14 @@ export function core_has_xhttp() {
@@ -172,7 +172,7 @@ index 749b96d3..a9fcd89c 100644
 +		'"public_key":"tqhSkeDR6jsqC-BYCnZWBrdL33g705ba8tV5-ZboWTM","support_x25519mlkem768":true}}}]}');
 +};
 diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
-index 96c13d18..01cb5f36 100755
+index 96c13d1..01cb5f3 100755
 --- a/root/etc/homeproxy/scripts/update_subscriptions.uc
 +++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
 @@ -450,6 +450,8 @@ function parse_uri(uri) {
@@ -185,7 +185,7 @@ index 96c13d18..01cb5f36 100755
  				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
  			};
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 4a613875..7999c2cc 100644
+index 8ecd504..cddd7b0 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -14,7 +14,7 @@ import { adguard_pausable, adguard_pause, adguard_paused, adguard_resume } from
@@ -197,7 +197,7 @@ index 4a613875..7999c2cc 100644
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1734,6 +1734,7 @@ const methods = {
+@@ -1834,6 +1834,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = core_has_xhttp();

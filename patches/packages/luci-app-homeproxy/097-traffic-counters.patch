@@ -1,0 +1,1044 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 07:00:00 +0000
+Subject: [PATCH] feat(client): traffic of nodes, routing nodes and routing
+ rules
+
+New option "Count the traffic" (config.traffic, off by default): a column
+"Traffic" in the tables "Nodes", "Routing Nodes" and "Routing Rules" with
+what has been received and sent, a reset for a row and for a table.
+Connections by the default outbound and, in "Nodes", the direct ones are
+under the table.
+
+- generate_client.uc adds the service of the type "api" (sing-box 1.14) on
+  127.0.0.1, port infra.traffic_port (5337), with a secret of its own. A core
+  without it or no curl: a log line, nothing is added.
+- traffic.uc, a procd instance, reads the events of the connections from it
+  (daemon.StartedService/SubscribeConnections, gRPC-Web with curl), so short
+  connections count too. It adds up what each says by rule and outbound; for
+  a Fallback group the Clash API tells the node in use, and a node that is
+  the upstream of another one has the traffic of both. Node tests (the
+  inbound check-in) are left out, DNS queries are not connections.
+- The totals are in RAM (traffic-now.json) and go to /etc/homeproxy/traffic/
+  once an hour, at a stop and at a reset; the folder is kept by sysupgrade. A
+  new start of sing-box or of the daemon counts nothing twice.
+- rpcd traffic and traffic_reset: a reset keeps the value and the time for
+  one table, the counters of the others go on.
+- Russian translation of the new strings.
+
+Without the option the generated configuration is the same as before.
+---
+ Makefile                                           |   1 +
+ htdocs/luci-static/resources/homeproxy/traffic.js  | 130 +++++++
+ .../luci-static/resources/view/homeproxy/client.js |   8 +
+ .../luci-static/resources/view/homeproxy/node.js   |   7 +-
+ po/ru/homeproxy.po                                 |  42 +++
+ root/etc/homeproxy/scripts/generate_client.uc      |  91 ++++-
+ root/etc/homeproxy/scripts/report.uc               |   4 +-
+ root/etc/homeproxy/scripts/traffic.uc              | 384 +++++++++++++++++++++
+ root/etc/init.d/homeproxy                          |  20 +-
+ root/usr/share/rpcd/ucode/luci.homeproxy           |  80 ++++-
+ 10 files changed, 750 insertions(+), 17 deletions(-)
+ create mode 100644 htdocs/luci-static/resources/homeproxy/traffic.js
+ create mode 100644 root/etc/homeproxy/scripts/traffic.uc
+
+diff --git a/Makefile b/Makefile
+index ad76e0d..3a8481c 100644
+--- a/Makefile
++++ b/Makefile
+@@ -19,6 +19,7 @@ define Package/luci-app-homeproxy/conffiles
+ /etc/homeproxy/certs/
+ /etc/homeproxy/ruleset/
+ /etc/homeproxy/snapshots/
++/etc/homeproxy/traffic/
+ /etc/homeproxy/resources/direct_list.txt
+ /etc/homeproxy/resources/proxy_list.txt
+ endef
+diff --git a/htdocs/luci-static/resources/homeproxy/traffic.js b/htdocs/luci-static/resources/homeproxy/traffic.js
+new file mode 100644
+index 0000000..5b8ac9e
+--- /dev/null
++++ b/htdocs/luci-static/resources/homeproxy/traffic.js
+@@ -0,0 +1,130 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * config.traffic: the column "Traffic" of the nodes, the routing nodes and
++ * the routing rules, with a reset (rpcd traffic, traffic_reset)
++ */
++
++'use strict';
++'require baseclass';
++'require dom';
++'require form';
++'require poll';
++'require rpc';
++'require uci';
++'require ui';
++
++const callTraffic = rpc.declare({ object: 'luci.homeproxy', method: 'traffic', expect: { '': {} } });
++const callReset = rpc.declare({ object: 'luci.homeproxy', method: 'traffic_reset', params: [ 'table', 'rows' ], expect: { '': {} } });
++
++let known = null, started = false;
++
++const date = (time) => new Date(time * 1000).toLocaleString();
++const size = (v) => '%1024.1mB'.format(v);
++
++/* what a cell shows: received and sent, since when is its title */
++function fill(el) {
++	const v = known?.[el.dataset.hpTraffic]?.[el.dataset.hpRow] || [ 0, 0 ], line = (el.tagName === 'SPAN');
++	el.title = (known?.since) ? _('Since %s').format(date(v[2] || known.since)) : '';
++	dom.content(el, !known ? '' : line ? '\u2193 %s \u2191 %s'.format(size(v[0]), size(v[1])) :
++		[ E('div', {}, '\u2193 ' + size(v[0])), E('div', {}, '\u2191 ' + size(v[1])) ]);
++	return el;
++}
++
++/* since when the counters of a table count */
++function fillSince(el) {
++	dom.content(el, !known ? '' : !known.running ? _('Nothing is counted now: HomeProxy does not run, the option is not applied yet, or this sing-box cannot do it.') :
++		known.since ? _('Counted since %s, a row that was reset since its reset (point at it).').format(date(known.since)) : '');
++	return el;
++}
++
++const cell = (tag, table, row) => fill(E(tag, { 'data-hp-traffic': table, 'data-hp-row': row, 'style': 'white-space: nowrap;' }));
++
++function update() {
++	return L.resolveDefault(callTraffic(), {}).then((res) => {
++		if (!res.nodes)
++			return;
++		known = res;
++		document.querySelectorAll('[data-hp-traffic]').forEach(fill);
++		document.querySelectorAll('[data-hp-since]').forEach(fillSince);
++	});
++}
++
++function reset(table, rows, name) {
++	ui.showModal(_('Reset the traffic'), [
++		/* in a list, as text: the name may come from a subscription */
++		E('p', {}, [ name ? _('The counter of "%s" starts from zero.').format(name) : _('All counters of this table start from zero.') ]),
++		E('p', {}, _('The other tables keep theirs.')),
++		E('div', { 'class': 'right' }, [
++			E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, _('Cancel')),
++			' ',
++			E('button', {
++				'class': 'btn cbi-button cbi-button-negative',
++				'click': ui.createHandlerFn(this, () => L.resolveDefault(callReset(table, rows), {}).then((res) => {
++					ui.hideModal();
++					if (!res.result)
++						ui.addNotification(null, E('p', _('The counters could not be reset.')), 'warning');
++					return update();
++				}))
++			}, _('Reset'))
++		])
++	]);
++}
++
++const button = (table, row, name) => E('button', {
++	'class': 'btn cbi-button',
++	'style': 'flex: none; min-width: 0; padding: 0 .5em; width: auto;',
++	'title': _('Reset'),
++	'click': (ev) => {
++		ev.preventDefault();
++		reset(table, [ row ], name());
++	}
++}, '\u21ba');
++
++return baseclass.extend({
++	/* table: nodes, groups or rules; extra: rows of the counters that have no
++	 * row in the table { row: name }; tab: of a section with tabs */
++	addColumn(section, table, extra, note, tab) {
++		if (uci.get('homeproxy', 'config', 'traffic') !== '1')
++			return;
++
++		if (!started) {
++			started = true;
++			/* poll calls only the first function of a page at once */
++			update();
++			poll.add(update);
++		}
++
++		const args = [ form.DummyValue, '_traffic', _('Traffic') ];
++		const o = tab ? section.taboption(tab, ...args) : section.option(...args);
++		o.modalonly = false;
++		o.textvalue = (section_id) => E('div', { 'style': 'align-items: center; display: flex; gap: .5em;' }, [
++			cell('div', table, section_id),
++			button(table, section_id, () => uci.get('homeproxy', section_id, 'label') || section_id)
++		]);
++
++		const renderContents = section.renderContents;
++		section.renderContents = function(cfgsections, nodes) {
++			const bar = E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap; gap: .25em 1em; margin: .5em 0;' }, [
++				...Object.keys(extra).map((row) => E('span', { 'style': 'align-items: center; display: inline-flex; gap: .5em;' }, [
++					E('strong', {}, [ extra[row] + ':' ]), cell('span', table, row), button(table, row, () => extra[row])
++				])),
++				E('button', {
++					'class': 'btn cbi-button cbi-button-negative',
++					'click': (ev) => {
++						ev.preventDefault();
++						reset(table, [ ...cfgsections, ...Object.keys(extra) ]);
++					}
++				}, _('Reset the traffic of all')),
++				E('small', { 'style': 'flex: 1 1 100%;' }, [ fillSince(E('span', { 'data-hp-since': '' })), ' ', note ])
++			]);
++			const add = (el) => {
++				if (el && el.firstChild)
++					el.insertBefore(bar, el.querySelector(':scope > .cbi-section-create'));
++				return el;
++			};
++			const el = renderContents.apply(this, arguments);
++			return (el && typeof el.then === 'function') ? el.then(add) : add(el);
++		};
++	}
++});
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 943536c..bc0509b 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -16,6 +16,7 @@
+ 'require view';
+ 
+ 'require homeproxy as hp';
++'require homeproxy.traffic as traffic';
+ 'require tools.firewall as fwtool';
+ 'require tools.widgets as widgets';
+ 
+@@ -629,6 +630,9 @@ return view.extend({
+ 		o = s.taboption('routing', form.Flag, 'connections', _('Page "Connections"'),
+ 			_('The connections that go through sing-box now: the client, where to, the node, the rule, the speed, and a button to close one. sing-box counts them through its Clash API (on 127.0.0.1 when it is not set).'));
+ 
++		o = s.taboption('routing', form.Flag, 'traffic', _('Count the traffic'),
++			_('How much has gone through each node, routing node and routing rule: a column of the tables "Nodes", "Routing Nodes" and "Routing Rules", with a reset. sing-box counts it itself, only what goes through it. The totals are kept in RAM and written to flash once an hour and when HomeProxy stops: after a power cut up to an hour is missing. Needs curl and sing-box 1.14 or newer; the option is left out without them.'));
++
+ 		o = s.taboption('routing', form.Flag, 'rule_hints', _('Look for rules without effect'),
+ 			_('The self-check also names DNS and routing rules that get nothing because a rule above them takes it all, parts of rules that are in a rule above already, and rule sets no rule uses. Rule sets are compared by name, not by what is in them. Nothing is changed.'));
+ 		o.default = o.enabled;
+@@ -757,6 +761,8 @@ return view.extend({
+ 		so.validate = L.bind(hp.validateUniqueValue, this, data[0], 'routing_node', 'node');
+ 		so.editable = true;
+ 
++		traffic.addColumn(ss, 'groups', {}, _('A group has the traffic of all its nodes. A routing node with one node has everything that has gone through this node, by whatever group or rule.'));
++
+ 		so = ss.option(form.ListValue, 'domain_resolver', _('Domain resolver'),
+ 			_('For resolving domain name in the server address.'));
+ 		so.load = function(section_id) {
+@@ -1080,6 +1086,8 @@ return view.extend({
+ 		so.depends('action', 'route');
+ 		so.editable = true;
+ 
++		traffic.addColumn(ss, 'rules', { 'final': _('Default outbound') }, _('A connection counts for the rule that has chosen its outbound. Rules with the same conditions and the same outbound cannot be told apart: the first one gets it all.'), 'field_other');
++
+ 		so = ss.taboption('field_other', form.Value, 'override_address', _('Override address'),
+ 			_('Override the connection destination address.'));
+ 		so.datatype = 'ipaddr';
+diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
+index 3cd283e..4158cd4 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/node.js
++++ b/htdocs/luci-static/resources/view/homeproxy/node.js
+@@ -15,6 +15,7 @@
+ 'require view';
+ 
+ 'require homeproxy as hp';
++'require homeproxy.traffic as traffic';
+ 'require tools.widgets as widgets';
+ 
+ /* Delay test of nodes (rpcd node_test): the results of this page by section */
+@@ -590,7 +591,7 @@ function parseWireGuardConf(text, features) {
+ 	});
+ }
+ 
+-function renderNodeSettings(section, data, features, main_node, routing_mode) {
++function renderNodeSettings(section, data, features, main_node, routing_mode, direct) {
+ 	let s = section, o;
+ 	s.rowcolors = true;
+ 	s.sortable = true;
+@@ -658,6 +659,8 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
+ 		return (node && typeof node.then === 'function') ? node.then(add) : add(node);
+ 	};
+ 
++	traffic.addColumn(s, 'nodes', direct ? { 'direct-out': _('Direct') } : {}, _('All that has gone through the node: by itself, in a group, and as the upstream of another node. Not here: what goes past sing-box, the tests of the nodes, DNS queries.'));
++
+ 	o = s.option(form.Value, 'label', _('Label'));
+ 	o.load = L.bind(hp.loadDefaultLabel, this, data[0]);
+ 	o.validate = L.bind(hp.validateUniqueValue, this, data[0], 'node', 'label');
+@@ -1446,7 +1449,7 @@ return view.extend({
+ 		/* User nodes start */
+ 		s.tab('node', _('Nodes'));
+ 		o = s.taboption('node', form.SectionValue, '_node', form.GridSection, 'node');
+-		ss = renderNodeSettings(o.subsection, data, features, main_node, routing_mode);
++		ss = renderNodeSettings(o.subsection, data, features, main_node, routing_mode, true);
+ 		ss.addremove = true;
+ 		ss.filter = function(section_id) {
+ 			for (let info of subinfo)
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 6355dc3..4f450e0 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -5828,3 +5828,45 @@ msgstr "нет маршрута до адреса"
+ 
+ msgid "network is unreachable"
+ msgstr "сеть недоступна"
++
++msgid "Count the traffic"
++msgstr "Считать трафик"
++
++msgid "How much has gone through each node, routing node and routing rule: a column of the tables \"Nodes\", \"Routing Nodes\" and \"Routing Rules\", with a reset. sing-box counts it itself, only what goes through it. The totals are kept in RAM and written to flash once an hour and when HomeProxy stops: after a power cut up to an hour is missing. Needs curl and sing-box 1.14 or newer; the option is left out without them."
++msgstr "Сколько прошло через каждый узел, узел маршрутизации и правило маршрутизации: столбец в таблицах «Узлы», «Узлы маршрутизации» и «Правила маршрутизации», со сбросом. Считает сам sing-box и только то, что идёт через него. Итоги хранятся в памяти и записываются во флеш-память раз в час и при остановке HomeProxy: после отключения питания может не хватать данных за последний час. Нужны curl и sing-box 1.14 или новее; без них опция не действует."
++
++msgid "A group has the traffic of all its nodes. A routing node with one node has everything that has gone through this node, by whatever group or rule."
++msgstr "У группы — трафик всех её узлов. У узла маршрутизации с одним узлом — всё, что прошло через этот узел, в какой бы группе и по какому бы правилу он ни работал."
++
++msgid "A connection counts for the rule that has chosen its outbound. Rules with the same conditions and the same outbound cannot be told apart: the first one gets it all."
++msgstr "Соединение засчитывается правилу, которое выбрало для него outbound. Правила с одинаковыми условиями и одним outbound не различить: всё достаётся первому из них."
++
++msgid "All that has gone through the node: by itself, in a group, and as the upstream of another node. Not here: what goes past sing-box, the tests of the nodes, DNS queries."
++msgstr "Всё, что прошло через узел: самостоятельно, в составе группы и как вышестоящий для другого узла. Не входит то, что идёт мимо sing-box, проверки узлов и DNS-запросы."
++
++msgid "Since %s"
++msgstr "С %s"
++
++msgid "Nothing is counted now: HomeProxy does not run, the option is not applied yet, or this sing-box cannot do it."
++msgstr "Сейчас трафик не считается: HomeProxy не работает, опция ещё не применена или этот sing-box так не умеет."
++
++msgid "Counted since %s, a row that was reset since its reset (point at it)."
++msgstr "Считается с %s, строка после сброса — со времени сброса (видно при наведении на число)."
++
++msgid "Reset the traffic"
++msgstr "Сброс трафика"
++
++msgid "The counter of \"%s\" starts from zero."
++msgstr "Счётчик «%s» начнёт с нуля."
++
++msgid "All counters of this table start from zero."
++msgstr "Все счётчики этой таблицы начнут с нуля."
++
++msgid "The other tables keep theirs."
++msgstr "В других таблицах счётчики не изменятся."
++
++msgid "The counters could not be reset."
++msgstr "Не удалось сбросить счётчики."
++
++msgid "Reset the traffic of all"
++msgstr "Сбросить трафик всех"
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 764ff36..1bff419 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -7,7 +7,7 @@
+ 
+ 'use strict';
+ 
+-import { popen, readfile, stat, unlink, writefile } from 'fs';
++import { access, popen, readfile, stat, unlink, writefile } from 'fs';
+ import { isnan } from 'math';
+ import { connect } from 'ubus';
+ import { cursor } from 'uci';
+@@ -2010,6 +2010,30 @@ if (clash_api_controller) {
+ 	};
+ }
+ 
++/* A secret that stays until the reboot */
++function run_secret(file) {
++	let secret = trim(readfile(`${RUN_DIR}/${file}`) || '');
++	if (!secret) {
++		secret = trim(readfile('/proc/sys/kernel/random/uuid') || '');
++		writefile(`${RUN_DIR}/${file}`, secret + '\n');
++		system(`chmod 600 ${RUN_DIR}/${file}`);
++	}
++	return secret;
++}
++
++/* The service of the type "api" is new in sing-box 1.14; traffic.uc reads it
++ * with curl */
++function can_count_traffic() {
++	if (!access('/usr/bin/curl')) {
++		foreign_warn('Traffic counters', 'curl is not installed, they are left out');
++		return false;
++	}
++	if (core_supports('api', '{"services":[{"type":"api","tag":"probe","listen":"127.0.0.1","listen_port":5337}]}'))
++		return true;
++	foreign_warn('Traffic counters', 'the core has no service "api", they are left out');
++	return false;
++}
++
+ /* The DNS journal (custom routing, dns_journal.uc) and the history of node
+  * switches (node_history.uc) read the debug log of sing-box through the
+  * Clash API, whatever level the log file has. Without a controller in the
+@@ -2019,21 +2043,18 @@ const dns_journal = routing_mode === 'custom' && uci.get(uciconfig, ucidnssettin
+       node_history = uci.get(uciconfig, ucimain, 'node_history') === '1' &&
+ 	length(filter(config.outbounds, (o) => o.type in [ 'urltest', 'fallback' ])),
+       /* the page "Connections" (rpcd connections) asks the same API */
+-      connections_page = uci.get(uciconfig, ucimain, 'connections') === '1';
++      connections_page = uci.get(uciconfig, ucimain, 'connections') === '1',
++      /* so do the traffic counters (traffic.uc), for the rules and groups */
++      traffic = uci.get(uciconfig, ucimain, 'traffic') === '1' && can_count_traffic();
+ let journal_api = null;
+-if (dns_journal || node_history || connections_page) {
++if (dns_journal || node_history || connections_page || traffic) {
+ 	if (clash_api_controller) {
+ 		journal_api = {
+ 			controller: replace(clash_api_controller, /^(0\.0\.0\.0|\[::\]|)(:[0-9]+)$/, '127.0.0.1$2'),
+ 			secret: clash_api_secret
+ 		};
+ 	} else {
+-		let secret = trim(readfile(RUN_DIR + '/dns-journal.secret') || '');
+-		if (!secret) {
+-			secret = trim(readfile('/proc/sys/kernel/random/uuid') || '');
+-			writefile(RUN_DIR + '/dns-journal.secret', secret + '\n');
+-			system(`chmod 600 ${RUN_DIR}/dns-journal.secret`);
+-		}
++		const secret = run_secret('dns-journal.secret');
+ 		journal_api = {
+ 			controller: '127.0.0.1:' + (uci.get(uciconfig, uciinfra, 'journal_port') || '5335'),
+ 			secret: secret
+@@ -2045,6 +2066,23 @@ if (dns_journal || node_history || connections_page) {
+ 		};
+ 	}
+ }
++
++/* The connections and their traffic as they come (traffic.uc): the service of
++ * the type "api", on 127.0.0.1 with a secret of its own */
++const traffic_api = traffic ? {
++	port: int(uci.get(uciconfig, uciinfra, 'traffic_port') || '5337'),
++	secret: run_secret('traffic.secret')
++} : null;
++if (traffic_api)
++	config.services = [
++		{
++			type: 'api',
++			tag: 'traffic-api',
++			listen: '127.0.0.1',
++			listen_port: traffic_api.port,
++			secret: traffic_api.secret
++		}
++	];
+ /* Experimental end */
+ 
+ /* A node type or transport this homeproxy does not know (amneziawg, mieru
+@@ -2706,6 +2744,41 @@ if (length(groups)) {
+ } else
+ 	unlink(RUN_DIR + '/node-history.json');
+ 
++/* For traffic.uc. names: outbounds with the main node under another tag;
++ * nodes: under which key the traffic of a routing node is, a node of its own
++ * has it with everything else of this node */
++if (traffic_api) {
++	let kinds = {}, detour = {}, names = {}, nodes = {};
++	for (let o in [ ...(config.outbounds || []), ...(config.endpoints || []) ]) {
++		if (o.type in [ 'urltest', 'fallback' ])
++			kinds[o.tag] = o.type;
++		else if (type(o.detour) === 'string')
++			detour[o.tag] = o.detour;
++	}
++	if (!isEmpty(main_node)) {
++		if (uci.get(uciconfig, main_node) === ucinode)
++			names[kinds['main-out'] ? 'main-primary-out' : 'main-out'] = main_node;
++		if (dedicated_udp_node && uci.get(uciconfig, main_udp_node) === ucinode)
++			names['main-udp-out'] = main_udp_node;
++	}
++	uci.foreach(uciconfig, uciroutingnode, (cfg) => {
++		nodes[cfg['.name']] = (cfg.node in [ 'urltest', 'fallback' ] || backup_of(cfg['.name'], cfg.node)) ? cfg['.name'] : cfg.node;
++	});
++	writefile(RUN_DIR + '/traffic.json', sprintf('%.J\n', {
++		controller: journal_api.controller,
++		secret: journal_api.secret,
++		port: traffic_api.port,
++		secret_api: traffic_api.secret,
++		groups: kinds,
++		detour: detour,
++		names: names,
++		nodes: nodes,
++		rules: (routing_mode === 'custom') ? map(config.route.rules || [], origin_finder(route_rule_origin)) : []
++	}));
++	system(`chmod 600 ${RUN_DIR}/traffic.json`);
++} else
++	unlink(RUN_DIR + '/traffic.json');
++
+ /* For the init script and firewall_post.ut: the port sing-box listens on
+  * for LAN, then the port dnsmasq moves to, if it does */
+ if (lan_dns)
+diff --git a/root/etc/homeproxy/scripts/report.uc b/root/etc/homeproxy/scripts/report.uc
+index 735f69a..c2041e9 100644
+--- a/root/etc/homeproxy/scripts/report.uc
++++ b/root/etc/homeproxy/scripts/report.uc
+@@ -23,7 +23,7 @@ const SAID = [ 'Name: value', 'name address', 'name RCODE', 'Disable DNS cache',
+ const SHOWN = ` enabled type mode action invert network protocol ip_version ip_is_private source_ip_is_private
+ 	query_type format log_level update_interval bind_interface udp_timeout tcpip_stack endpoint_independent_nat
+ 	routing_mode proxy_mode ipv6_support routing_port bypass_cn_traffic listen_interfaces lan_proxy_mode
+-	restart_guard skip_broken reload_in_place auto_rollback auto_rollback_time node_history connections rule_hints
++	restart_guard skip_broken reload_in_place auto_rollback auto_rollback_time node_history connections traffic rule_hints
+ 	snapshots snapshots_keep
+ 	main_urltest_interval main_urltest_tolerance main_udp_urltest_interval main_udp_urltest_tolerance
+ 	main_fallback_blacklist_timeout fallback_blacklist_timeout urltest_interval urltest_tolerance
+@@ -50,7 +50,7 @@ const SHOWN = ` enabled type mode action invert network protocol ip_version ip_i
+ 	tuic_auth_timeout anytls_idle_session_check_interval anytls_idle_session_timeout anytls_min_idle_session
+ 	grpc_permit_without_stream http_method http_idle_timeout http_ping_timeout websocket_early_data
+ 	wireguard_mtu wireguard_persistent_keepalive_interval reuse_addr firewall crontab
+-	mixed_port redirect_port tproxy_port dns_port check_port journal_port dns_redirect tun_name tun_mtu table_mark self_mark
++	mixed_port redirect_port tproxy_port dns_port check_port journal_port traffic_port dns_redirect tun_name tun_mtu table_mark self_mark
+ 	tproxy_mark tun_mark common_port `;
+ const PORTS = [ 'port', 'server_port', 'override_port' ];
+ /* Ports everybody uses; another one may tell something about a server */
+diff --git a/root/etc/homeproxy/scripts/traffic.uc b/root/etc/homeproxy/scripts/traffic.uc
+new file mode 100644
+index 0000000..19de16f
+--- /dev/null
++++ b/root/etc/homeproxy/scripts/traffic.uc
+@@ -0,0 +1,384 @@
++#!/usr/bin/ucode
++/*
++ * SPDX-License-Identifier: GPL-2.0-only
++ *
++ * config.traffic: how much traffic has gone through each node, routing node
++ * and routing rule. sing-box counts every connection; the service of the type
++ * "api" sends what is new about them as it happens (short connections too,
++ * which a poll of the Clash API would miss), in gRPC-Web frames with protobuf
++ * messages: daemon.StartedService/SubscribeConnections. Of a connection it
++ * says the rule and the chain of outbounds. A Fallback group is the end of the
++ * chain there: the member that carries the connection is the one the group
++ * uses now in the Clash API, asked for soon after the connection has begun.
++ *
++ * generate_client.uc writes traffic.json with the addresses, the secrets, the
++ * groups, the upstream of the outbounds and the sections they come from. The
++ * totals are in traffic-now.json (RAM) and, once an hour and at a stop, in
++ * traffic/total.json on flash: { since, nodes: { routing node: key }, out: {
++ * key: [received, sent] }, rule: { section: [received, sent] } }. A key is a
++ * section of a node or of a group, or the tag of an outbound that has none.
++ * "traffic.uc save" writes that file and exits (init script, rpcd).
++ * traffic-open.json (RAM) is only for a restart of this script while sing-box
++ * goes on: the totals of one moment with what was counted of each open
++ * connection by then. Run by the init script while the option is on. With curl
++ * only: uclient-fetch does not see that the stream has ended.
++ */
++
++'use strict';
++
++import { mkdir, popen, readfile, rename, stat, unlink, writefile } from 'fs';
++import { cursor } from 'uci';
++
++const RUN_DIR = '/var/run/homeproxy', KEEP_DIR = '/etc/homeproxy/traffic';
++const NOW = RUN_DIR + '/traffic-now.json', OPEN = RUN_DIR + '/traffic-open.json', TOTAL = KEEP_DIR + '/total.json', REQUEST = RUN_DIR + '/traffic.request';
++/* sing-box sends the traffic of open connections this often, seconds */
++const INTERVAL = 5;
++/* RAM to flash, seconds */
++const SAVE = 3600;
++
++function shq(s) {
++	return `'${replace(s, "'", "'\\''")}'`;
++}
++
++function usec() {
++	const t = clock(true);
++	return t[0] * 1000000 + t[1] / 1000;
++}
++
++function read_json(path) {
++	try {
++		return json(readfile(path) || 'null');
++	} catch (e) {
++		return null;
++	}
++}
++
++/* writefile has no error when the flash is full: the size tells */
++function write_json(path, value) {
++	const tmp = `${path}.${clock(true)[1]}`, text = sprintf('%J\n', value);
++	writefile(tmp, text);
++	if (stat(tmp)?.size === length(text) && rename(tmp, path))
++		return true;
++	unlink(tmp);
++	return false;
++}
++
++/* Only what has a section still is kept: a deleted node or rule is not asked
++ * for any more. */
++function save(state) {
++	const uci = cursor();
++	uci.load('homeproxy');
++	const known = (list) => {
++		let left = {};
++		for (let key, v in list)
++			if (uci.get('homeproxy', key) || match(key, /-out$/) || key === 'final')
++				left[key] = v;
++		return left;
++	};
++	mkdir(KEEP_DIR);
++	return write_json(TOTAL, { since: state.since, nodes: state.nodes, out: known(state.out), rule: known(state.rule) });
++}
++
++if (ARGV[0] === 'save') {
++	const now = read_json(NOW);
++	if (now?.since)
++		save(now);
++	exit(0);
++}
++
++/* open: { id: [ rule, keys, received, sent, received and sent before the keys
++ * were known ] }; seen: when the last counted connection was closed, ms */
++let state = read_json(OPEN) || read_json(NOW) || read_json(TOTAL) || {};
++state = { since: state.since || time(), out: state.out || {}, rule: state.rule || {}, open: state.open || {}, seen: state.seen || 0 };
++
++let conf, api, rules;
++function load_conf() {
++	conf = read_json(RUN_DIR + '/traffic.json');
++	if (!conf?.port || !conf.controller)
++		return false;
++	const auth = conf.secret ? '-H ' + shq(`Authorization: Bearer ${conf.secret}`) : '';
++	api = (path) => {
++		const fd = popen(`/usr/bin/curl -s -m 3 --noproxy '*' ${auth} ${shq('http://' + conf.controller + path)} 2>/dev/null`);
++		const text = fd?.read('all');
++		fd?.close();
++		try {
++			return json(text || 'null');
++		} catch (e) {
++			return null;
++		}
++	};
++	return true;
++}
++if (!load_conf())
++	exit(1);
++state.nodes = conf.nodes;
++
++/* Protobuf: a message is fields of a varint (number and type) and a varint, or
++ * a length and that many bytes. The fields of a message by number; of a field
++ * with bytes, where they are: a repeated one is a list. */
++let at;
++function varint(s) {
++	let v = 0;
++	for (let shift = 0; shift < 64; shift += 7) {
++		const b = ord(s, at++) ?? 0;
++		v |= (b & 127) << shift;
++		if (b < 128)
++			break;
++	}
++	return v;
++}
++
++function message(s, from, to, repeated) {
++	let m = {};
++	at = from;
++	while (at < to) {
++		const tag = varint(s), n = tag >> 3;
++		let v = null;
++		switch (tag & 7) {
++		case 0:
++			v = varint(s);
++			break;
++		case 1:
++			at += 8;
++			break;
++		case 2:
++			const len = varint(s);
++			v = [ at, at + len ];
++			at += len;
++			break;
++		case 5:
++			at += 4;
++			break;
++		default:
++			return m;
++		}
++		if (n === repeated)
++			push(m[n] ??= [], v);
++		else
++			m[n] = v;
++	}
++	return m;
++}
++
++const text = (s, v) => v ? substr(s, v[0], v[1] - v[0]) : '';
++
++function varint_bytes(v) {
++	let s = '';
++	for (; v > 127; v >>= 7)
++		s += chr((v & 127) | 128);
++	return s + chr(v);
++}
++
++/* The request: interval, ns (field 1) */
++function write_request() {
++	const body = chr(8) + varint_bytes(INTERVAL * 1000000000);
++	writefile(REQUEST, chr(0, 0, 0, 0, length(body)) + body);
++}
++
++/* A rule has no number in the events, only its text and the outbound: the
++ * same as in the list of the rules, and that has the order of the
++ * configuration. Of equal ones the first gets everything in sing-box too. */
++function load_rules() {
++	const list = api('/rules')?.rules;
++	if (!list)
++		return;
++	rules = {};
++	for (let i, r in list) {
++		const out = match(r.proxy || '', /^route\(([^,)]*)/);
++		if (out && conf.rules[i])
++			rules[`${r.payload} => ${out[1]}`] ??= conf.rules[i];
++	}
++}
++
++const key_of = (tag) => conf.names[tag] || match(tag, /^cfg-(.+)-out$/)?.[1] || tag;
++
++/* The outbounds that carry the traffic of the last one of the chain: the
++ * members of groups in use, and the upstream through which a node connects;
++ * null when a group has to be asked for and proxies is not there */
++function carriers(tag, proxies) {
++	let list = [];
++	while (tag && !(tag in list) && length(list) < 20) {
++		push(list, tag);
++		if (!conf.groups[tag])
++			tag = conf.detour[tag];
++		else if (!proxies)
++			return null;
++		else
++			tag = proxies[tag]?.now;
++	}
++	return list;
++}
++
++function add(list, key, received, sent) {
++	const v = list[key] ??= [ 0, 0 ];
++	v[0] += received;
++	v[1] += sent;
++}
++
++let changed = false;
++function count(c, received, sent) {
++	if (received <= 0 && sent <= 0)
++		return;
++	changed = true;
++	c[2] += received;
++	c[3] += sent;
++	if (c[0])
++		add(state.rule, c[0], received, sent);
++	if (c[1])
++		for (let key in c[1])
++			add(state.out, key, received, sent);
++	else {
++		c[4] += received;
++		c[5] += sent;
++	}
++}
++
++/* Connections whose group is not asked yet: { id: { c, chain } }. The group has
++ * chosen by the time the first bytes are back. The answer is good for a second:
++ * the next event may be long in coming, so nothing is left for it. */
++let waiting = {}, proxies = null, asked = 0;
++function settle() {
++	const ready = filter(keys(waiting), (id) => waiting[id].c[2] > 0 || !state.open[id]);
++	if (!length(ready))
++		return;
++	if (usec() - asked >= 1000000) {
++		proxies = api('/proxies')?.proxies;
++		asked = usec();
++	}
++	if (!proxies)
++		return;
++	for (let id in ready) {
++		const w = waiting[id];
++		w.c[1] = uniq(map([ ...slice(w.chain, 0, -1), ...carriers(w.chain[-1], proxies) ], key_of));
++		for (let key in w.c[1])
++			add(state.out, key, w.c[4], w.c[5]);
++		w.c[4] = w.c[5] = 0;
++		delete waiting[id];
++	}
++	changed = true;
++}
++
++/* From the first outbound, the one of the rule, to the last one */
++const chain_of = (s, m) => reverse(map(m[21] || (m[19] ? [ m[19] ] : []), (v) => text(s, v)));
++
++/* A new connection: what the event says about it */
++function connection(s, id, m) {
++	const chain = chain_of(s, m);
++	if (!length(chain))
++		return null;
++	const rule = text(s, m[18]), last = carriers(chain[-1]);
++	const c = [
++		rule ? rules?.[`${rule} => ${chain[0]}`] : (length(conf.rules) ? 'final' : null),
++		last ? uniq(map([ ...slice(chain, 0, -1), ...last ], key_of)) : null,
++		0, 0, 0, 0
++	];
++	if (!last)
++		waiting[id] = { c: c, chain: chain };
++	return c;
++}
++
++/* Events of a frame. After a new start of the stream (reset) all connections
++ * come as new ones, those open now and the last 1000 closed ones: what was
++ * counted before is not counted again. sing-box can also say twice that a
++ * connection is closed, with its totals both times: gone has the closed ones
++ * of the last seconds. */
++let gone = {}, swept = 0;
++function events(s) {
++	const top = message(s, 0, length(s), 1), reset = top[2], seen = state.seen, now = time();
++	if (now - swept >= 3 * INTERVAL) {
++		for (let id in keys(gone))
++			if (now - gone[id] >= 3 * INTERVAL)
++				delete gone[id];
++		swept = now;
++	}
++	let alive = {};
++	for (let e in (top[1] || [])) {
++		const ev = message(s, e[0], e[1]), id = text(s, ev[2]);
++		const m = ev[3] ? message(s, ev[3][0], ev[3][1], 21) : null, closed = ev[6] || m?.[13] || 0;
++		/* tests of nodes and the DNS servers behind a Fallback group go through
++		 * sing-box itself */
++		if (m && text(s, m[2]) === 'check-in')
++			continue;
++		let c = state.open[id];
++		if (!c) {
++			if (!m || gone[id] || (reset && closed && closed <= seen))
++				continue;
++			c = connection(s, id, m);
++			if (!c)
++				continue;
++			state.open[id] = c;
++		} else if (m && !c[1] && !waiting[id])
++			/* from before a restart of this script */
++			waiting[id] = { c: c, chain: chain_of(s, m) };
++		alive[id] = true;
++		if (m)
++			count(c, (m[17] || 0) - c[2], (m[16] || 0) - c[3]);
++		else
++			count(c, ev[5] || 0, ev[4] || 0);
++		if (closed) {
++			delete state.open[id];
++			gone[id] = now;
++			state.seen = max(state.seen, closed);
++		}
++	}
++	if (reset)
++		for (let id in keys(state.open))
++			if (!alive[id])
++				delete state.open[id];
++}
++
++mkdir(KEEP_DIR);
++let next_write = 0, stale = false, saved = time(), unsaved = false;
++function write_now() {
++	changed = false;
++	stale = unsaved = true;
++	write_json(NOW, { since: state.since, nodes: state.nodes, out: state.out, rule: state.rule });
++}
++
++while (true) {
++	write_request();
++	rules = proxies = null;
++	asked = 0;
++	const url = shq(`http://127.0.0.1:${conf.port}/daemon.StartedService/SubscribeConnections`);
++	const head = map([ 'Content-Type: application/grpc-web+proto', 'X-Grpc-Web: 1', `Authorization: Bearer ${conf.secret_api}` ], shq);
++	const fd = popen(`exec /usr/bin/curl -sN --noproxy '*' ${join(' ', map(head, (h) => '-H ' + h))} --data-binary @${REQUEST} ${url} 2>/dev/null`);
++	while (true) {
++		const h = fd?.read(5);
++		/* the last frame, or the end of the stream: sing-box stops or takes new
++		 * settings */
++		if (length(h) !== 5 || (ord(h) & 128))
++			break;
++		const len = (ord(h, 1) << 24) | (ord(h, 2) << 16) | (ord(h, 3) << 8) | ord(h, 4);
++		const body = len ? fd.read(len) : '';
++		if (length(body) !== len)
++			break;
++		if (!rules)
++			load_rules();
++		events(body);
++		settle();
++		/* the totals at once, they are short: the next event may be long in
++		 * coming. The open connections in 5 % of the time at most. */
++		if (changed)
++			write_now();
++		const now = usec();
++		if (stale && now >= next_write) {
++			stale = false;
++			write_json(OPEN, state);
++			next_write = now + 20 * (usec() - now);
++		}
++		if (unsaved && time() - saved >= SAVE) {
++			saved = time();
++			unsaved = false;
++			save(state);
++		}
++	}
++	fd?.close();
++	if (changed)
++		write_now();
++	unlink(OPEN);
++	stale = false;
++	next_write = 0;
++	sleep(2000);
++	load_conf();
++	state.nodes = conf.nodes;
++}
+diff --git a/root/etc/init.d/homeproxy b/root/etc/init.d/homeproxy
+index f9a676a..d08d6c5 100755
+--- a/root/etc/init.d/homeproxy
++++ b/root/etc/init.d/homeproxy
+@@ -416,6 +416,16 @@ start_service() {
+ 		procd_close_instance
+ 	fi
+ 
++	# Traffic counters: the same way
++	if [ "$outbound_node" != "nil" ] && [ -s "$RUN_DIR/traffic.json" ]; then
++		# of a sing-box that has ended, and maybe older than the totals
++		rm -f "$RUN_DIR/traffic-open.json"
++		procd_open_instance "traffic"
++		procd_set_param command ucode -S "$HP_DIR/scripts/traffic.uc"
++		procd_set_param respawn
++		procd_close_instance
++	fi
++
+ 	case "$routing_mode" in
+ 	"bypass_mainland_china")
+ 		# Prepare cache db
+@@ -534,6 +544,9 @@ stop_service() {
+ 		echo "$leftover" | sed "s/^/delete /" | nft -f -
+ 	fi 2>"/dev/null"
+ 
++	# Traffic counters: RAM to flash
++	[ ! -s "$RUN_DIR/traffic-now.json" ] || ucode -S "$HP_DIR/scripts/traffic.uc" save 2>>"$LOG_PATH"
++
+ 	# Remove DNS hijack
+ 	rm -rf "$DNSMASQ_DIR/../dnsmasq-homeproxy.conf" "$DNSMASQ_DIR"
+ 	# sing-box still runs here (procd ends it after this function). If it has
+@@ -545,7 +558,7 @@ stop_service() {
+ 	# there already, start_service takes them.
+ 	config_is_new "c" || rm -f "$RUN_DIR/sing-box-c.json" "$RUN_DIR/dns-journal.json" \
+ 		"$RUN_DIR/dns-rules.json" "$RUN_DIR/route-rules.json" "$RUN_DIR/lan-dns" \
+-		"$RUN_DIR/node-history.json" "$RUN_DIR/switched-off-c.json"
++		"$RUN_DIR/node-history.json" "$RUN_DIR/traffic.json" "$RUN_DIR/switched-off-c.json"
+ 	config_is_new "s" || rm -f "$RUN_DIR/sing-box-s.json" "$RUN_DIR/switched-off-s.json"
+ 	rm -f "$RUN_DIR/sing-box-c.log" "$RUN_DIR/sing-box-s.log" "$RUN_DIR/applied" "$RUN_DIR/refused" \
+ 		"$RUN_DIR/direct_v4.nft" "$RUN_DIR/direct_v6.nft"
+@@ -592,7 +605,7 @@ service_stopped() {
+ # A configuration that passed is the one start_service takes: it is not
+ # generated again while the firewall rules are down.
+ CONFIG_FILES="sing-box-c.json dns-journal.json dns-rules.json route-rules.json lan-dns wan-dns \
+-	node-history.json switched-off-c.json adguard/manifest.json adguard/aliases.json sing-box-s.json switched-off-s.json"
++	node-history.json traffic.json switched-off-c.json adguard/manifest.json adguard/aliases.json sing-box-s.json switched-off-s.json"
+ # "c", "s": generated and checked in this run of the script
+ HP_NEW_CONFIG=""
+ 
+@@ -806,7 +819,7 @@ guard_clear() {
+ 
+ # What start_service sets up from the settings besides the client and the
+ # firewall rules: routing, the ports of dnsmasq, the server, the DNS journal,
+-# the history of node switches.
++# the history of node switches, the traffic counters.
+ applied_state() {
+ 	local name value
+ 
+@@ -820,6 +833,7 @@ applied_state() {
+ 		cat "$RUN_DIR/lan-dns" "$RUN_DIR/sing-box-s.json" 2>"/dev/null"
+ 		[ ! -s "$RUN_DIR/dns-journal.json" ] || echo "journal"
+ 		[ ! -s "$RUN_DIR/node-history.json" ] || echo "history"
++		[ ! -s "$RUN_DIR/traffic.json" ] || echo "traffic"
+ 	} | md5sum
+ }
+ 
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 1024801..3ce9933 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -7,7 +7,7 @@
+ 
+ 'use strict';
+ 
+-import { access, error, glob, lsdir, lstat, open, popen, readfile, stat, unlink, writefile } from 'fs';
++import { access, error, glob, lsdir, lstat, mkdir, open, popen, readfile, rename, stat, unlink, writefile } from 'fs';
+ import { cursor } from 'uci';
+ import { isBinary } from '/etc/homeproxy/scripts/homeproxy.uc';
+ import { adguard_pausable, adguard_pause, adguard_paused, adguard_resume } from '/etc/homeproxy/scripts/adguard.uc';
+@@ -457,6 +457,34 @@ function core_api(conf, paths, method) {
+ 	}
+ }
+ 
++/* The traffic counters (traffic.uc). A counter only grows; a reset keeps what
++ * it had then, with the time, for one of the three tables of the pages:
++ * nodes, groups (routing nodes) and rules. So a node can be counted anew and
++ * its routing node goes on. */
++const TRAFFIC_DIR = `${HP_DIR}/traffic`;
++
++function traffic_state() {
++	const read = (path) => {
++		try {
++			return json(readfile(path) || 'null');
++		} catch (e) {
++			return null;
++		}
++	};
++	const conf = read(`${RUN_DIR}/traffic.json`);
++	const now = read(`${RUN_DIR}/traffic-now.json`) || read(`${TRAFFIC_DIR}/total.json`) || {};
++	const reset = read(`${TRAFFIC_DIR}/reset.json`) || {};
++	/* counters of a table: { row: [ key, received, sent ] } */
++	let tables = { nodes: {}, groups: {}, rules: {} };
++	for (let key, v in now.out)
++		tables.nodes[key] = [ key, v[0], v[1] ];
++	for (let section, key in (conf?.nodes || now.nodes))
++		tables.groups[section] = [ key, ...(now.out?.[key] || [ 0, 0 ]) ];
++	for (let key, v in now.rule)
++		tables.rules[key] = [ key, v[0], v[1] ];
++	return { running: !!conf, since: now.since, tables: tables, reset: reset };
++}
++
+ /* the outbound a URLTest or Fallback group uses now */
+ function group_now(conf, tag) {
+ 	return core_api(conf, [ `/proxies/${tag}` ])?.[0]?.now;
+@@ -748,6 +776,56 @@ const methods = {
+ 		}
+ 	},
+ 
++	/* config.traffic (traffic.uc): since when it is counted and what has gone
++	 * through nodes, routing nodes and routing rules since then or since their
++	 * reset: { section: [ received, sent, time of the reset ] } */
++	traffic: {
++		call: function() {
++			const uci = cursor();
++			uci.load('homeproxy');
++			if (uci.get('homeproxy', 'config', 'traffic') !== '1')
++				return { error: 'off' };
++			const st = traffic_state();
++			let res = { running: st.running, since: st.since };
++			for (let table, rows in st.tables) {
++				res[table] = {};
++				for (let row, v in rows) {
++					const old = st.reset[table]?.[row];
++					/* a counter with less than at its reset is a new one */
++					res[table][row] = (old && old[0] === v[0] && old[1] <= v[1] && old[2] <= v[2]) ?
++						[ v[1] - old[1], v[2] - old[2], old[3] ] : [ v[1], v[2] ];
++				}
++			}
++			return res;
++		}
++	},
++
++	traffic_reset: {
++		args: { table: 'table', rows: [] },
++		call: function(req) {
++			const table = req.args?.table;
++			if (!(table in [ 'nodes', 'groups', 'rules' ]))
++				return { result: false, error: 'illegal table' };
++			const st = traffic_state(), now = time();
++			/* The counters go to flash after they were read: after a power cut
++			 * they must not have less than at the reset */
++			system(`ucode -S ${HP_DIR}/scripts/traffic.uc save`);
++			let left = {};
++			for (let row, old in st.reset[table])
++				if (st.tables[table][row])
++					left[row] = old;
++			for (let row in (req.args?.rows || []))
++				if (st.tables[table][row])
++					left[row] = [ ...st.tables[table][row], now ];
++			st.reset[table] = left;
++			mkdir(TRAFFIC_DIR);
++			const file = `${TRAFFIC_DIR}/reset.json`, text = sprintf('%J\n', st.reset);
++			writefile(`${file}.new`, text);
++			/* writefile has no error when the flash is full */
++			return { result: stat(`${file}.new`)?.size === length(text) && !!rename(`${file}.new`, file) };
++		}
++	},
++
+ 	/* config.node_history (node_history.uc): what the URLTest and Fallback
+ 	 * groups use now and their last switches, the newest first; day: the
+ 	 * switches of the last 24 hours that are kept */
+-- 
+2.43.0
+

@@ -114,7 +114,7 @@
 | `feeds/podkop/` | [itdoginfo/podkop](https://github.com/itdoginfo/podkop) | [`c654bf5`](https://github.com/itdoginfo/podkop/commit/c654bf5da75309754e3fb63b9441981db65fff68) | 24.10.2026 |
 | `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `legacy` | [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) | 03.12.2026 |
 | `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`4ba7840`](https://github.com/Dushnilin/tachyon/commit/4ba78401aa069a652307b85718d9a2ef94ddb55a) | 18.12.2026 |
-| `packages/luci-app-commands/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`f0e7891`](https://github.com/openwrt/luci/commit/f0e78916dcfd91d5a93e26fa04bd8f10bb77fe3f) | 22.12.2026 |
+| `packages/luci-app-commands/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`fab54ab`](https://github.com/openwrt/luci/commit/fab54ab5f11b0d8018876436bed6b9d0bd6f7b19) | 29.12.2026 |
 | `packages/luci-app-filemanager/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
 | `packages/luci-base/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`8faf40f`](https://github.com/openwrt/luci/commit/8faf40f247e9d91a10af9f0465bc60cb9971af08) | 23.12.2026 |
 | `packages/luci-theme-bootstrap/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
@@ -146,7 +146,7 @@
 
 ## Патчи по пакетам
 
-Всего 161 патч для 20 пакетов. Номер — порядок применения. Ссылки
+Всего 162 патча для 20 пакетов. Номер — порядок применения. Ссылки
 вида `#98` / `PR #103` — обсуждение и предложенное исправление в
 репозитории автора.
 
@@ -692,7 +692,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
   изменилась. Тест `test_apply_tcp_tuning_persists_and_cleans_bbr_conf`
   проверяет и очередь в файле. *Всегда.*
 
-### homeproxy — `packages/luci-app-homeproxy/` (96)
+### homeproxy — `packages/luci-app-homeproxy/` (97)
 
 Вариант `homeproxy`, пакет [immortalwrt/homeproxy](https://github.com/immortalwrt/homeproxy):
 на OpenWrt и на ImmortalWrt берётся master (на ImmortalWrt — вместо
@@ -1917,6 +1917,33 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
   занимал порт: dnsmasq не запускался, и около 5 с, до повтора procd, LAN
   оставалась без DNS. Теперь он перезапускается, когда порт свободен.
   *Всегда.*
+- **097. Трафик узлов и правил.** Столбец «Трафик» (принято и отправлено) в
+  таблицах «Узлы», «Узлы маршрутизации» и «Правила маршрутизации». Под
+  таблицей узлов — ещё «Напрямую», под правилами — «Outbound по
+  умолчанию». Кнопка ↺ сбрасывает одну строку, «Сбросить трафик всех» — всю
+  таблицу; остальные таблицы продолжают считать.
+  - Считает сам sing-box: служба `traffic.uc` получает от него каждое
+    соединение, в том числе короткое, через сервис `api` на `127.0.0.1`,
+    порт 5337 (`infra.traffic_port`), со своим ключом.
+  - У группы — трафик всех её узлов, у узла — всё, что через него прошло:
+    отдельно, в группе и как вышестоящий для другого узла. Проверки узлов и
+    DNS-запросы не считаются.
+  - Какой узел группы Fallback взял соединение, sing-box не сообщает:
+    берётся тот, что выбран в группе сейчас. В момент переключения часть
+    трафика может достаться соседнему узлу.
+  - Правила с одинаковыми условиями и одним outbound не различить: всё
+    достаётся первому из них.
+  - То, что идёт мимо sing-box, не считается.
+  - Итоги хранятся в памяти, раз в час и при остановке записываются в
+    `/etc/homeproxy/traffic/` (сохраняется при обновлении прошивки). После
+    отключения питания или обновления прошивки может не хватать данных за
+    последний час, после остановки и применения настроек — последних секунд
+    открытых соединений.
+  - Нужны `curl` и sing-box 1.14 или новее. Без них опция не действует, в
+    журнале homeproxy — строка об этом.
+
+  *Опция «Считать трафик» в настройках маршрутизации, по умолчанию
+  выключена.*
 - **x01. Транспорт XHTTP.** Узлы VLESS, Trojan и VMess с транспортом
   XHTTP (как в Xray). *Только в сборке* варианта `homeproxy` с полем
   `sb=extended` и включёнными патчами: XHTTP есть в sing-box-extended, в
@@ -2010,7 +2037,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 Во всех сборках: пакет `luci-app-commands` (Система → Пользовательские
 команды) из фида LuCI выпуска, OpenWrt или ImmortalWrt.
 
-Патчи сняты с коммита [`f0e7891`](https://github.com/openwrt/luci/commit/f0e78916dcfd91d5a93e26fa04bd8f10bb77fe3f) ветки `openwrt-25.12` от 22.12.2026 (файл `BASE`)
+Патчи сняты с коммита [`fab54ab`](https://github.com/openwrt/luci/commit/fab54ab5f11b0d8018876436bed6b9d0bd6f7b19) ветки `openwrt-25.12` от 29.12.2026 (файл `BASE`)
 и проверены также на коммитах фида выпусков 25.12.6 и 25.12.7, на `master`
 OpenWrt и на `openwrt-25.12` и `master` ImmortalWrt. Пакет из фида
 выпуска: галочка `use_base_commit` на него не действует, а сверка с
@@ -2038,7 +2065,11 @@ OpenWrt и на `openwrt-25.12` и `master` ImmortalWrt. Пакет из фид�
   команды аргументы не дописываются, чтобы не стать отдельной командой.
   Аргументы в пути ссылки раскодировались дважды (`%20` в аргументе
   становился пробелом), теперь один раз.
-  Цветной вывод (коды ESC) больше не считается двоичным. *Всегда*;
+  Цветной вывод (коды ESC) больше не считается двоичным. Адреса, которые
+  выполняют команду и скачивают её вывод, принимают только запрос POST с
+  ключом страницы (так же, как теперь у автора): ссылка на другом сайте
+  команду не запустит. Меню автора не меняется, рядом ставится своё —
+  `luci-app-commands_shell.json`. *Всегда*;
   команды, рассчитанные на старый разбор (например, `echo $HOME` ради
   буквального `$HOME`), теперь работают как в терминале.
 - **002. Команды в фоне.** Команда выполнялась внутри HTTP-запроса:

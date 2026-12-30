@@ -104,6 +104,12 @@ function pages(node, path, out) {
 	});
 	let bad = 0;
 
+	// Перевод из патчей проверяется, только если страницы на русском
+	if (await page.evaluate(() => document.documentElement.lang) !== 'ru') {
+		bad++;
+		console.log('ОШИБКА страницы LuCI не на русском языке: перевод не проверен');
+	}
+
 	for (const path of list) {
 		errs = []; where = '';
 		const t = Date.now();

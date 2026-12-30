@@ -43,8 +43,12 @@ without highlighting, selection copies the same text. The classifier
 on 3800 lines of real zz1 logs marks only real errors and warnings;
 400 crafted lines of 2000 characters take 0.1 s.
 ---
+ .../resources/view/commands/dashboard.js      | 275 +++++++++++++++++-
+ po/ru/commands-ext.po                         |  18 ++
+ 2 files changed, 285 insertions(+), 8 deletions(-)
+
 diff --git a/htdocs/luci-static/resources/view/commands/dashboard.js b/htdocs/luci-static/resources/view/commands/dashboard.js
-index 8a127c5..9cd9dba 100644
+index a3893b3..e139466 100644
 --- a/htdocs/luci-static/resources/view/commands/dashboard.js
 +++ b/htdocs/luci-static/resources/view/commands/dashboard.js
 @@ -82,6 +82,24 @@ pre.cmd-out { margin: 0; padding: .6em .7em; min-height: 6em; max-height: 62vh;

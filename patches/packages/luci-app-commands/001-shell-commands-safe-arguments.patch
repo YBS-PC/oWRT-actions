@@ -32,12 +32,16 @@ The helpers are in ucode/commands.uc (luci.commands), shared with the
 rpcd plugin of the next patch. ESC of color codes no longer marks the
 output as binary data. The public result page wraps long lines.
 
-The menu calls the new controller commands_shell.uc, commands.uc of the
-author stays in the package unused. So the patch applies to the versions
-of openwrt-25.12 and master, before and after the arguments were quoted;
-with a newer version the package is left as the author has it:
+A menu file of its own, read after the one of the author, calls the new
+controller commands_shell.uc; commands.uc of the author stays in the
+package unused and the author's menu file is not changed. The addresses
+that run a command and download its output take only a POST with the CSRF
+token, as the author has it by now: a link on another site cannot start
+a command. So the patch applies to the versions of openwrt-25.12 and
+master, before and after these changes; with a newer version the package
+is left as the author has it:
 
-Supersedes: ucode/controller/commands.uc 9126d59 e72bde6 bbf9f31
+Supersedes: ucode/controller/commands.uc 9126d59 e72bde6 bbf9f31 e7f56c8 bc0404a
 
 Checked: the argument parser against dash on 21 strings (quotes,
 backslashes, Cyrillic, empty arguments); 78 checks of the parser,
@@ -45,43 +49,50 @@ positional detection, script building and binary test in node with the
 ucode builtins; the built scripts run by dash keep "$(reboot)", "|",
 ";reboot" and "`id`" as plain text.
 ---
- .../usr/share/luci/menu.d/luci-app-commands.json |   6 +-
- ucode/commands.uc                                | 209 +++++++++++++++++++
- ucode/controller/commands_shell.uc               | 155 ++++++++++++++
- ucode/template/commands_public.ut                |   5 +
- 4 files changed, 372 insertions(+), 3 deletions(-)
+ .../luci/menu.d/luci-app-commands_shell.json  |  29 +++
+ ucode/commands.uc                             | 209 ++++++++++++++++++
+ ucode/controller/commands_shell.uc            | 159 +++++++++++++
+ ucode/template/commands_public.ut             |   5 +
+ 4 files changed, 402 insertions(+)
+ create mode 100644 root/usr/share/luci/menu.d/luci-app-commands_shell.json
+ create mode 100644 ucode/commands.uc
+ create mode 100644 ucode/controller/commands_shell.uc
 
-diff --git a/root/usr/share/luci/menu.d/luci-app-commands.json b/root/usr/share/luci/menu.d/luci-app-commands.json
-index 8230b14..3885276 100644
---- a/root/usr/share/luci/menu.d/luci-app-commands.json
-+++ b/root/usr/share/luci/menu.d/luci-app-commands.json
-@@ -32,7 +32,7 @@
- 		"order": 3,
- 		"action": {
- 			"type": "function",
--			"module": "luci.controller.commands",
+diff --git a/root/usr/share/luci/menu.d/luci-app-commands_shell.json b/root/usr/share/luci/menu.d/luci-app-commands_shell.json
+new file mode 100644
+index 0000000..348dbb7
+--- /dev/null
++++ b/root/usr/share/luci/menu.d/luci-app-commands_shell.json
+@@ -0,0 +1,29 @@
++{
++	"admin/system/commands/run/*": {
++		"order": 3,
++		"action": {
++			"type": "function",
 +			"module": "luci.controller.commands_shell",
- 			"function": "action_run"
- 		}
- 	},
-@@ -41,7 +41,7 @@
- 		"order": 4,
- 		"action": {
- 			"type": "function",
--			"module": "luci.controller.commands",
++			"function": "action_run",
++			"post": true
++		}
++	},
++
++	"admin/system/commands/download/*": {
++		"order": 4,
++		"action": {
++			"type": "function",
 +			"module": "luci.controller.commands_shell",
- 			"function": "action_download"
- 		}
- 	},
-@@ -49,7 +49,7 @@
- 	"command/*": {
- 		"action": {
- 			"type": "function",
--			"module": "luci.controller.commands",
++			"function": "action_download",
++			"post": true
++		}
++	},
++
++	"command/*": {
++		"action": {
++			"type": "function",
 +			"module": "luci.controller.commands_shell",
- 			"function": "action_public"
- 		}
- 	}
++			"function": "action_public"
++		}
++	}
++}
 diff --git a/ucode/commands.uc b/ucode/commands.uc
 new file mode 100644
 index 0000000..26a91d1
@@ -299,10 +310,10 @@ index 0000000..26a91d1
 +};
 diff --git a/ucode/controller/commands_shell.uc b/ucode/controller/commands_shell.uc
 new file mode 100644
-index 0000000..d1f3cee
+index 0000000..df12764
 --- /dev/null
 +++ b/ucode/controller/commands_shell.uc
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,159 @@
 +// Copyright 2012-2022 Jo-Philipp Wich <jow@openwrt.org>
 +// Licensed to the public under the Apache License 2.0.
 +
@@ -311,7 +322,7 @@ index 0000000..d1f3cee
 +// The actions of the menu in place of those in commands.uc: the command
 +// is a piece of shell script here, see luci.commands (ucode/commands.uc).
 +
-+import { mkstemp, popen } from 'fs';
++import { mkstemp, open, popen } from 'fs';
 +import {
 +	parse_args, shellquote, build_script, display_cmdline, download_name, test_binary
 +} from 'luci.commands';
@@ -341,6 +352,9 @@ index 0000000..d1f3cee
 +	let cmdline = parse_cmdline(...args);
 +
 +	if (cmdline) {
++		// stdin is closed after a POST request: without a descriptor in its
++		// place outfd is number 0, and </dev/null below takes it away
++		let nullfd = open('/dev/null');
 +		let outfd = mkstemp();
 +		let errfd = mkstemp();
 +
@@ -352,6 +366,7 @@ index 0000000..d1f3cee
 +		const stdout = outfd.read(1024 * 512) ?? '';
 +		const stderr = errfd.read(1024 * 512) ?? '';
 +
++		nullfd?.close();
 +		outfd.close();
 +		errfd.close();
 +
