@@ -211,21 +211,46 @@ if [ -w /dev/kvm ]; then ACC=kvm; else ACC=tcg,thread=multi; say "/dev/kvm не�
 # Пакеты роутер берёт через этот компьютер: так работает и за прокси. Подписи
 # и суммы проверяет сам apk.
 cat > "$W/relay.py" <<'PY'
-import http.server, shutil, sys, urllib.request
+import http.client, http.server, sys, time, urllib.error, urllib.request
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        for n in range(3):
+        # Связь оборвалась посреди файла — продолжить с того же места. Сдаться
+        # после 8 неудач подряд
+        at, size, bad = 0, None, 0
+        while bad < 8:
+            bad += 1
             try:
-                r = urllib.request.urlopen(sys.argv[2] + self.path, timeout=60)
-                break
-            except Exception as e:
-                if n == 2:
-                    self.send_error(502, 'relay')
+                q = urllib.request.Request(sys.argv[2] + self.path, headers={'Range': 'bytes=%d-' % at} if at else {})
+                r = urllib.request.urlopen(q, timeout=20)
+                if size is None:
+                    size = int(r.headers['Content-Length'] or -1)
+                    if size < 0:
+                        return self.send_error(502, 'relay')
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(size))
+                    self.end_headers()
+                elif at and r.headers['Content-Range'] != 'bytes %d-%d/%d' % (at, size - 1, size):
                     return
-        self.send_response(200)
-        self.send_header('Content-Length', r.headers['Content-Length'])
-        self.end_headers()
-        shutil.copyfileobj(r, self.wfile)
+                while at < size:
+                    b = r.read1(65536)
+                    if not b:
+                        break
+                    try:
+                        self.wfile.write(b)
+                    except OSError:
+                        return
+                    at += len(b)
+                    bad = 0
+                if at >= size:
+                    return
+            except urllib.error.HTTPError as e:
+                if size is None and e.code in (403, 404, 410):
+                    return self.send_error(e.code)
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(1)
+        if size is None:
+            self.send_error(502, 'relay')
     def log_message(self, *a):
         pass
 http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
@@ -264,8 +289,9 @@ wait_up 180 'ubus call network.interface.wan status | grep -q "\"up\": true"' ||
 say "4. Установка пакетов"
 # shellcheck disable=SC2086  # список пакетов — отдельными словами
 _a=$(echo $APKS $DEPS | tr ' ' '\n' | sort -u | tr '\n' ' ')
+# Три попытки: загрузка из репозитория может сорваться из-за связи
 if ! R "sed -i 's|$MIRROR|http://192.168.1.2:$REL_PORT|' /etc/apk/repositories.d/distfeeds.list
-    apk update && apk add $_a" </dev/null > "$OUT/vm/apk.log" 2>&1; then
+    for i in 1 2 3; do apk update && apk add $_a && exit 0; sleep 5; done; exit 1" </dev/null > "$OUT/vm/apk.log" 2>&1; then
     grep -E "ERROR|required by" "$OUT/vm/apk.log" | head -n 5
     fail "пакеты из репозитория OpenWrt не установились (apk.log)"
 fi
