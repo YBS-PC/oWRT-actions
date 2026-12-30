@@ -29,7 +29,7 @@ under the table.
 Without the option the generated configuration is the same as before.
 ---
  Makefile                                           |   1 +
- htdocs/luci-static/resources/homeproxy/traffic.js  | 130 +++++++
+ htdocs/luci-static/resources/homeproxy/traffic.js  | 136 ++++++++
  .../luci-static/resources/view/homeproxy/client.js |   8 +
  .../luci-static/resources/view/homeproxy/node.js   |   7 +-
  po/ru/homeproxy.po                                 |  42 +++
@@ -38,7 +38,7 @@ Without the option the generated configuration is the same as before.
  root/etc/homeproxy/scripts/traffic.uc              | 384 +++++++++++++++++++++
  root/etc/init.d/homeproxy                          |  20 +-
  root/usr/share/rpcd/ucode/luci.homeproxy           |  80 ++++-
- 10 files changed, 750 insertions(+), 17 deletions(-)
+ 10 files changed, 756 insertions(+), 17 deletions(-)
  create mode 100644 htdocs/luci-static/resources/homeproxy/traffic.js
  create mode 100644 root/etc/homeproxy/scripts/traffic.uc
 
@@ -56,10 +56,10 @@ index ad76e0d..3a8481c 100644
  endef
 diff --git a/htdocs/luci-static/resources/homeproxy/traffic.js b/htdocs/luci-static/resources/homeproxy/traffic.js
 new file mode 100644
-index 0000000..5b8ac9e
+index 0000000..90dc614
 --- /dev/null
 +++ b/htdocs/luci-static/resources/homeproxy/traffic.js
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,136 @@
 +/*
 + * SPDX-License-Identifier: GPL-2.0-only
 + *
@@ -133,15 +133,21 @@ index 0000000..5b8ac9e
 +	]);
 +}
 +
++/* two arrows in a loop: a single round one reads as "refresh" */
++const RESET_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"' +
++	' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display: block;">' +
++	'<path d="M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3"></path></svg>';
++
 +const button = (table, row, name) => E('button', {
 +	'class': 'btn cbi-button',
-+	'style': 'flex: none; min-width: 0; padding: 0 .5em; width: auto;',
-+	'title': _('Reset'),
++	'style': 'align-items: center; display: inline-flex; flex: none; justify-content: center; min-width: 0; padding: .4em; width: auto;',
++	'title': _('Reset the traffic'),
++	'aria-label': _('Reset the traffic'),
 +	'click': (ev) => {
 +		ev.preventDefault();
 +		reset(table, [ row ], name());
 +	}
-+}, '\u21ba');
++}, RESET_ICON);
 +
 +return baseclass.extend({
 +	/* table: nodes, groups or rules; extra: rows of the counters that have no
@@ -161,15 +167,15 @@ index 0000000..5b8ac9e
 +		const o = tab ? section.taboption(tab, ...args) : section.option(...args);
 +		o.modalonly = false;
 +		o.textvalue = (section_id) => E('div', { 'style': 'align-items: center; display: flex; gap: .5em;' }, [
-+			cell('div', table, section_id),
-+			button(table, section_id, () => uci.get('homeproxy', section_id, 'label') || section_id)
++			button(table, section_id, () => uci.get('homeproxy', section_id, 'label') || section_id),
++			cell('div', table, section_id)
 +		]);
 +
 +		const renderContents = section.renderContents;
 +		section.renderContents = function(cfgsections, nodes) {
 +			const bar = E('div', { 'style': 'align-items: center; display: flex; flex-wrap: wrap; gap: .25em 1em; margin: .5em 0;' }, [
 +				...Object.keys(extra).map((row) => E('span', { 'style': 'align-items: center; display: inline-flex; gap: .5em;' }, [
-+					E('strong', {}, [ extra[row] + ':' ]), cell('span', table, row), button(table, row, () => extra[row])
++					E('strong', {}, [ extra[row] + ':' ]), button(table, row, () => extra[row]), cell('span', table, row)
 +				])),
 +				E('button', {
 +					'class': 'btn cbi-button cbi-button-negative',
