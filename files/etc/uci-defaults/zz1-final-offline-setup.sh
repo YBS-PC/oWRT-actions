@@ -180,6 +180,11 @@ run_cmd "Удаление строки Fullcone NAT" sed -i "/option fullcone '1
 
 # Часовой пояс
 run_cmd "Установка часового пояса" uci set system.@system[0].zonename='Europe/Moscow'
+# Системный журнал в памяти: 128 КБ OpenWrt при обрыве WAN заполняют
+# одинаковые строки dnsmasq. Размер, заданный вручную, не меняется.
+case "$(uci -q get system.@system[0].log_size)" in
+    ''|128) run_cmd "Системный журнал 1 МБ" uci set system.@system[0].log_size='1024' ;;
+esac
 run_cmd "Сохранение system" uci commit system
 date
 
@@ -561,7 +566,7 @@ Y_INST_EOF
     elif [ -f "$GEN_UC" ]; then
         # luci-app-homeproxy: Clash API включается опциями UCI (патч 010).
         # zz1 запускают и после обновления пакетов: если пакет собран без
-        # патчей или обновлён из фида, вписываем тот же код, что и патч 010;
+        # патчей или обновлён из фида, вписываем тот же код, что и патчи 010 и 101;
         # если доработка уже есть, файлы не трогаем.
         if grep -q 'clash_api_controller' "$GEN_UC"; then
             log_info "generate_client.uc: опция Clash API уже есть"
@@ -574,7 +579,8 @@ Y_INST_EOF
 /* Clash API, off unless a controller address is set */
 const clash_api_controller = uci.get(uciconfig, uciinfra, 'clash_api_controller'),
       clash_api_ui = uci.get(uciconfig, uciinfra, 'clash_api_ui'),
-      clash_api_secret = uci.get(uciconfig, uciinfra, 'clash_api_secret');
+      clash_api_secret = uci.get(uciconfig, uciinfra, 'clash_api_secret'),
+      clash_api_origin = uci.get(uciconfig, uciinfra, 'clash_api_origin');
 HP_EOF
                 hp_insert "$GEN_UC" '/* UCI config end */' before /tmp/zz1-hp.snip
                 cat << 'HP_EOF' > /tmp/zz1-hp.snip
@@ -586,7 +592,8 @@ if (clash_api_controller) {
 	config.experimental.clash_api = {
 		external_controller: clash_api_controller,
 		external_ui: clash_api_ui,
-		secret: clash_api_secret
+		secret: clash_api_secret,
+		access_control_allow_origin: clash_api_origin || (clash_api_secret ? null : [ 'http://127.0.0.1' ])
 	};
 }
 HP_EOF

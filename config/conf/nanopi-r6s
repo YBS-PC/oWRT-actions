@@ -32,9 +32,9 @@ else
     echo 'CONFIG_PACKAGE_kmod-r8125-rss=y' >> ./.config
 fi
 
-# irqbalance: прерывания портов eth0–eth2 закреплены за ядрами в /etc/rc.local
-# роутера, служба переставляла бы их на свои; остальные IRQ редкие. После
-# прошивки без сохранения настроек rc.local нужно восстановить
+# irqbalance: прерывания портов eth0–eth2 закрепляет за ядрами
+# files/etc/hotplug.d/iface/25-irq-affinity, служба переставляла бы их на
+# свои; остальные IRQ редкие
 sed -i "/irqbalance/Id" ./.config
 
 EOF

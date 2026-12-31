@@ -130,7 +130,7 @@ index e3071e4..1a8c48c 100644
  msgid "Local DNS records"
  msgstr "Локальные DNS-записи"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 580e94b..b68cdd2 100755
+index 3c303e4..cca7f30 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
@@ -142,7 +142,7 @@ index 580e94b..b68cdd2 100755
  
  const ubus = connect();
  
-@@ -596,6 +596,24 @@ function xhttp_transport(node) {
+@@ -597,6 +597,24 @@ function xhttp_transport(node) {
  }
  /* xhttp transport end */
  
@@ -167,7 +167,7 @@ index 580e94b..b68cdd2 100755
  function generate_outbound(node) {
  	if (type(node) !== 'object' || isEmpty(node))
  		return null;
-@@ -699,7 +717,8 @@ function generate_outbound(node) {
+@@ -700,7 +718,8 @@ function generate_outbound(node) {
  			reality: (node.tls_reality === '1') ? {
  				enabled: true,
  				public_key: node.tls_reality_public_key,

@@ -1108,6 +1108,25 @@ for SB_MK in feeds/*/net/sing-box/Makefile; do
     fi
 done
 
+# NanoPi R6S с r8125: штатный скрипт раскладки прерываний ищет строки eth1
+# и eth2, а у этого драйвера они называются eth1-0, eth1-1… Скрипт ждёт их по
+# 12 с на порт при каждом событии «add» (procd обрабатывает события по одному)
+# и ставит eth0 на своё ядро. Ветку R6S убираем: прерывания раскладывает
+# files/etc/hotplug.d/iface/25-irq-affinity.
+if [ "$CURRENT_MATRIX_TARGET" == "nanopi-r6s" ]; then
+    AFF_SH=target/linux/rockchip/armv8/base-files/etc/hotplug.d/net/40-net-smp-affinity
+    if grep -q '^friendlyarm,nanopi-r6s)$' "$AFF_SH" 2>/dev/null; then
+        sed -i '/^friendlyarm,nanopi-r6s)$/,/^[[:space:]]*;;$/d' "$AFF_SH"
+        echo ">>> [R6S] $AFF_SH: ветка nanopi-r6s убрана, прерывания раскладывает 25-irq-affinity"
+    elif grep -q '^friendlyarm,nanopi-r6s|\\$' "$AFF_SH" 2>/dev/null; then
+        # ImmortalWrt: ветка общая с другими платами, убираем только R6S
+        sed -i '/^friendlyarm,nanopi-r6s|\\$/d' "$AFF_SH"
+        echo ">>> [R6S] $AFF_SH: nanopi-r6s убран из общей ветки, прерывания раскладывает 25-irq-affinity"
+    else
+        echo "::warning title=NanoPi R6S::$AFF_SH изменился: ветка nanopi-r6s не найдена, раскладку прерываний проверить"
+    fi
+fi
+
 # =========================================================
 # Настройка сети и часового пояса
 # sed -i "s/192.168.1.1/192.168.2.1/g" ./package/base-files/files/bin/config_generate

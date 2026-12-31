@@ -99,7 +99,7 @@ index 1a8c48c..e6c8f1f 100644
 +msgid "mlkem768x25519plus.<mode>.<0rtt or 1rtt>.<key>"
 +msgstr "mlkem768x25519plus.<режим>.<0rtt или 1rtt>.<ключ>"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index b68cdd2..76b0c81 100755
+index cca7f30..e4cf824 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
@@ -111,7 +111,7 @@ index b68cdd2..76b0c81 100755
  
  const ubus = connect();
  
-@@ -675,6 +675,7 @@ function generate_outbound(node) {
+@@ -676,6 +676,7 @@ function generate_outbound(node) {
  		heartbeat: strToTime(node.tuic_heartbeat),
  		/* VLESS / VMess */
  		flow: node.vless_flow,
@@ -119,7 +119,7 @@ index b68cdd2..76b0c81 100755
  		alter_id: strToInt(node.vmess_alterid),
  		security: vmess_cipher(node),
  		global_padding: strToBool(node.vmess_global_padding),
-@@ -2408,6 +2409,9 @@ for (let i, o in config.outbounds) {
+@@ -2414,6 +2415,9 @@ for (let i, o in config.outbounds) {
  		what = `type ${o.type}`;
  	else if (o.transport?.type && !(o.transport.type in known_transports))
  		what = `transport ${o.transport.type}` + ((o.transport.type === 'xhttp') ? ' (needs sing-box-extended)' : '');

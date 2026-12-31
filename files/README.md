@@ -51,6 +51,8 @@ Lock-файл лежит в `/etc`, а не в `/root`: `/root` часто це�
 **Всегда:**
 ```
 option zonename 'Europe/Moscow'
+option log_size '1024'            ← системный журнал в памяти, КБ; только если было 128 или не задано.
+                                    Если задан log_file, это и предел размера файла
 ```
 **(firstboot):**
 ```
@@ -61,6 +63,7 @@ option hostname 'R6S-oWRT'        ← <модель>-oWRT / -iWRT; в switch: <�
 ```sh
 uci set system.@system[0].zonename='UTC'
 uci set system.@system[0].hostname='OpenWrt'
+uci set system.@system[0].log_size='256'   # любое своё число, кроме 128: его zz1 снова заменит
 uci commit system
 ```
 
@@ -196,7 +199,8 @@ rm /usr/lib/lua/luci/controller/adguardhome_net.lua
 - Clash API (панель YACD на `:9090`):
   - luci-app-homeproxy: в `/etc/homeproxy/scripts/generate_client.uc` нет
     `clash_api_controller` → вписывается код патча 010 (чтение опций
-    `clash_api_controller` / `clash_api_ui` / `clash_api_secret` и блок
+    `clash_api_controller` / `clash_api_ui` / `clash_api_secret` /
+    `clash_api_origin` (101) и блок
     `config.experimental.clash_api`); строка `clash_api: {...}` прежних
     версий zz1 удаляется. В `/etc/init.d/homeproxy` нет `clash_api_ui` →
     после первой строки `procd_add_jail_mount "/etc/TZ"` (клиент)
@@ -206,7 +210,7 @@ rm /usr/lib/lua/luci/controller/adguardhome_net.lua
     (свой адрес или `clash_api_secret` не перезаписываются);
   - Re:HomeProxy (вариант `rehomeproxy`): блок `clash_api` у него уже есть с
     `127.0.0.1:9090` — адрес меняется на `0.0.0.0:9090` и добавляется
-    `external_ui: '/opt/yacd'`.
+    `external_ui: '/opt/yacd'`. Список источников (CORS) у него не задаётся.
 - Include-секции fw4 `homeproxy_forward` / `homeproxy_input` (в том числе
   Re:HomeProxy): в `/etc/init.d/homeproxy` нет `: > "$RUN_DIR/fw4_forward.nft"`
   → перед `ucode "$HP_DIR/scripts/firewall_pre.uc"` вписывается код патча 011
@@ -287,6 +291,7 @@ sed -i 's/ct original packets ge 30 flow offload @ft/flow offload @ft/' /usr/sha
 - **tachyon 2** (вариант `tachyon2`): UCI у него нет, настройки — в `/etc/tachyon/tachyon.yaml` (прежние `/etc/config/tachyon` и `tachyon.json` он переносит туда сам, копия JSON — в `backup-pre-yaml`). Если файла ещё нет или остался `tachyon.json`, файл создаёт `tachyon config_plan` (читает и переносит настройки и выходит, службу не запускает). В раздел `router` → `settings` ставятся `exclude_ntp: true`, при AdGuard Home — `dont_touch_dhcp: true`, при youtubeUnblock — `disable_quic: true` (смысл — как у пунктов выше); остальное в файле не меняется. Правит awk: ключ раздела — строка «ключ: значение» с отступом 4 пробела, так файл пишет сам tachyon; служба, если работает (ручной запуск), останавливается на время записи и запускается снова — только когда файл меняется. Правило fw4 `firewall.tachyon_panel_wan` (первым из правил) отклоняет из зоны `wan` порт панели (`listen_port`, по умолчанию 1680): при выключенном входе (`panel_auth_enabled`) панель без пароля пускает клиентов с частных адресов, а за WAN роутера адреса тоже бывают частными. Панель открывается по адресу LAN (пункт LuCI «Службы → Tachyon» ведёт туда же)
 - **internet-detector**: сервис отключается, `START=99`; режим «Service» (`internet-detector.config.mode='1'`, так в конфиге пакета) меняется на «Web UI only» (`'2'`): без работающей службы в режиме Service индикатор в LuCI навсегда «Undefined», а в Web UI only детектор запускается, пока открыт LuCI. Выбранные вручную `0` и `2` не меняются
 - **phy-leds**: сервис отключается
+- **Прерывания сетевых портов NanoPi R6S** (не zz1, а `/etc/hotplug.d/iface/25-irq-affinity`; драйвер `r8125`, очереди `eth1-0`…): при подъёме любой сети `eth0` закрепляется за ядром 3, очереди `eth1` и `eth2` — за ядрами 4–7. На других устройствах файл ничего не делает. Ветку R6S в штатном `/etc/hotplug.d/net/40-net-smp-affinity` убирает сборка: он не знает имён очередей `eth1-0` и задерживал события на 24 с. Своя раскладка — правкой этого файла: `/etc/rc.local` выполняется раньше, чем поднимется последняя сеть
 - **bandix-plus** (сейчас в сборке отключён; вариант `clear`, если в `bandix_plus.general.iface` всё ещё `br-lan` из пакета): список интерфейсов заменяется устройствами сетей из зон firewall — `device` у сетей `static` и `dhcp`, `pppoe-<сеть>` у PPPoE (сети `dhcpv6` и псевдонимы `@…` пропускаются). Так считаются все VLAN и мосты локальных сетей и WAN. Список, изменённый вручную, не трогается
 - **SQM** (если установлен, вариант `clear`). Скрипт очередей `/usr/lib/sqm/cake_ctinfo.qos` лежит в прошивке
   (`files/usr/lib/sqm/`), в пакет sqm-scripts не входит, поэтому `run.sh` не патчится и `apk upgrade` его не затирает:

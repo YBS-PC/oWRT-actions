@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:00:00 +0000
+Subject: [PATCH] fix(client): CORS of the Clash API without a secret for its own
+ pages only
+Requires: 010-clash-api-option
+
+sing-box allows the pages of every origin to read the Clash API and to send
+requests to it when no origins are listed. Without a secret a page of any site
+opened in a browser of the LAN could read the connections and select a node.
+
+Without "clash_api_secret" the list has one entry now that no site has. The
+panel in "clash_api_ui" has the origin of the API and works as before, so do
+programs, which send no origin. With a secret nothing changes.
+
+This is CORS: other sites cannot read the answers or select a node any more.
+Their WebSocket connections (/connections, /logs, /traffic) and simple POST
+requests are not covered by it, only a secret closes those.
+
+"clash_api_origin" (homeproxy.infra, a string or a list) sets the list for a
+panel opened from elsewhere, "*" is all sites as before.
+---
+ root/etc/homeproxy/scripts/generate_client.uc | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index df0c2f8..265354d 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -199,7 +199,8 @@ const log_level = uci.get(uciconfig, ucimain, 'log_level') || 'warn';
+ /* Clash API, off unless a controller address is set */
+ const clash_api_controller = uci.get(uciconfig, uciinfra, 'clash_api_controller'),
+       clash_api_ui = uci.get(uciconfig, uciinfra, 'clash_api_ui'),
+-      clash_api_secret = uci.get(uciconfig, uciinfra, 'clash_api_secret');
++      clash_api_secret = uci.get(uciconfig, uciinfra, 'clash_api_secret'),
++      clash_api_origin = uci.get(uciconfig, uciinfra, 'clash_api_origin');
+ /* UCI config end */
+ 
+ /*
+@@ -2023,7 +2024,12 @@ if (clash_api_controller) {
+ 	config.experimental.clash_api = {
+ 		external_controller: clash_api_controller,
+ 		external_ui: clash_api_ui,
+-		secret: clash_api_secret
++		secret: clash_api_secret,
++		/* Without a list sing-box lets the pages of every site read the API and
++		 * change it. Without a secret only its own pages (external_ui) may: they
++		 * have the origin of the API and need no entry. WebSocket is not covered
++		 * by CORS, only the secret closes it. */
++		access_control_allow_origin: clash_api_origin || (clash_api_secret ? null : [ 'http://127.0.0.1' ])
+ 	};
+ }
+ 
+-- 
+2.43.0
+

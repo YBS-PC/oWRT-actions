@@ -307,7 +307,7 @@ index c12bb3a..fb4e88d 100644
  	o.value('', _('none'));
  	o.value('packetaddr', _('packet addr (v2ray-core v5+)'));
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index df0c2f8..580e94b 100755
+index 265354d..3c303e4 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
@@ -319,7 +319,7 @@ index df0c2f8..580e94b 100755
  
  const ubus = connect();
  
-@@ -334,6 +334,268 @@ function vmess_cipher(node) {
+@@ -335,6 +335,268 @@ function vmess_cipher(node) {
  	return cpu_aes ? 'aes-128-gcm' : 'chacha20-poly1305';
  }
  
@@ -588,7 +588,7 @@ index df0c2f8..580e94b 100755
  function generate_outbound(node) {
  	if (type(node) !== 'object' || isEmpty(node))
  		return null;
-@@ -418,7 +680,7 @@ function generate_outbound(node) {
+@@ -419,7 +681,7 @@ function generate_outbound(node) {
  			enabled: true,
  			server_name: node.tls_sni,
  			insecure: strToBool(node.tls_insecure),
@@ -597,7 +597,7 @@ index df0c2f8..580e94b 100755
  			min_version: node.tls_min_version,
  			max_version: node.tls_max_version,
  			cipher_suites: tlsCipherSuites(node.tls_cipher_suites),
-@@ -430,7 +692,7 @@ function generate_outbound(node) {
+@@ -431,7 +693,7 @@ function generate_outbound(node) {
  				config_path: node.tls_ech_config_path,
  				query_server_name: node.tls_ech_query_server_name
  			} : null,
@@ -606,7 +606,7 @@ index df0c2f8..580e94b 100755
  				enabled: true,
  				fingerprint: node.tls_utls
  			} : null,
-@@ -440,7 +702,7 @@ function generate_outbound(node) {
+@@ -441,7 +703,7 @@ function generate_outbound(node) {
  				short_id: node.tls_reality_short_id
  			} : null
  		} : null,
@@ -615,7 +615,7 @@ index df0c2f8..580e94b 100755
  			type: node.transport,
  			host: node.http_host || node.httpupgrade_host,
  			path: node.http_path || node.ws_path,
-@@ -2111,6 +2373,12 @@ const known_outbounds = [ 'block', 'direct', 'fallback', 'urltest',
+@@ -2117,6 +2379,12 @@ const known_outbounds = [ 'block', 'direct', 'fallback', 'urltest',
  	'socks', 'ssh', 'trojan', 'tuic', 'vless', 'vmess' ];
  const known_transports = [ 'grpc', 'http', 'httpupgrade', 'quic', 'ws' ];
  

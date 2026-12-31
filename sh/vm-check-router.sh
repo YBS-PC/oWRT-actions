@@ -4,8 +4,8 @@
 # Запускает sh/vm-check.sh: vm-check-router.sh firstboot|service|detector|logs
 #   firstboot — чем закончились uci-defaults и zz1;
 #   service   — homeproxy с пробными настройками: запуск, DNS, соединение
-#               клиента LAN, счётчики трафика (и в edge-panel), подписка,
-#               остановка и повторный запуск;
+#               клиента LAN, доступ к Clash API, счётчики трафика (и в
+#               edge-panel), подписка, остановка и повторный запуск;
 #   detector  — internet-detector с открытой страницей;
 #   logs      — ошибки в журналах после всех проверок.
 # Вывод: «ОШИБКА текст», «ВНИМАНИЕ текст», «ЕСТЬ/НЕТ проверка | итог»,
@@ -220,6 +220,15 @@ panel_ok() {
     _pan=$(nft list set inet edge_panel down 2>/dev/null | sed -n 's/.*192\.168\.1\.50 counter packets [0-9]* bytes \([0-9]*\).*/\1/p')
     [ "${_pan:=0}" -ge 65536 ] && curl -s 'http://127.0.0.1/cgi-bin/edge-panel?live' | grep -q '"192\.168\.1\.50":\['
 }
+# Clash API без пароля: роутеру отвечает, а CORS для чужого сайта закрыт
+# (WebSocket он не касается)
+clash_ok() {
+    _url=http://127.0.0.1:${1##*:}/configs
+    [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$_url")" = 200 ] || return 1
+    ! { curl -s -m 5 -D - -o /dev/null -H 'Origin: http://site.example' "$_url"
+        curl -s -m 5 -D - -o /dev/null -X OPTIONS -H 'Origin: http://site.example' \
+            -H 'Access-Control-Request-Method: PATCH' "$_url"; } | grep -qi '^access-control-allow-origin'
+}
 # Подписка с роутера: $1 — остаток трафика в имени первого узла. Ключи пробные
 sub_update() {
     _q="encryption=mlkem768x25519plus.native.0rtt._ppTnvjqijpY4h-5qg1_Er_oV1ROQzyPhRMz1O9hVgE&security=reality&sni=example.com"
@@ -289,6 +298,11 @@ service() {
 
     if wait_for 20 journal_ok; then yes "Журнал DNS" "запросы и блокировки записаны"
     else no "Журнал DNS" "нет записи о запросе или блокировке"; fi
+
+    _ctl=$(u get homeproxy.infra.clash_api_controller)
+    if [ -z "$_ctl" ]; then note "Clash API не проверен: zz1 не задал адрес"
+    elif clash_ok "$_ctl"; then yes "Clash API" "отвечает, CORS для других сайтов закрыт"
+    else no "Clash API" "не отвечает или разрешает CORS любому сайту"; fi
 
     if [ ! -s $RUN/traffic.json ]; then
         note "счётчики трафика не проверены: $(grep 'Traffic counters' $RUN/homeproxy.log | tail -n 1 | cut -d']' -f2-)"

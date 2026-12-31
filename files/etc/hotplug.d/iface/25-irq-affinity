@@ -1,0 +1,26 @@
+#!/bin/sh
+# NanoPi R6S с драйвером r8125: прерывания сетевых портов по ядрам
+# (0–3 — A55, 4–7 — A76). Порты 2,5 Гбит/с — на больших ядрах, eth0 — на 3.
+# Очереди eth1 и eth2: 0–3 — приём, 16 и 18 — передача.
+#
+# Штатный /etc/hotplug.d/net/40-net-smp-affinity имён очередей (eth1-0) не
+# знает и ждёт их по 12 с на порт при каждом событии; ветку R6S из него
+# убирает сборка (sh/WRT-part3.sh). Здесь прерывания уже есть: событие ifup
+# приходит после открытия портов.
+
+[ "$ACTION" = ifup ] || exit 0
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = "friendlyarm,nanopi-r6s" ] || exit 0
+grep -q 'eth[12]-0$' /proc/interrupts || exit 0
+
+awk '
+    BEGIN {
+        n = split("eth0 3 eth1-0 4 eth1-1 5 eth1-2 6 eth1-3 7 eth1-16 4 eth1-18 6 " \
+            "eth2-0 6 eth2-1 7 eth2-2 4 eth2-3 5 eth2-16 6 eth2-18 4", a, " ")
+        for (i = 1; i < n; i += 2) cpu[a[i]] = a[i + 1]
+    }
+    ($NF in cpu) && !seen[$NF]++ { print $1 + 0, cpu[$NF], $NF }
+' /proc/interrupts | while read -r irq cpu name; do
+    echo "$cpu" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null ||
+        logger -t irq-affinity "прерывание $irq ($name) не назначено на ядро $cpu"
+done
+exit 0
