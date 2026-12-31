@@ -4,8 +4,8 @@
 # Запускает sh/vm-check.sh: vm-check-router.sh firstboot|service|detector|logs
 #   firstboot — чем закончились uci-defaults и zz1;
 #   service   — homeproxy с пробными настройками: запуск, DNS, соединение
-#               клиента LAN, счётчики трафика (и в edge-panel), остановка и
-#               повторный запуск;
+#               клиента LAN, счётчики трафика (и в edge-panel), подписка,
+#               остановка и повторный запуск;
 #   detector  — internet-detector с открытой страницей;
 #   logs      — ошибки в журналах после всех проверок.
 # Вывод: «ОШИБКА текст», «ВНИМАНИЕ текст», «ЕСТЬ/НЕТ проверка | итог»,
@@ -220,6 +220,45 @@ panel_ok() {
     _pan=$(nft list set inet edge_panel down 2>/dev/null | sed -n 's/.*192\.168\.1\.50 counter packets [0-9]* bytes \([0-9]*\).*/\1/p')
     [ "${_pan:=0}" -ge 65536 ] && curl -s 'http://127.0.0.1/cgi-bin/edge-panel?live' | grep -q '"192\.168\.1\.50":\['
 }
+# Подписка с роутера: $1 — остаток трафика в имени первого узла. Ключи пробные
+sub_update() {
+    _q="encryption=mlkem768x25519plus.native.0rtt._ppTnvjqijpY4h-5qg1_Er_oV1ROQzyPhRMz1O9hVgE&security=reality&sni=example.com"
+    # Без sing-box-extended (не скачался) узел с XHTTP был бы пропущен
+    _q="$_q&pbk=tqhSkeDR6jsqC-BYCnZWBrdL33g705ba8tV5-ZboWTM&sid=ab&support-x25519mlkem768=true"
+    if ubus call luci.homeproxy singbox_get_features | grep -q '"hp_has_xhttp": true'; then _q="$_q&type=xhttp&path=%2Fp&mode=auto"
+    else _q="$_q&type=tcp"; fi
+    cat > /www/vm-check-sub.txt <<SUB
+socks://127.0.0.1:1080#Message
+vless://11111111-2222-4333-8444-555555555555@sub.example.com:443?$_q#Sub1%7C$1
+trojan://vm-check@sub.example.com:444?security=reality&sni=example.com&pbk=tqhSkeDR6jsqC-BYCnZWBrdL33g705ba8tV5-ZboWTM&type=tcp#Sub2
+hysteria2://vm-check@sub.example.com:445?sni=example.com&obfs=salamander&obfs-password=a+b&mport=5000-6000#Sub3
+SUB
+    /etc/homeproxy/scripts/update_subscriptions.uc >/dev/null 2>&1
+}
+sub_node() { u show homeproxy | sed -n "s/^homeproxy\.\(.*\)\.label='$1'\$/\1/p" | head -n 1; }
+# Узел с новым именем остаётся на месте, сообщение сервера узлом не становится,
+# настройки ссылки доходят до узла, конфигурация с ним проходит проверку
+subscription() {
+    u set homeproxy.subscription.update_via_proxy='1'
+    u add_list homeproxy.subscription.subscription_url='http://127.0.0.1/vm-check-sub.txt'; u commit homeproxy
+    sub_update 50GB; _n1=$(sub_node 'Sub1|50GB'); _n2=$(sub_node Sub2); _n3=$(sub_node Sub3); _bad=
+    if [ -z "$_n1" ] || [ -z "$_n2" ] || [ -z "$_n3" ]; then _bad=" узлы не добавлены;"
+    else
+        [ -z "$(sub_node Message)" ] || _bad="$_bad сообщение сервера стало узлом;"
+        case $(u get "homeproxy.$_n1.vless_encryption") in mlkem768x25519plus.*) ;; *) _bad="$_bad нет шифрования VLESS;" ;; esac
+        [ "$(u get "homeproxy.$_n2.tls_reality")" = 1 ] || _bad="$_bad нет REALITY у Trojan;"
+        [ "$(u get "homeproxy.$_n3.hysteria_obfs_password")$(u get "homeproxy.$_n3.hysteria_hopping_port")" = 'a b5000:6000' ] || _bad="$_bad не те obfs или порты Hysteria2;"
+        u set homeproxy.r_sub=routing_node; u set homeproxy.r_sub.label='Подписка'; u set homeproxy.r_sub.enabled='1'
+        u set homeproxy.r_sub.node="$_n1"; u commit homeproxy
+        sub_update 43GB
+        [ "$(u get "homeproxy.$_n1.label")" = 'Sub1|43GB' ] || _bad="$_bad узел с новым именем не остался на месте;"
+        /etc/init.d/homeproxy check_config >/dev/null 2>&1 || _bad="$_bad конфигурация с узлом не проходит проверку;"
+    fi
+    if [ -z "$_bad" ]; then yes "Подписка homeproxy" "настройки ссылок на месте, узел с новым именем остаётся"
+    else no "Подписка homeproxy" "не так:$_bad $(grep SUBSCRIBE $RUN/homeproxy.log | tail -n 3 | cut -d']' -f2- | tr '\n' ' ')"; fi
+    u delete homeproxy.r_sub; for _n in $_n1 $_n2 $_n3; do u delete "homeproxy.$_n"; done
+    u delete homeproxy.subscription.subscription_url; u commit homeproxy; rm -f /www/vm-check-sub.txt
+}
 hp_log() { grep -iE 'error|unable to|fatal|not found' $RUN/homeproxy.log 2>/dev/null | tail -n 3 | tr '\n' ' '; }
 
 service() {
@@ -269,6 +308,8 @@ service() {
         if wait_for 30 panel_ok; then yes "Трафик устройств в edge-panel" "клиент LAN считается и через sing-box"
         else no "Трафик устройств в edge-panel" "после 64 КиБ — счётчик клиента: $_pan"; fi
     fi
+
+    subscription
 
     # Изменение настроек без перезапуска sing-box и перезагрузка правил firewall
     _pid=$(pgrep -f 'sing-box.*run' | head -n 1)
