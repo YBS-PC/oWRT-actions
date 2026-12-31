@@ -3,7 +3,7 @@ From: Claude <noreply@anthropic.com>
 Date: Mon, 12 Oct 2026 13:10:35 +0000
 Subject: [PATCH] feat(client): xhttp transport with sing-box-extended
 Build-If: variant=homeproxy sb=extended
-Requires: 056-core-probe 068-skip-broken-entries 078-maintenance 080-pages-while-busy
+Requires: 056-core-probe 068-skip-broken-entries 078-maintenance 080-pages-while-busy 098-share-link-settings 099-vmess-cipher-over-tls
 
 The xhttp transport of Xray is in sing-box-extended and podkop-engine,
 not in the official sing-box. Support it where the core has it:
@@ -79,16 +79,25 @@ homeproxy; without a table the session ID is a UUID, as in Xray. Checked
 on 2.7.2 and 2.7.3 with hex/7 (refused by Xray), hex/8, hex/7-8, a
 custom table, a non-ASCII table, a table without a length, both xmux
 limits and a bad table inside downloadSettings.
+
+VMess links of 3x-ui have the settings of "extra" among the other names of
+their JSON: they are read too, a server with a padding or session placement
+of its own refused such a node.
+
+HTTP/3 (h3 as the only ALPN): uTLS is left out, sing-box has none over QUIC
+and refused every connection. With other protocols beside h3 it is TCP, as in
+Xray: sing-box-extended takes QUIC when h3 is the first one. Checked with
+Xray 26.12.22 and every XHTTP setting of its panel form.
 ---
- .../luci-static/resources/view/homeproxy/node.js   | 114 ++++++++-
- root/etc/homeproxy/scripts/generate_client.uc      | 260 ++++++++++++++++++++-
+ .../luci-static/resources/view/homeproxy/node.js   | 122 ++++++++-
+ root/etc/homeproxy/scripts/generate_client.uc      | 276 ++++++++++++++++++++-
  root/etc/homeproxy/scripts/singbox.uc              |   6 +
- root/etc/homeproxy/scripts/update_subscriptions.uc |  54 ++++-
+ root/etc/homeproxy/scripts/update_subscriptions.uc |  63 ++++-
  root/usr/share/rpcd/ucode/luci.homeproxy           |   2 +
- 5 files changed, 426 insertions(+), 10 deletions(-)
+ 5 files changed, 457 insertions(+), 12 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index 4158cd4..19f1ea6 100644
+index c12bb3a..fb4e88d 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
 @@ -129,14 +129,44 @@ function allowInsecureConfirm(ev, _section_id, value) {
@@ -138,8 +147,8 @@ index 4158cd4..19f1ea6 100644
 +	}
  }
  
- function parseShareLink(uri, features) {
-@@ -324,7 +354,7 @@ function parseShareLink(uri, features) {
+ /* uTLS fingerprints sing-box knows; with any other name it refuses the whole
+@@ -405,7 +435,7 @@ function parseShareLink(uri, features) {
  			if (!url.username)
  				return null;
  			/* Unsupported transport */
@@ -148,7 +157,7 @@ index 4158cd4..19f1ea6 100644
  				return null;
  
  			config = {
-@@ -350,6 +380,10 @@ function parseShareLink(uri, features) {
+@@ -435,6 +465,10 @@ function parseShareLink(uri, features) {
  					config.ws_path = config.ws_path.split('?ed=')[0];
  				}
  				break;
@@ -159,7 +168,7 @@ index 4158cd4..19f1ea6 100644
  			}
  
  			break;
-@@ -383,7 +417,7 @@ function parseShareLink(uri, features) {
+@@ -492,7 +526,7 @@ function parseShareLink(uri, features) {
  			params = url.searchParams;
  
  			/* Unsupported transport */
@@ -168,7 +177,7 @@ index 4158cd4..19f1ea6 100644
  				return null;
  			else if (params.get('type') === 'quic' && ((params.get('quicSecurity') && params.get('quicSecurity') !== 'none') || !features.with_quic))
  				return null;
-@@ -423,6 +457,10 @@ function parseShareLink(uri, features) {
+@@ -529,6 +563,10 @@ function parseShareLink(uri, features) {
  				config.httpupgrade_host = params.get('host') ? decodeURIComponent(params.get('host')) : null;
  				config.http_path = params.get('path') ? decodeURIComponent(params.get('path')) : null;
  				break;
@@ -179,7 +188,7 @@ index 4158cd4..19f1ea6 100644
  			case 'ws':
  				config.ws_host = params.get('host') ? decodeURIComponent(params.get('host')) : null;
  				config.ws_path = params.get('path') ? decodeURIComponent(params.get('path')) : null;
-@@ -446,7 +484,7 @@ function parseShareLink(uri, features) {
+@@ -552,7 +590,7 @@ function parseShareLink(uri, features) {
  			if (uri.v != '2')
  				return null;
  			/* Unsupported transports */
@@ -188,21 +197,29 @@ index 4158cd4..19f1ea6 100644
  				return null;
  			else if (uri.net === 'quic' && ((uri.type && uri.type !== 'none') || !features.with_quic))
  				return null;
-@@ -486,6 +524,13 @@ function parseShareLink(uri, features) {
+@@ -590,6 +628,21 @@ function parseShareLink(uri, features) {
  				config.httpupgrade_host = uri.host;
  				config.http_path = uri.path;
  				break;
 +			case 'xhttp':
 +			case 'splithttp':
-+				/* v2rayN writes the mode as the header type */
++				/* v2rayN writes the mode as the header type; 3x-ui has the
++				 * settings of "extra" among the others of this JSON */
++				const vmess_extra = Object.fromEntries(Object.entries(uri).filter(([k]) =>
++					/^(xPadding|session|seq|uplink|sc[A-Z]|noGRPC|xmux$|headers$|downloadSettings$)/.test(k)));
++				const xhttp_params = {
++					mode: xhttp_modes.includes(uri.type) ? uri.type : uri.mode,
++					x_padding_bytes: uri.x_padding_bytes,
++					extra: (typeof uri.extra === 'string') ? uri.extra : JSON.stringify({ ...uri.extra, ...vmess_extra }).replace(/^\{\}$/, '')
++				};
++				parseXHTTP(config, { get: (k) => xhttp_params[k] || null });
 +				config.xhttp_host = uri.host;
 +				config.http_path = uri.path;
-+				config.xhttp_mode = xhttp_modes.includes(uri.type) ? uri.type : null;
 +				break;
  			case 'ws':
  				config.ws_host = uri.host;
  				config.ws_path = uri.path;
-@@ -1010,15 +1055,24 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+@@ -1127,15 +1180,24 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
  	o.value('httpupgrade', _('HTTPUpgrade'));
  	o.value('quic', _('QUIC'));
  	o.value('ws', _('WebSocket'));
@@ -227,7 +244,7 @@ index 4158cd4..19f1ea6 100644
  		else
  			desc.innerHTML = _('No TCP transport, plain HTTP is merged into the HTTP transport.');
  
-@@ -1068,6 +1122,7 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+@@ -1185,6 +1247,7 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
  	o = s.option(form.Value, 'http_path', _('Path'));
  	o.depends('transport', 'http');
  	o.depends('transport', 'httpupgrade');
@@ -235,7 +252,7 @@ index 4158cd4..19f1ea6 100644
  	o.modalonly = true;
  
  	o = s.option(form.Value, 'http_method', _('Method'));
-@@ -1115,6 +1170,53 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+@@ -1232,6 +1295,53 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
  	o.modalonly = true;
  	/* WebSocket config end */
  
@@ -290,7 +307,7 @@ index 4158cd4..19f1ea6 100644
  	o.value('', _('none'));
  	o.value('packetaddr', _('packet addr (v2ray-core v5+)'));
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 1bff419..2ac6fd3 100755
+index df0c2f8..580e94b 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
@@ -302,8 +319,8 @@ index 1bff419..2ac6fd3 100755
  
  const ubus = connect();
  
-@@ -321,6 +321,256 @@ function generate_endpoint(node) {
- 	return endpoint;
+@@ -334,6 +334,268 @@ function vmess_cipher(node) {
+ 	return cpu_aes ? 'aes-128-gcm' : 'chacha20-poly1305';
  }
  
 +/* xhttp transport (sing-box-extended, podkop-engine) start */
@@ -455,6 +472,18 @@ index 1bff419..2ac6fd3 100755
 +	return t;
 +}
 +
++/* XHTTP goes over QUIC when h3 is the only ALPN, and there is no uTLS there:
++ * sing-box refuses every connection ("unsupported usage for uTLS"). Links of
++ * Xray panels name a fingerprint with h3 as well, Xray leaves it out. With
++ * other protocols beside h3 Xray goes over TCP, sing-box-extended takes QUIC
++ * when h3 is the first of them. */
++function is_xhttp3(alpn) {
++	return (type(alpn) === 'array') ? (length(alpn) === 1 && alpn[0] === 'h3') : (alpn === 'h3');
++}
++function xhttp_alpn(alpn) {
++	return (type(alpn) === 'array' && length(alpn) > 1) ? filter(alpn, (p) => p !== 'h3') : alpn;
++}
++
 +/* "downloadSettings": a whole Xray stream with its own server, TLS or REALITY */
 +function xhttp_download(node, stream, mode) {
 +	if (type(stream) !== 'object')
@@ -488,8 +517,8 @@ index 1bff419..2ac6fd3 100755
 +			enabled: true,
 +			server_name: tls.serverName,
 +			insecure: (tls.allowInsecure === true) || null,
-+			alpn: (type(tls.alpn) === 'string') ? split(tls.alpn, ',') : tls.alpn,
-+			utls: tls.fingerprint ? { enabled: true, fingerprint: tls.fingerprint } : null
++			alpn: xhttp_alpn((type(tls.alpn) === 'string') ? split(tls.alpn, ',') : tls.alpn),
++			utls: (tls.fingerprint && !is_xhttp3(tls.alpn)) ? { enabled: true, fingerprint: tls.fingerprint } : null
 +		};
 +	} else if (stream.security === 'reality') {
 +		const reality = stream.realitySettings || {};
@@ -559,7 +588,25 @@ index 1bff419..2ac6fd3 100755
  function generate_outbound(node) {
  	if (type(node) !== 'object' || isEmpty(node))
  		return null;
-@@ -423,7 +673,7 @@ function generate_outbound(node) {
+@@ -418,7 +680,7 @@ function generate_outbound(node) {
+ 			enabled: true,
+ 			server_name: node.tls_sni,
+ 			insecure: strToBool(node.tls_insecure),
+-			alpn: node.tls_alpn,
++			alpn: (node.transport === 'xhttp') ? xhttp_alpn(node.tls_alpn) : node.tls_alpn,
+ 			min_version: node.tls_min_version,
+ 			max_version: node.tls_max_version,
+ 			cipher_suites: tlsCipherSuites(node.tls_cipher_suites),
+@@ -430,7 +692,7 @@ function generate_outbound(node) {
+ 				config_path: node.tls_ech_config_path,
+ 				query_server_name: node.tls_ech_query_server_name
+ 			} : null,
+-			utls: !isEmpty(node.tls_utls) ? {
++			utls: (!isEmpty(node.tls_utls) && !(node.transport === 'xhttp' && node.tls_reality !== '1' && is_xhttp3(node.tls_alpn))) ? {
+ 				enabled: true,
+ 				fingerprint: node.tls_utls
+ 			} : null,
+@@ -440,7 +702,7 @@ function generate_outbound(node) {
  				short_id: node.tls_reality_short_id
  			} : null
  		} : null,
@@ -568,7 +615,7 @@ index 1bff419..2ac6fd3 100755
  			type: node.transport,
  			host: node.http_host || node.httpupgrade_host,
  			path: node.http_path || node.ws_path,
-@@ -2094,6 +2344,12 @@ const known_outbounds = [ 'block', 'direct', 'fallback', 'urltest',
+@@ -2111,6 +2373,12 @@ const known_outbounds = [ 'block', 'direct', 'fallback', 'urltest',
  	'socks', 'ssh', 'trojan', 'tuic', 'vless', 'vmess' ];
  const known_transports = [ 'grpc', 'http', 'httpupgrade', 'quic', 'ws' ];
  
@@ -596,10 +643,10 @@ index ef283a1..749b96d 100644
 +		'"uuid":"00000000-0000-0000-0000-000000000000","transport":{"type":"xhttp","x_padding_bytes":"100-1000"}}]}');
 +};
 diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
-index c6ca771..96c13d1 100755
+index 9eeff2c..098d1db 100755
 --- a/root/etc/homeproxy/scripts/update_subscriptions.uc
 +++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
-@@ -72,17 +72,24 @@ const sing_features = ubus.call('luci.homeproxy', 'singbox_get_features', {}) ||
+@@ -73,17 +73,24 @@ const sing_features = ubus.call('luci.homeproxy', 'singbox_get_features', {}) ||
  
  /* Transports the generator can write. Any other one (kcp, xhttp, splithttp
   * ...) would make sing-box reject the whole configuration, so such a node is
@@ -626,8 +673,8 @@ index c6ca771..96c13d1 100755
  /* Common var end */
  
  /* Log */
-@@ -140,6 +147,34 @@ function apply_update(force) {
- 	return true;
+@@ -235,6 +242,34 @@ function unsupported_mask(fm, node_type) {
+ 	return null;
  }
  
 +/* A share link carries XHTTP as Xray does: the host, the path and the mode as
@@ -661,7 +708,7 @@ index c6ca771..96c13d1 100755
  function parse_uri(uri) {
  	let config, url, params;
  
-@@ -351,6 +386,10 @@ function parse_uri(uri) {
+@@ -460,6 +495,10 @@ function parse_uri(uri) {
  					config.ws_path = split(config.ws_path, '?ed=')[0];
  				}
  				break;
@@ -672,7 +719,7 @@ index c6ca771..96c13d1 100755
  			}
  
  			break;
-@@ -430,6 +469,10 @@ function parse_uri(uri) {
+@@ -576,6 +615,10 @@ function parse_uri(uri) {
  				config.httpupgrade_host = params.host ? urldecode(params.host) : null;
  				config.http_path = params.path ? urldecode(params.path) : null;
  				break;
@@ -683,16 +730,25 @@ index c6ca771..96c13d1 100755
  			case 'ws':
  				config.ws_host = params.host ? urldecode(params.host) : null;
  				config.ws_path = params.path ? urldecode(params.path) : null;
-@@ -511,6 +554,13 @@ function parse_uri(uri) {
+@@ -655,6 +698,22 @@ function parse_uri(uri) {
  				config.httpupgrade_host = uri.host;
  				config.http_path = uri.path;
  				break;
 +			case 'xhttp':
 +			case 'splithttp':
-+				/* v2rayN writes the mode as the header type */
++				/* v2rayN writes the mode as the header type; 3x-ui has the
++				 * settings of "extra" among the others of this JSON */
++				let vmess_extra = (type(uri.extra) === 'object') ? uri.extra : {};
++				for (let k, v in uri)
++					if (match(k, /^(xPadding|session|seq|uplink|sc[A-Z]|noGRPC|xmux$|headers$|downloadSettings$)/))
++						vmess_extra[k] = v;
++				parse_xhttp(config, {
++					mode: (uri.type in ['auto', 'packet-up', 'stream-up', 'stream-one']) ? uri.type : uri.mode,
++					x_padding_bytes: uri.x_padding_bytes,
++					extra: length(vmess_extra) ? sprintf('%J', vmess_extra) : ((type(uri.extra) === 'string') ? uri.extra : null)
++				});
 +				config.xhttp_host = uri.host;
 +				config.http_path = uri.path;
-+				config.xhttp_mode = (uri.type in ['auto', 'packet-up', 'stream-up', 'stream-one']) ? uri.type : null;
 +				break;
  			case 'ws':
  				config.ws_host = uri.host;

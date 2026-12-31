@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 09:00:00 +0000
+Subject: [PATCH] fix(client): VMess over TLS with servers of Xray 26.7.11+
+
+sing-box turns the VMess cipher "auto" into "zero" when the node has TLS or
+REALITY. Xray-core 26.7.11 removed "none" and "zero", and closes every such
+connection. For such nodes "auto" is written as aes-128-gcm, or
+chacha20-poly1305 on a CPU without AES instructions: what "auto" is without
+TLS. The client chooses the cipher, older servers take both too. A cipher
+chosen in the node stays.
+---
+ root/etc/homeproxy/scripts/generate_client.uc | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index ba85604..df0c2f8 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -321,6 +321,19 @@ function generate_endpoint(node) {
+ 	return endpoint;
+ }
+ 
++/* sing-box turns the VMess cipher "auto" into "zero" (none at all) under TLS.
++ * Xray-core 26.7.11 and newer have no "none" and "zero" any more and close
++ * such a connection. The client chooses the cipher, any server takes these
++ * two: what "auto" is without TLS, by the AES instructions of the CPU. */
++let cpu_aes = null;
++function vmess_cipher(node) {
++	if (node.type !== 'vmess' || node.tls !== '1' || !(node.vmess_encrypt in [ null, '', 'auto' ]))
++		return node.vmess_encrypt;
++
++	cpu_aes ??= !!match(readfile('/proc/cpuinfo') || '', /[ \t]aes([ \n]|$)/);
++	return cpu_aes ? 'aes-128-gcm' : 'chacha20-poly1305';
++}
++
+ function generate_outbound(node) {
+ 	if (type(node) !== 'object' || isEmpty(node))
+ 		return null;
+@@ -383,7 +396,7 @@ function generate_outbound(node) {
+ 		/* VLESS / VMess */
+ 		flow: node.vless_flow,
+ 		alter_id: strToInt(node.vmess_alterid),
+-		security: node.vmess_encrypt,
++		security: vmess_cipher(node),
+ 		global_padding: strToBool(node.vmess_global_padding),
+ 		authenticated_length: strToBool(node.vmess_authenticated_length),
+ 		packet_encoding: node.packet_encoding,
+-- 
+2.43.0
+

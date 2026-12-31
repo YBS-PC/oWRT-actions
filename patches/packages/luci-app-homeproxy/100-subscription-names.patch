@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 09:00:00 +0000
+Subject: [PATCH] fix(subscription): renamed nodes, messages, device ID
+Requires: 098-share-link-settings
+
+- Panels write the traffic and the days left into the name of a node, so it
+  had another name at every update. The node was removed and added anew, and
+  the routing nodes and groups with it had no node left: their traffic was
+  blocked. A new node with the same server and the same credentials as one
+  that is gone is that node now: it keeps its section, only the name changes.
+- Messages of the panel among the nodes (an address that is no server:
+  0.0.0.0, 127.0.0.1, 192.0.2.1) go to the log as "The server says: ...".
+  They became nodes, and a refusal ("HWID required", "Device limit reached")
+  replaced all nodes of the subscription.
+- New option "Device ID (HWID)" (subscription.hwid, empty by default): sent
+  as X-HWID to servers that limit the number of devices.
+- Without the answer of rpcd on what sing-box can do the update stops: the
+  nodes that need QUIC or uTLS were skipped, and so removed.
+
+Checked with a 3x-ui 3.13.5 panel: the traffic left changed between two
+updates, its info node on, the device limit on with both kinds of refusal,
+with the ID, another one and none.
+---
+ .../luci-static/resources/view/homeproxy/node.js   |  6 ++
+ po/ru/homeproxy.po                                 |  9 +++
+ root/etc/homeproxy/scripts/homeproxy.uc            |  5 +-
+ root/etc/homeproxy/scripts/report.uc               |  2 +
+ root/etc/homeproxy/scripts/update_subscriptions.uc | 94 ++++++++++++++++++++--
+ 5 files changed, 109 insertions(+), 7 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
+index 9718b3d..c12bb3a 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/node.js
++++ b/htdocs/luci-static/resources/view/homeproxy/node.js
+@@ -1757,6 +1757,12 @@ return view.extend({
+ 		o = s.taboption('subscription', form.Value, 'user_agent', _('User-Agent'));
+ 		o.placeholder = 'Wget/1.21 (HomeProxy, like v2rayN)';
+ 
++		o = s.taboption('subscription', form.Value, 'hwid', _('Device ID (HWID)'),
++			_('Sent to the server of the subscription as <code>X-HWID</code>, for one that limits the number of devices: it counts every new ID as a device. Any text of 6 characters or more that stays the same. Empty: not sent.'));
++		o.validate = function(section_id, value) {
++			return (!value || /^[\x21-\x7e]{6,128}$/.test(value)) || _('Expecting: %s').format(_('6 to 128 Latin letters, digits and signs without spaces'));
++		}
++
+ 		o = s.taboption('subscription', form.Flag, 'allow_insecure', _('Allow insecure'),
+ 			_('Allow insecure connection by default when add nodes from subscriptions.') +
+ 			'<br/>' +
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 66d4a90..e3071e4 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -5888,3 +5888,12 @@ msgstr "Имя для запроса ECH"
+ 
+ msgid "Load the ECH config from DNS for this name instead of the TLS SNI."
+ msgstr "Запрашивать конфигурацию ECH у DNS для этого имени, а не для TLS SNI."
++
++msgid "Device ID (HWID)"
++msgstr "ID устройства (HWID)"
++
++msgid "Sent to the server of the subscription as <code>X-HWID</code>, for one that limits the number of devices: it counts every new ID as a device. Any text of 6 characters or more that stays the same. Empty: not sent."
++msgstr "Отправляется серверу подписки в заголовке <code>X-HWID</code>. Нужен серверу, который ограничивает число устройств: каждый новый ID он считает устройством. Подойдёт любой текст от 6 знаков, который не меняется. Пусто — не отправляется."
++
++msgid "6 to 128 Latin letters, digits and signs without spaces"
++msgstr "от 6 до 128 латинских букв, цифр и знаков без пробелов"
+diff --git a/root/etc/homeproxy/scripts/homeproxy.uc b/root/etc/homeproxy/scripts/homeproxy.uc
+index a4fce07..4a0fa47 100644
+--- a/root/etc/homeproxy/scripts/homeproxy.uc
++++ b/root/etc/homeproxy/scripts/homeproxy.uc
+@@ -66,14 +66,15 @@ export function getTime(epoch) {
+ 
+ };
+ 
+-export function wGET(url, ua) {
++export function wGET(url, ua, headers) {
+ 	if (!url || type(url) !== 'string')
+ 		return null;
+ 
+ 	if (!ua)
+ 		ua = 'Wget/1.21 (HomeProxy, like v2rayN)';
+ 
+-	const output = executeCommand(`/usr/bin/wget -qO- --user-agent ${shellQuote(ua)} --timeout=10 ${shellQuote(url)}`) || {};
++	const header = join('', map(headers || [], (h) => ` --header ${shellQuote(h)}`));
++	const output = executeCommand(`/usr/bin/wget -qO- --user-agent ${shellQuote(ua)}${header} --timeout=10 ${shellQuote(url)}`) || {};
+ 	return trim(output.stdout);
+ };
+ /* Utilities end */
+diff --git a/root/etc/homeproxy/scripts/report.uc b/root/etc/homeproxy/scripts/report.uc
+index c2041e9..dad488f 100644
+--- a/root/etc/homeproxy/scripts/report.uc
++++ b/root/etc/homeproxy/scripts/report.uc
+@@ -194,6 +194,8 @@ export function masker(uci) {
+ 			if (index(line, '[SUBSCRIBE]') >= 0) {
+ 				line = replace(line, /( node: )(.+)$/, (all, m, n) => m + node_name(n));
+ 				line = replace(line, /Node (.+) is gone/, (all, n) => `Node ${node_name(n)} is gone`);
++				/* a message may have the login or the name of the user */
++				line = replace(line, /(The server says: ).+$/, (all, m) => m + '<hidden>');
+ 			}
+ 			for (let p in paths)
+ 				if (index(line, p) >= 0)
+diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
+index a60db51..9eeff2c 100755
+--- a/root/etc/homeproxy/scripts/update_subscriptions.uc
++++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
+@@ -35,6 +35,7 @@ const allow_insecure = uci.get(uciconfig, ucisubscription, 'allow_insecure') ||
+       packet_encoding = uci.get(uciconfig, ucisubscription, 'packet_encoding') || 'xudp',
+       subscription_urls = uci.get(uciconfig, ucisubscription, 'subscription_url') || [],
+       user_agent = uci.get(uciconfig, ucisubscription, 'user_agent'),
++      hwid = replace(trim(uci.get(uciconfig, ucisubscription, 'hwid') || ''), /[^ -~]|\n|\r/g, ''),
+       via_proxy = uci.get(uciconfig, ucisubscription, 'update_via_proxy') || '0';
+ 
+ const routing_mode = uci.get(uciconfig, ucimain, 'routing_mode') || 'bypass_mainalnd_china';
+@@ -89,7 +90,8 @@ function unsupported_transport(t) {
+ system(`mkdir -p ${RUN_DIR}`);
+ function log(...args) {
+ 	const logfile = open(`${RUN_DIR}/homeproxy.log`, 'a');
+-	logfile.write(`${getTime()} [SUBSCRIBE] ${join(' ', args)}\n`);
++	/* a name of a node may have line breaks */
++	logfile.write(`${getTime()} [SUBSCRIBE] ${replace(join(' ', args), /[\r\n]+/g, ' ')}\n`);
+ 	logfile.close();
+ }
+ 
+@@ -692,7 +694,36 @@ function parse_uri(uri) {
+ 	return config;
+ }
+ 
++/* Panels put messages for the user among the nodes: "device limit reached",
++ * "expired", the traffic left. They look like a node, with an address that
++ * is no server: 3x-ui has socks://127.0.0.1:1080 and socks://192.0.2.1:1,
++ * others 0.0.0.0. */
++function is_message(config) {
++	return !!match(config.address, /^(0\.0\.0\.0|127\.[0-9.]+|192\.0\.2\.[0-9]+|::1?)$/);
++}
++
++/* The server of a node and who we are for it. Panels write the traffic and
++ * the days left into names, so the same node comes with another name. */
++function node_identity(node) {
++	return sprintf('%J', map([ 'type', 'address', 'port', 'uuid', 'username', 'password', 'hysteria_auth_payload',
++		'wireguard_private_key', 'transport', 'grpc_servicename', 'http_path', 'ws_path' ], (k) => `${node[k] ?? ''}`));
++}
++
++/* What tells nodes with the same address and login apart: several names of
++ * one server or of a CDN */
++function node_front(node) {
++	return sprintf('%J', map([ 'tls_sni', 'ws_host', 'httpupgrade_host', 'xhttp_host', 'http_host', 'tls_reality_public_key',
++		'tls_reality_short_id' ], (k) => (type(node[k]) === 'array') ? join(',', node[k]) : `${node[k] ?? ''}`));
++}
++
+ function main() {
++	/* without the answer of rpcd (it restarts) nodes that need QUIC or uTLS
++	 * would be skipped, and with them removed */
++	if (isEmpty(sing_features)) {
++		log('Failed to update subscriptions: rpcd does not answer what sing-box can do.');
++		return false;
++	}
++
+ 	system([ 'cp', '-p', config_file, config_backup ]);
+ 
+ 	if (via_proxy !== '1') {
+@@ -703,9 +734,12 @@ function main() {
+ 	for (let url in subscription_urls) {
+ 		url = replace(url, /#.*$/, '');
+ 		const groupHash = md5(url);
++		/* the same address twice, with another #title */
++		if (node_cache[groupHash])
++			continue;
+ 		node_cache[groupHash] = {};
+ 
+-		const res = wGET(url, user_agent);
++		const res = wGET(url, user_agent, hwid ? [ `X-HWID: ${hwid}` ] : null);
+ 		if (isEmpty(res)) {
+ 			log(sprintf('Failed to fetch resources from %s.', url));
+ 			continue;
+@@ -733,6 +767,10 @@ function main() {
+ 				config = parse_uri(node);
+ 			if (isEmpty(config))
+ 				continue;
++			if (is_message(config)) {
++				log(sprintf('The server says: %s', config.label));
++				continue;
++			}
+ 
+ 			const label = config.label;
+ 			config.label = null;
+@@ -777,6 +815,45 @@ function main() {
+ 		return false;
+ 	}
+ 
++	/* Which node of the subscription a section is now. The server and the
++	 * login decide: with the name it had, with the name of the section, with
++	 * any other name (it was renamed) if the SNI and the host are the same or
++	 * no other node has this server. Only then the name alone: its server has
++	 * changed. A renamed node keeps its section, and with it the routing
++	 * nodes and groups that use it; a name it had may be of another node of
++	 * the same or of another subscription by now. */
++	const by_server = {}, by_name = {}, sections = [], node_of = {};
++	const add_to = (map, key, item) => {
++		map[key] ??= [];
++		push(map[key], item);
++	};
++	for (let nodes in node_result)
++		for (let node in nodes) {
++			const item = { node: node, name: md5(node.label), front: node_front(node) };
++			add_to(by_server, node.grouphash + node_identity(node), item);
++			add_to(by_name, node.grouphash + item.name, item);
++		}
++	uci.foreach(uciconfig, ucinode, (cfg) => {
++		if (cfg.grouphash && length(node_cache[cfg.grouphash]))
++			push(sections, { name: cfg['.name'], label: cfg.label, group: cfg.grouphash,
++				server: cfg.grouphash + node_identity(cfg), front: node_front(cfg) });
++	});
++	for (let way in [
++		(s) => filter(by_server[s.server] || [], (n) => n.node.label === s.label),
++		(s) => filter(by_server[s.server] || [], (n) => n.name === s.name),
++		(s) => filter(by_server[s.server] || [], (n) => n.front === s.front),
++		(s) => (length(by_server[s.server]) === 1) ? by_server[s.server] : [],
++		(s) => by_name[s.group + md5(s.label || '')] || [],
++		(s) => by_name[s.group + s.name] || []
++	])
++		for (let s in sections) {
++			const item = node_of[s.name] ? null : filter(way(s), (n) => !n.taken)[0];
++			if (item) {
++				item.taken = true;
++				node_of[s.name] = item.node;
++			}
++		}
++
+ 	let added = 0, removed = 0;
+ 	uci.foreach(uciconfig, ucinode, (cfg) => {
+ 		/* Nodes created by the user */
+@@ -787,7 +864,7 @@ function main() {
+ 		if (length(node_cache[cfg.grouphash]) === 0)
+ 			return null;
+ 
+-		if (!node_cache[cfg.grouphash] || !node_cache[cfg.grouphash][cfg['.name']]) {
++		if (!node_of[cfg['.name']]) {
+ 			uci.delete(uciconfig, cfg['.name']);
+ 			removed++;
+ 
+@@ -797,7 +874,10 @@ function main() {
+ 			 * have. What the link has no value for may be of the user and
+ 			 * stays, but not when the node is of another kind now. An empty
+ 			 * value ('') is of the link: it says this is off now. */
+-			const node = node_cache[cfg.grouphash][cfg['.name']],
++			if (cfg.label && cfg.label !== node_of[cfg['.name']].label)
++				log(sprintf('Renaming node: %s, now %s.', cfg.label, node_of[cfg['.name']].label));
++
++			const node = node_of[cfg['.name']],
+ 			      text = (v) => sprintf('%J', (type(v) === 'array') ? map(v, (x) => `${x}`) : `${v}`),
+ 			      other = length(filter([ 'type', 'transport', 'tls', 'tls_reality' ], (v) => (cfg[v] || '0') !== (node[v] || '0')));
+ 			map(keys(cfg), (v) => {
+@@ -817,7 +897,11 @@ function main() {
+ 			if (node.isExisting)
+ 				return null;
+ 
+-			const nameHash = md5(node.label);
++			/* the section of this name may be of a node that was renamed, of
++			 * another subscription or of the user */
++			let nameHash = md5(node.label);
++			for (let i = 2; uci.get(uciconfig, nameHash); i++)
++				nameHash = md5(sprintf('%s (%d) %s', node.label, i, node.grouphash));
+ 			uci.set(uciconfig, nameHash, 'node');
+ 			map(keys(node), (v) => (node[v] === '') || uci.set(uciconfig, nameHash, v, node[v]));
+ 
+-- 
+2.43.0
+

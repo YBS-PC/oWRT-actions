@@ -41,30 +41,47 @@ core). The probe returns true on extended 2.7.2, false on 1.14.2 and
 REALITY node only when the core has it and follows the REALITY flag, no
 errors. The share link import and the subscription parser set it from
 support-x25519mlkem768=true and only for REALITY.
+
+3x-ui says support-x25519mlkem768=true in its VLESS links only. So a VLESS
+link that says it speaks for the Trojan and VMess ones with REALITY of the
+same subscription (or import). Checked: Xray 24.12 and 25.3 refuse the key
+share, 25.12 to 26.9.7 take both, newer ones refuse a client without it.
 ---
- .../luci-static/resources/view/homeproxy/node.js   | 10 ++++++++++
+ .../luci-static/resources/view/homeproxy/node.js   | 16 ++++++++++++++-
  po/ru/homeproxy.po                                 | 15 ++++++++++++++
  root/etc/homeproxy/scripts/generate_client.uc      | 23 ++++++++++++++++++++--
  root/etc/homeproxy/scripts/singbox.uc              | 11 +++++++++++
- root/etc/homeproxy/scripts/update_subscriptions.uc |  2 ++
+ root/etc/homeproxy/scripts/update_subscriptions.uc | 10 ++++++++++
  root/usr/share/rpcd/ucode/luci.homeproxy           |  3 ++-
- 6 files changed, 61 insertions(+), 3 deletions(-)
+ 6 files changed, 74 insertions(+), 4 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index 19f1ea6..d045ed4 100644
+index fb4e88d..06b8efa 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
-@@ -438,6 +438,9 @@ function parseShareLink(uri, features) {
- 				tls_reality: (params.get('security') === 'reality') ? '1' : '0',
- 				tls_reality_public_key: params.get('pbk') ? decodeURIComponent(params.get('pbk')) : null,
- 				tls_reality_short_id: params.get('sid'),
-+				/* Xray-core 26.9.8+ servers: keep the X25519MLKEM768 key share */
-+				tls_reality_x25519mlkem768: (params.get('security') === 'reality' &&
-+					['true', '1'].includes(params.get('support-x25519mlkem768'))) ? '1' : null,
- 				tls_utls: features.with_utls ? params.get('fp') : null,
- 				vless_flow: ['tls', 'reality'].includes(params.get('security')) ? params.get('flow') : null
- 			};
-@@ -1488,6 +1491,13 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+@@ -210,7 +210,11 @@ function parseECH(config, ech) {
+ }
+ 
+ /* TLS and REALITY of a link: VLESS, Trojan and VMess (the same names in its
+- * JSON) carry them alike. get(name) is a parameter of the link. */
++ * JSON) carry them alike. get(name) is a parameter of the link. 3x-ui says in
++ * its VLESS links only that a REALITY server needs the X25519MLKEM768 key
++ * share (Xray-core 26.9.8+), and servers before Xray 25.12 refuse it. So a
++ * VLESS link speaks for the Trojan and VMess ones imported with it. */
++let linksWithMLKEM = false;
+ function parseTLS(config, get, security, features) {
+ 	const reality = (security === 'reality');
+ 
+@@ -220,6 +224,8 @@ function parseTLS(config, get, security, features) {
+ 	config.tls_reality = reality ? '1' : '0';
+ 	config.tls_reality_public_key = get('pbk') ? decodeURIComponent(get('pbk')) : null;
+ 	config.tls_reality_short_id = get('sid');
++	config.tls_reality_x25519mlkem768 = (reality && (['true', '1'].includes(get('support-x25519mlkem768')) ||
++		(linksWithMLKEM && config.type !== 'vless'))) ? '1' : null;
+ 	config.tls_utls = (config.tls === '1') ? utlsFingerprint(get('fp'), reality, features) : null;
+ 	if (config.tls === '1' && !reality) {
+ 		if (['allowInsecure', 'insecure'].some((k) => ['1', 'true'].includes(String(get(k)))))
+@@ -1619,6 +1625,13 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
  		o.password = true;
  		o.depends('tls_reality', '1');
  		o.modalonly = true;
@@ -78,8 +95,16 @@ index 19f1ea6..d045ed4 100644
  	}
  	/* TLS config end */
  
+@@ -1729,6 +1742,7 @@ return view.extend({
+ 								let allow_insecure = uci.get(data[0], 'subscription', 'allow_insecure');
+ 								let packet_encoding = uci.get(data[0], 'subscription', 'packet_encoding');
+ 								let imported_node = 0;
++								linksWithMLKEM = input_links.some((l) => /[?&]support-x25519mlkem768=(true|1)/.test(l));
+ 								input_links.forEach((l) => {
+ 									let config = parseShareLink(l, features);
+ 									if (config) {
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 4f450e0..00b013d 100644
+index e3071e4..1a8c48c 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3682,6 +3682,21 @@ msgstr "без изменений"
@@ -105,7 +130,7 @@ index 4f450e0..00b013d 100644
  msgid "Local DNS records"
  msgstr "Локальные DNS-записи"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 2ac6fd3..9785e1b 100755
+index 580e94b..b68cdd2 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
@@ -117,7 +142,7 @@ index 2ac6fd3..9785e1b 100755
  
  const ubus = connect();
  
-@@ -571,6 +571,24 @@ function xhttp_transport(node) {
+@@ -596,6 +596,24 @@ function xhttp_transport(node) {
  }
  /* xhttp transport end */
  
@@ -142,7 +167,7 @@ index 2ac6fd3..9785e1b 100755
  function generate_outbound(node) {
  	if (type(node) !== 'object' || isEmpty(node))
  		return null;
-@@ -670,7 +688,8 @@ function generate_outbound(node) {
+@@ -699,7 +717,8 @@ function generate_outbound(node) {
  			reality: (node.tls_reality === '1') ? {
  				enabled: true,
  				public_key: node.tls_reality_public_key,
@@ -172,18 +197,40 @@ index 749b96d..a9fcd89 100644
 +		'"public_key":"tqhSkeDR6jsqC-BYCnZWBrdL33g705ba8tV5-ZboWTM","support_x25519mlkem768":true}}}]}');
 +};
 diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
-index 96c13d1..01cb5f3 100755
+index 098d1db..902b2e6 100755
 --- a/root/etc/homeproxy/scripts/update_subscriptions.uc
 +++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
-@@ -450,6 +450,8 @@ function parse_uri(uri) {
- 				tls_reality: (params.security === 'reality') ? '1' : '0',
- 				tls_reality_public_key: params.pbk ? urldecode(params.pbk) : null,
- 				tls_reality_short_id: params.sid,
-+				/* Xray-core 26.9.8+ servers: keep the X25519MLKEM768 key share */
-+				tls_reality_x25519mlkem768: (params.security === 'reality' && params['support-x25519mlkem768'] in ['true', '1']) ? '1' : null,
- 				tls_utls: sing_features.with_utls ? params.fp : null,
- 				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
- 			};
+@@ -194,6 +194,12 @@ function parse_ech(config, ech) {
+ 		log(sprintf('Ignoring the invalid ECH config of node: %s.', config.label || config.address));
+ }
+ 
++/* 3x-ui says in its VLESS links only that a REALITY server needs the
++ * X25519MLKEM768 key share (Xray-core 26.9.8+), and servers before Xray 25.12
++ * refuse it. So a VLESS link speaks for the Trojan and VMess ones of the same
++ * subscription. */
++let links_with_mlkem = false;
++
+ /* TLS and REALITY of a link: VLESS, Trojan and VMess (the same names in its
+  * JSON) carry them alike. A pinned certificate (pcs) or another name to check
+  * it for (vcn) is not in sing-box: it checks the certificate as usual. */
+@@ -206,6 +212,8 @@ function parse_tls(config, params, security) {
+ 	config.tls_reality = reality ? '1' : '0';
+ 	config.tls_reality_public_key = params.pbk ? urldecode(params.pbk) : null;
+ 	config.tls_reality_short_id = params.sid;
++	config.tls_reality_x25519mlkem768 = (reality && (params['support-x25519mlkem768'] in ['true', '1'] ||
++		(links_with_mlkem && config.type !== 'vless'))) ? '1' : null;
+ 	config.tls_utls = (config.tls === '1') ? utls_fingerprint(params.fp, reality) : null;
+ 	if (config.tls !== '1' || reality)
+ 		return;
+@@ -819,6 +827,8 @@ function main() {
+ 			nodes = nodes ? split(trim(replace(nodes, / /g, '_')), '\n') : [];
+ 		}
+ 
++		links_with_mlkem = length(filter(nodes, (n) => type(n) === 'string' && match(n, /[?&]support-x25519mlkem768=(true|1)/))) > 0;
++
+ 		let count = 0;
+ 		for (let node in nodes) {
+ 			let config;
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
 index 8ecd504..cddd7b0 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy

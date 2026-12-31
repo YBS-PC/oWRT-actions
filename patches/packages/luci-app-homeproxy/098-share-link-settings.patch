@@ -1,0 +1,700 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 09:00:00 +0000
+Subject: [PATCH] fix(import): settings of share links that were lost
+
+Share links and subscriptions carry more than was read, and the nodes did
+not connect: of the links a 3x-ui panel makes for its inbounds, 17 of 34
+worked.
+
+- TLS and REALITY are read alike for VLESS, Trojan and VMess: REALITY of
+  Trojan and VMess, ALPN and the uTLS fingerprint of Trojan, ECH,
+  allowInsecure, Trojan without TLS (security=none).
+- uTLS fingerprints of Xray that sing-box does not know (hellochrome_120,
+  randomizednoalpn, unsafe) made it refuse the node, as did REALITY without
+  a fingerprint: the closest known one is taken.
+- ECH: the list in base64 becomes the PEM sing-box reads, an address of a
+  DNS server means a query of sing-box itself, with "ECH query name"
+  (tls_ech_query_server_name) when the link has a name for it. A file set in
+  the node goes before the list of the link.
+- Hysteria2: ALPN, port hopping (mport), the gecko obfuscation with its
+  packet sizes (new fields), insecure=0 is not insecure any more. TUIC: 0-RTT
+  and allow_insecure.
+- Trojan over HTTPUpgrade; VLESS over TCP with the HTTP header.
+- wireguard:// links, with the checks of the .conf import.
+- A node whose server needs a finalmask of Xray is skipped with a log line,
+  as is a link of an unknown type. A certificate pin (pcs, pinSHA256, vcn) is
+  reported: sing-box cannot check it.
+- What a link switches off (the flow, obfs, port hopping, ECH) is removed
+  from the node of the subscription, it used to stay.
+- "+" in a link is a space, as the panels and the browser write it.
+- The validation of a port range compares numbers, "9000:10000" was refused.
+
+Checked with a 3x-ui 3.13.5 panel (Xray 26.12.22) in both ways, the
+subscription and the import of LuCI: the same nodes. With 099 and x01 to x03
+all of them pass the traffic but those with mKCP or a finalmask.
+---
+ htdocs/luci-static/resources/homeproxy.js          |   2 +-
+ .../luci-static/resources/view/homeproxy/node.js   | 159 ++++++++++++++--
+ po/ru/homeproxy.po                                 |  18 ++
+ root/etc/homeproxy/scripts/generate_client.uc      |  10 +-
+ root/etc/homeproxy/scripts/homeproxy.uc            |   4 +-
+ root/etc/homeproxy/scripts/update_subscriptions.uc | 202 ++++++++++++++++++---
+ 6 files changed, 347 insertions(+), 48 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/homeproxy.js b/htdocs/luci-static/resources/homeproxy.js
+index cc26fb4..21e40aa 100644
+--- a/htdocs/luci-static/resources/homeproxy.js
++++ b/htdocs/luci-static/resources/homeproxy.js
+@@ -587,7 +587,7 @@ return baseclass.extend({
+ 				else if (!value[2])
+ 					value[2] = 65535;
+ 
+-				if (value[1] < value[2] && value[2] <= 65535)
++				if (+value[1] <= +value[2] && value[2] <= 65535)
+ 					return true;
+ 			}
+ 
+diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
+index 4158cd4..9718b3d 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/node.js
++++ b/htdocs/luci-static/resources/view/homeproxy/node.js
+@@ -139,6 +139,80 @@ function unsupportedTransport(type) {
+ 	return !!type && !supported_transports.includes(type);
+ }
+ 
++/* uTLS fingerprints sing-box knows; with any other name it refuses the whole
++ * configuration. Xray has more of them: "hellochrome_120" is a version of
++ * chrome, "unsafe" is TLS without uTLS. REALITY of sing-box needs uTLS, and a
++ * link without a fingerprint means chrome. */
++const utls_names = ['360', 'android', 'chrome', 'chrome_padding_psk_shuffle', 'chrome_pq', 'chrome_pq_psk',
++	'chrome_psk', 'chrome_psk_shuffle', 'edge', 'firefox', 'ios', 'qq', 'random', 'randomized', 'safari'];
++function utlsFingerprint(fp, reality, features) {
++	if (!features.with_utls)
++		return null;
++
++	fp = (fp || '').toLowerCase();
++	if (utls_names.includes(fp))
++		return fp;
++	const m = fp.match(/^hello(360|android|chrome|edge|firefox|ios|qq|safari|randomized)/);
++	if (m)
++		return m[1];
++	if (fp === 'randomizednoalpn')
++		return 'randomized';
++
++	return (reality || (fp && fp !== 'unsafe')) ? 'chrome' : null;
++}
++
++/* "ech" of a link is an ECHConfigList in base64 or, as Xray writes it, where
++ * to ask DNS for one: "https://192.0.2.1/dns-query", "example.com+udp://...".
++ * sing-box takes the list as PEM and asks its own DNS servers. */
++function parseECH(config, ech) {
++	if (!ech)
++		return;
++
++	if (ech.includes('://')) {
++		config.tls_ech = '1';
++		config.tls_ech_query_server_name = ech.match(/^([A-Za-z0-9.-]+)\+/)?.[1] || null;
++	} else if (/^[A-Za-z0-9+\/_\s-]+=*$/.test(ech)) {
++		ech = ech.replace(/ /g, '+').replace(/[\s=]+/g, '').replace(/-/g, '+').replace(/_/g, '/');
++		config.tls_ech = '1';
++		config.tls_ech_config = ['-----BEGIN ECH CONFIGS-----',
++			ech.padEnd(Math.ceil(ech.length / 4) * 4, '='), '-----END ECH CONFIGS-----'];
++	}
++}
++
++/* TLS and REALITY of a link: VLESS, Trojan and VMess (the same names in its
++ * JSON) carry them alike. get(name) is a parameter of the link. */
++function parseTLS(config, get, security, features) {
++	const reality = (security === 'reality');
++
++	config.tls = ['tls', 'xtls', 'reality'].includes(security) ? '1' : '0';
++	config.tls_sni = get('sni');
++	config.tls_alpn = get('alpn') ? decodeURIComponent(get('alpn')).split(',') : null;
++	config.tls_reality = reality ? '1' : '0';
++	config.tls_reality_public_key = get('pbk') ? decodeURIComponent(get('pbk')) : null;
++	config.tls_reality_short_id = get('sid');
++	config.tls_utls = (config.tls === '1') ? utlsFingerprint(get('fp'), reality, features) : null;
++	if (config.tls === '1' && !reality) {
++		if (['allowInsecure', 'insecure'].some((k) => ['1', 'true'].includes(String(get(k)))))
++			config.tls_insecure = '1';
++		parseECH(config, get('ech'));
++	}
++}
++
++/* Finalmask of Xray changes the packets on both ends, sing-box has none of its
++ * masks. Those only the sender uses (fragment, noise) can be left out. */
++function unsupportedMask(fm, type) {
++	try {
++		if (typeof fm === 'string')
++			fm = JSON.parse(fm);
++	} catch(e) {
++		return false;
++	}
++
++	/* the obfuscation and the ports of Hysteria2 have parameters of their own */
++	const known = ['fragment', 'noise', ...((type === 'hysteria2') ? ['salamander', 'udphop'] : [])];
++	return [fm?.tcp, fm?.udp].some((list) => Array.isArray(list) && list.some((m) => m?.type && !known.includes(m.type)));
++}
++
+ function parseShareLink(uri, features) {
+ 	let config, url, params;
+ 
+@@ -225,12 +299,19 @@ function parseShareLink(uri, features) {
+ 				password: url.username ? (
+ 					decodeURIComponent(url.username + (url.password ? (':' + url.password) : ''))
+ 				) : null,
++				/* "443,5000-6000" of a link is "443:443" and "5000:6000" here */
++				hysteria_hopping_port: params.get('mport') ? params.get('mport').split(',').filter((v) => /^\d+(-\d+)?$/.test(v))
++					.map((v) => (v.includes('-') ? v : v + '-' + v).replace('-', ':')) : null,
+ 				hysteria_obfs_type: params.get('obfs'),
+ 				hysteria_obfs_password: params.get('obfs-password'),
++				hysteria_obfs_min_packet_size: params.get('minPacketSize'),
++				hysteria_obfs_max_packet_size: params.get('maxPacketSize'),
+ 				tls: '1',
+ 				tls_sni: params.get('sni'),
+-				tls_insecure: params.get('insecure') ? '1' : '0'
++				tls_alpn: params.get('alpn') ? decodeURIComponent(params.get('alpn')).split(',') : null,
++				tls_insecure: ['1', 'true'].includes(params.get('insecure')) ? '1' : '0'
+ 			};
++			parseECH(config, params.get('ech'));
+ 
+ 			break;
+ 		case 'socks':
+@@ -333,14 +414,18 @@ function parseShareLink(uri, features) {
+ 				address: url.hostname,
+ 				port: url.port || '80',
+ 				password: decodeURIComponent(url.username),
+-				transport: transportType(params.get('type')),
+-				tls: '1',
+-				tls_sni: params.get('sni')
++				transport: transportType(params.get('type'))
+ 			};
++			/* a link without "security" is TLS, as Trojan was made */
++			parseTLS(config, (k) => params.get(k), params.get('security') || 'tls', features);
+ 			switch (params.get('type')) {
+ 			case 'grpc':
+ 				config.grpc_servicename = params.get('serviceName');
+ 				break;
++			case 'httpupgrade':
++				config.httpupgrade_host = params.get('host') ? decodeURIComponent(params.get('host')) : null;
++				config.http_path = params.get('path') ? decodeURIComponent(params.get('path')) : null;
++				break;
+ 			case 'ws':
+ 				config.ws_host = params.get('host') ? decodeURIComponent(params.get('host')) : null;
+ 				config.ws_path = params.get('path') ? decodeURIComponent(params.get('path')) : null;
+@@ -371,11 +456,35 @@ function parseShareLink(uri, features) {
+ 				password: url.password ? decodeURIComponent(url.password) : null,
+ 				tuic_congestion_control: params.get('congestion_control'),
+ 				tuic_udp_relay_mode: params.get('udp_relay_mode'),
++				tuic_enable_zero_rtt: ['1', 'true'].includes(params.get('zero_rtt_handshake')) ? '1' : null,
+ 				tls: '1',
++				tls_insecure: ['allow_insecure', 'insecure'].some((k) => ['1', 'true'].includes(params.get(k))) ? '1' : '0',
+ 				tls_sni: params.get('sni'),
+ 				tls_alpn: params.get('alpn') ? decodeURIComponent(params.get('alpn')).split(',') : null
+ 			};
+ 
++			break;
++		case 'wg':
++		case 'wireguard':
++			/* wireguard://<private key>@<server>:<port>?publickey=...&address=...:
++			 * read as a configuration file, with its checks */
++			url = new URL('http://' + uri[1]);
++			params = url.searchParams;
++
++			/* a "+" of a key that was not escaped is a space by now */
++			const line = (name, value) => value ? [ name + '=' + value ] : [];
++			const conf = parseWireGuardConf([ '[Interface]', ...line('PrivateKey', decodeURIComponent(url.username)),
++				...line('Address', params.get('address')), ...line('MTU', params.get('mtu')), '[Peer]',
++				...line('PublicKey', params.get('publickey')?.replace(/ /g, '+')),
++				...line('PresharedKey', params.get('presharedkey')?.replace(/ /g, '+')),
++				...line('Reserved', params.get('reserved')), ...line('PersistentKeepalive', params.get('keepalive')),
++				...line('Endpoint', url.host) ].join('\n'), features)[0];
++			config = conf?.config;
++			if (!config)
++				return null;
++			if (url.hash)
++				config.label = decodeURIComponent(url.hash.slice(1));
++
+ 			break;
+ 		case 'vless':
+ 			/* https://github.com/XTLS/Xray-core/discussions/716 */
+@@ -398,15 +507,9 @@ function parseShareLink(uri, features) {
+ 				port: url.port || '80',
+ 				uuid: url.username,
+ 				transport: transportType(params.get('type')),
+-				tls: ['tls', 'xtls', 'reality'].includes(params.get('security')) ? '1' : '0',
+-				tls_sni: params.get('sni'),
+-				tls_alpn: params.get('alpn') ? decodeURIComponent(params.get('alpn')).split(',') : null,
+-				tls_reality: (params.get('security') === 'reality') ? '1' : '0',
+-				tls_reality_public_key: params.get('pbk') ? decodeURIComponent(params.get('pbk')) : null,
+-				tls_reality_short_id: params.get('sid'),
+-				tls_utls: features.with_utls ? params.get('fp') : null,
+ 				vless_flow: ['tls', 'reality'].includes(params.get('security')) ? params.get('flow') : null
+ 			};
++			parseTLS(config, (k) => params.get(k), params.get('security'), features);
+ 			switch (params.get('type')) {
+ 			case 'grpc':
+ 				config.grpc_servicename = params.get('serviceName');
+@@ -415,6 +518,9 @@ function parseShareLink(uri, features) {
+ 			case 'tcp':
+ 			case 'raw':
+ 				if (config.transport === 'http' || params.get('headerType') === 'http') {
++					/* the HTTP header of Xray is this transport without TLS */
++					if (config.tls !== '1')
++						config.transport = 'http';
+ 					config.http_host = params.get('host') ? decodeURIComponent(params.get('host')).split(',') : null;
+ 					config.http_path = params.get('path') ? decodeURIComponent(params.get('path')) : null;
+ 				}
+@@ -463,12 +569,10 @@ function parseShareLink(uri, features) {
+ 				uuid: uri.id,
+ 				vmess_alterid: uri.aid,
+ 				vmess_encrypt: uri.scy || 'auto',
+-				transport: transportType(uri.net),
+-				tls: uri.tls === 'tls' ? '1' : '0',
+-				tls_sni: uri.sni || uri.host,
+-				tls_alpn: uri.alpn ? uri.alpn.split(',') : null,
+-				tls_utls: features.with_utls ? uri.fp : null
++				transport: transportType(uri.net)
+ 			};
++			parseTLS(config, (k) => uri[k], uri.tls, features);
++			config.tls_sni ||= uri.host;
+ 			switch (uri.net) {
+ 			case 'grpc':
+ 				config.grpc_servicename = uri.path;
+@@ -502,7 +606,7 @@ function parseShareLink(uri, features) {
+ 	}
+ 
+ 	if (config) {
+-		if (!config.address || !config.port)
++		if (!config.address || !config.port || unsupportedMask(params ? params.get('fm') : uri.fm, config.type))
+ 			return null;
+ 		else if (!config.label)
+ 			config.label = config.address + ':' + config.port;
+@@ -800,6 +904,7 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+ 	o = s.option(form.ListValue, 'hysteria_obfs_type', _('Obfuscate type'));
+ 	o.value('', _('Disable'));
+ 	o.value('salamander', _('Salamander'));
++	o.value('gecko', _('Gecko (sing-box 1.14 or newer)'));
+ 	o.depends('type', 'hysteria2');
+ 	o.modalonly = true;
+ 
+@@ -809,6 +914,18 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+ 	o.depends({'type': 'hysteria2', 'hysteria_obfs_type': /[\s\S]/});
+ 	o.modalonly = true;
+ 
++	o = s.option(form.Value, 'hysteria_obfs_min_packet_size', _('Min packet size'));
++	o.datatype = 'range(1, 2048)';
++	o.placeholder = '512';
++	o.depends({'type': 'hysteria2', 'hysteria_obfs_type': 'gecko'});
++	o.modalonly = true;
++
++	o = s.option(form.Value, 'hysteria_obfs_max_packet_size', _('Max packet size'));
++	o.datatype = 'range(1, 2048)';
++	o.placeholder = '1200';
++	o.depends({'type': 'hysteria2', 'hysteria_obfs_type': 'gecko'});
++	o.modalonly = true;
++
+ 	o = s.option(form.Value, 'hysteria_down_mbps', _('Max download speed'),
+ 		_('Max download speed in Mbps.'));
+ 	o.datatype = 'uinteger';
+@@ -1328,11 +1445,17 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+ 	o.modalonly = true;
+ 
+ 	o = s.option(form.Value, 'tls_ech_config_path', _('ECH config path'),
+-		_('The path to the ECH config, in PEM format. If empty, load from DNS will be attempted.'));
++		_('The path to the ECH config, in PEM format. If empty, the config of the share link is used, without one load from DNS will be attempted.'));
+ 	o.value('/etc/homeproxy/certs/client_ech_conf.pem');
+ 	o.depends('tls_ech', '1');
+ 	o.modalonly = true;
+ 
++	o = s.option(form.Value, 'tls_ech_query_server_name', _('ECH query name'),
++		_('Load the ECH config from DNS for this name instead of the TLS SNI.'));
++	o.datatype = 'hostname';
++	o.depends('tls_ech', '1');
++	o.modalonly = true;
++
+ 	o = s.option(form.Button, '_upload_ech_config', _('Upload ECH config'),
+ 		_('<strong>Save your configuration before uploading files!</strong>'));
+ 	o.inputstyle = 'action';
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 4f450e0..66d4a90 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -5870,3 +5870,21 @@ msgstr "Не удалось сбросить счётчики."
+ 
+ msgid "Reset the traffic of all"
+ msgstr "Сбросить трафик всех"
++
++msgid "Gecko (sing-box 1.14 or newer)"
++msgstr "Gecko (sing-box 1.14 и новее)"
++
++msgid "Min packet size"
++msgstr "Наименьший размер пакета"
++
++msgid "Max packet size"
++msgstr "Наибольший размер пакета"
++
++msgid "The path to the ECH config, in PEM format. If empty, the config of the share link is used, without one load from DNS will be attempted."
++msgstr "Путь к конфигурации ECH в формате PEM. Если пусто, берётся конфигурация из ссылки, а без неё — запрос к DNS."
++
++msgid "ECH query name"
++msgstr "Имя для запроса ECH"
++
++msgid "Load the ECH config from DNS for this name instead of the TLS SNI."
++msgstr "Запрашивать конфигурацию ECH у DNS для этого имени, а не для TLS SNI."
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 1bff419..ba85604 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -352,7 +352,9 @@ function generate_outbound(node) {
+ 		down_mbps: strToInt(node.hysteria_down_mbps),
+ 		obfs: node.hysteria_obfs_type ? {
+ 			type: node.hysteria_obfs_type,
+-			password: node.hysteria_obfs_password
++			password: node.hysteria_obfs_password,
++			min_packet_size: (node.hysteria_obfs_type === 'gecko') ? strToInt(node.hysteria_obfs_min_packet_size) : null,
++			max_packet_size: (node.hysteria_obfs_type === 'gecko') ? strToInt(node.hysteria_obfs_max_packet_size) : null
+ 		} : node.hysteria_obfs_password,
+ 		auth: (node.hysteria_auth_type === 'base64') ? node.hysteria_auth_payload : null,
+ 		auth_str: (node.hysteria_auth_type === 'string') ? node.hysteria_auth_payload : null,
+@@ -410,8 +412,10 @@ function generate_outbound(node) {
+ 			certificate_path: node.tls_cert_path,
+ 			ech: (node.tls_ech === '1') ? {
+ 				enabled: true,
+-				config: node.tls_ech_config,
+-				config_path: node.tls_ech_config_path
++				/* the list of a share link; a file of the user goes first */
++				config: isEmpty(node.tls_ech_config_path) ? node.tls_ech_config : null,
++				config_path: node.tls_ech_config_path,
++				query_server_name: node.tls_ech_query_server_name
+ 			} : null,
+ 			utls: !isEmpty(node.tls_utls) ? {
+ 				enabled: true,
+diff --git a/root/etc/homeproxy/scripts/homeproxy.uc b/root/etc/homeproxy/scripts/homeproxy.uc
+index 9551994..a4fce07 100644
+--- a/root/etc/homeproxy/scripts/homeproxy.uc
++++ b/root/etc/homeproxy/scripts/homeproxy.uc
+@@ -186,7 +186,9 @@ export function parseURL(url) {
+ 
+ 	url = replace(url, /\?(.+)/, (_, val) => {
+ 		objurl.search = val;
+-		objurl.searchParams = urldecode_params(val);
++		/* a "+" is a space here (a plus is %2B), as URLSearchParams of the
++		 * browser and the panels have it; urldecode_params leaves it */
++		objurl.searchParams = urldecode_params(replace(val, /\+/g, '%20'));
+ 		return '';
+ 	});
+ 
+diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
+index c6ca771..a60db51 100755
+--- a/root/etc/homeproxy/scripts/update_subscriptions.uc
++++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
+@@ -140,6 +140,99 @@ function apply_update(force) {
+ 	return true;
+ }
+ 
++/* uTLS fingerprints sing-box knows; with any other name it refuses the whole
++ * configuration. Xray has more of them: "hellochrome_120" is a version of
++ * chrome, "unsafe" is TLS without uTLS. REALITY of sing-box needs uTLS, and a
++ * link without a fingerprint means chrome. */
++const utls_names = [ '360', 'android', 'chrome', 'chrome_padding_psk_shuffle', 'chrome_pq', 'chrome_pq_psk',
++	'chrome_psk', 'chrome_psk_shuffle', 'edge', 'firefox', 'ios', 'qq', 'random', 'randomized', 'safari' ];
++function utls_fingerprint(fp, reality) {
++	if (!sing_features.with_utls)
++		return null;
++
++	fp = lc(fp || '');
++	if (fp in utls_names)
++		return fp;
++	const m = match(fp, /^hello(360|android|chrome|edge|firefox|ios|qq|safari|randomized)/);
++	if (m)
++		return m[1];
++	if (fp === 'randomizednoalpn')
++		return 'randomized';
++
++	return (reality || (fp && fp !== 'unsafe')) ? 'chrome' : null;
++}
++
++/* "ech" of a link is an ECHConfigList in base64 or, as Xray writes it, where
++ * to ask DNS for one: "https://192.0.2.1/dns-query", "example.com+udp://...".
++ * sing-box takes the list as PEM and asks its own DNS servers. An empty value
++ * switches off what an earlier link had set. */
++function parse_ech(config, ech) {
++	config.tls_ech = '';
++	config.tls_ech_config = '';
++	config.tls_ech_query_server_name = '';
++	if (isEmpty(ech))
++		return;
++
++	if (match(ech, /:\/\//)) {
++		config.tls_ech = '1';
++		config.tls_ech_query_server_name = match(ech, /^([A-Za-z0-9.-]+)\+/)?.[1] || '';
++	} else if (decodeBase64Str(ech)) {
++		ech = replace(replace(replace(replace(ech, / /g, '+'), /[\t\r\n=]+/g, ''), /-/g, '+'), /_/g, '/');
++		config.tls_ech = '1';
++		config.tls_ech_config = [ '-----BEGIN ECH CONFIGS-----',
++			ech + substr('===', 0, (4 - length(ech) % 4) % 4), '-----END ECH CONFIGS-----' ];
++	} else
++		log(sprintf('Ignoring the invalid ECH config of node: %s.', config.label || config.address));
++}
++
++/* TLS and REALITY of a link: VLESS, Trojan and VMess (the same names in its
++ * JSON) carry them alike. A pinned certificate (pcs) or another name to check
++ * it for (vcn) is not in sing-box: it checks the certificate as usual. */
++function parse_tls(config, params, security) {
++	const reality = (security === 'reality');
++
++	config.tls = (security in ['tls', 'xtls', 'reality']) ? '1' : '0';
++	config.tls_sni = params.sni;
++	config.tls_alpn = params.alpn ? split(urldecode(params.alpn), ',') : null;
++	config.tls_reality = reality ? '1' : '0';
++	config.tls_reality_public_key = params.pbk ? urldecode(params.pbk) : null;
++	config.tls_reality_short_id = params.sid;
++	config.tls_utls = (config.tls === '1') ? utls_fingerprint(params.fp, reality) : null;
++	if (config.tls !== '1' || reality)
++		return;
++
++	/* the JSON of a VMess link may have true or 1 */
++	if (`${params.allowInsecure}` in ['1', 'true'] || `${params.insecure}` in ['1', 'true'])
++		config.tls_insecure = '1';
++	else if (params.pcs || params.vcn)
++		log(sprintf('sing-box cannot check a certificate by its fingerprint or for another name (pcs, vcn), it is checked as usual: a self-signed one needs the option Allow insecure or its file in the settings of the node: %s.',
++			config.label || config.address));
++	parse_ech(config, params.ech);
++}
++
++/* Finalmask of Xray changes the packets on both ends, sing-box has none of its
++ * masks. Those only the sender uses (fragment, noise) can be left out. */
++function unsupported_mask(fm, node_type) {
++	if (type(fm) === 'string')
++		try {
++			fm = json(fm);
++		} catch (e) {
++			return null;
++		}
++	if (type(fm) !== 'object')
++		return null;
++
++	/* the obfuscation and the ports of Hysteria2 have parameters of their own */
++	const known = (node_type === 'hysteria2') ? ['fragment', 'noise', 'salamander', 'udphop'] : ['fragment', 'noise'];
++	for (let list in [ fm.tcp, fm.udp ])
++		if (type(list) === 'array')
++			for (let mask in list)
++				if (type(mask) === 'object' && mask.type && !(mask.type in known))
++					return mask.type;
++
++	return null;
++}
++
+ function parse_uri(uri) {
+ 	let config, url, params;
+ 
+@@ -244,12 +337,22 @@ function parse_uri(uri) {
+ 				password: url.username ? (
+ 					urldecode(url.username + (url.password ? (':' + url.password) : ''))
+ 				) : null,
+-				hysteria_obfs_type: params.obfs,
+-				hysteria_obfs_password: params['obfs-password'],
++				/* "443,5000-6000" of a link is "443:443" and "5000:6000" here */
++				hysteria_hopping_port: params.mport ? map(filter(split(params.mport, ','), (v) => match(v, /^[0-9]+(-[0-9]+)?$/)),
++					(v) => replace((index(v, '-') < 0) ? `${v}-${v}` : v, '-', ':')) : '',
++				hysteria_obfs_type: params.obfs || '',
++				hysteria_obfs_password: params['obfs-password'] || '',
++				hysteria_obfs_min_packet_size: params.minPacketSize || '',
++				hysteria_obfs_max_packet_size: params.maxPacketSize || '',
+ 				tls: '1',
+-				tls_insecure: (params.insecure === '1') ? '1' : '0',
+-				tls_sni: params.sni
++				tls_insecure: (params.insecure in ['1', 'true']) ? '1' : '0',
++				tls_sni: params.sni,
++				tls_alpn: params.alpn ? split(urldecode(params.alpn), ',') : null
+ 			};
++			if (params.pinSHA256 && config.tls_insecure !== '1')
++				log(sprintf('sing-box cannot check a certificate by its fingerprint (pinSHA256), it is checked as usual: a self-signed one needs the option Allow insecure or its file in the settings of the node: %s.',
++					config.label || config.address));
++			parse_ech(config, params.ech);
+ 
+ 			break;
+ 		case 'socks':
+@@ -334,14 +437,18 @@ function parse_uri(uri) {
+ 				address: url.hostname,
+ 				port: url.port,
+ 				password: urldecode(url.username),
+-				transport: transport_type(params.type),
+-				tls: '1',
+-				tls_sni: params.sni
++				transport: transport_type(params.type)
+ 			};
++			/* a link without "security" is TLS, as Trojan was made */
++			parse_tls(config, params, params.security || 'tls');
+ 			switch(params.type) {
+ 			case 'grpc':
+ 				config.grpc_servicename = params.serviceName;
+ 				break;
++			case 'httpupgrade':
++				config.httpupgrade_host = params.host ? urldecode(params.host) : null;
++				config.http_path = params.path ? urldecode(params.path) : null;
++				break;
+ 			case 'ws':
+ 				config.ws_host = params.host ? urldecode(params.host) : null;
+ 				config.ws_path = params.path ? urldecode(params.path) : null;
+@@ -375,11 +482,51 @@ function parse_uri(uri) {
+ 				password: url.password ? urldecode(url.password) : null,
+ 				tuic_congestion_control: params.congestion_control,
+ 				tuic_udp_relay_mode: params.udp_relay_mode,
++				tuic_enable_zero_rtt: params.zero_rtt_handshake ? ((params.zero_rtt_handshake in ['1', 'true']) ? '1' : '0') : null,
+ 				tls: '1',
++				tls_insecure: ((params.allow_insecure ?? params.insecure) in ['1', 'true']) ? '1' : '0',
+ 				tls_sni: params.sni,
+ 				tls_alpn: params.alpn ? split(urldecode(params.alpn), ',') : null,
+ 			};
+ 
++			break;
++		case 'wg':
++		case 'wireguard':
++			/* wireguard://<private key>@<server>:<port>?publickey=...&address=... */
++			url = parseURL('http://' + uri[1]) || {};
++			params = url.searchParams || {};
++
++			if (!sing_features.with_wireguard || !sing_features.with_gvisor) {
++				log(sprintf('Skipping unsupported %s node: %s.', uri[0], urldecode(url.hash) || url.hostname));
++				return null;
++			}
++
++			/* a "+" of a key that was not escaped is a space by now */
++			const wg_keys = map([ urldecode(url.username || ''), params.publickey, params.presharedkey ],
++				(k) => k ? replace(k, / /g, '+') : null);
++			if (length(filter(wg_keys, (k, i) => (k || i < 2) && !match(k || '', /^[A-Za-z0-9+\/]{43}=$/))) || !params.address) {
++				log(sprintf('Skipping invalid %s node: %s.', uri[0], urldecode(url.hash) || url.hostname));
++				return null;
++			}
++
++			const wg_reserved = params.reserved ? split(params.reserved, ',') : [];
++			config = {
++				label: url.hash ? urldecode(url.hash) : null,
++				type: 'wireguard',
++				address: url.hostname,
++				port: url.port,
++				wireguard_local_address: map(split(params.address, ','), (a) => {
++					a = trim(a);
++					return match(a, /\//) ? a : a + (match(a, /:/) ? '/128' : '/32');
++				}),
++				wireguard_private_key: wg_keys[0],
++				wireguard_peer_public_key: wg_keys[1],
++				wireguard_pre_shared_key: wg_keys[2] || '',
++				wireguard_reserved: (length(wg_reserved) === 3) ? wg_reserved : null,
++				wireguard_mtu: params.mtu,
++				wireguard_persistent_keepalive_interval: params.keepalive
++			};
++
+ 			break;
+ 		case 'vless':
+ 			/* https://github.com/XTLS/Xray-core/discussions/716 */
+@@ -405,15 +552,9 @@ function parse_uri(uri) {
+ 				port: url.port,
+ 				uuid: url.username,
+ 				transport: transport_type(params.type),
+-				tls: (params.security in ['tls', 'xtls', 'reality']) ? '1' : '0',
+-				tls_sni: params.sni,
+-				tls_alpn: params.alpn ? split(urldecode(params.alpn), ',') : null,
+-				tls_reality: (params.security === 'reality') ? '1' : '0',
+-				tls_reality_public_key: params.pbk ? urldecode(params.pbk) : null,
+-				tls_reality_short_id: params.sid,
+-				tls_utls: sing_features.with_utls ? params.fp : null,
+-				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
++				vless_flow: ((params.security in ['tls', 'reality']) ? params.flow : null) || ''
+ 			};
++			parse_tls(config, params, params.security);
+ 			switch(params.type) {
+ 			case 'grpc':
+ 				config.grpc_servicename = params.serviceName;
+@@ -422,6 +563,9 @@ function parse_uri(uri) {
+ 			case 'tcp':
+ 			case 'raw':
+ 				if (params.type === 'http' || params.headerType === 'http') {
++					/* the HTTP header of Xray is this transport without TLS */
++					if (config.tls !== '1')
++						config.transport = 'http';
+ 					config.http_host = params.host ? split(urldecode(params.host), ',') : null;
+ 					config.http_path = params.path ? urldecode(params.path) : null;
+ 				}
+@@ -488,12 +632,10 @@ function parse_uri(uri) {
+ 				vmess_alterid: uri.aid,
+ 				vmess_encrypt: uri.scy || 'auto',
+ 				vmess_global_padding: '1',
+-				transport: transport_type(uri.net),
+-				tls: (uri.tls === 'tls') ? '1' : '0',
+-				tls_sni: uri.sni || uri.host,
+-				tls_alpn: uri.alpn ? split(uri.alpn, ',') : null,
+-				tls_utls: sing_features.with_utls ? uri.fp : null
++				transport: transport_type(uri.net)
+ 			};
++			parse_tls(config, uri, uri.tls);
++			config.tls_sni ||= uri.host;
+ 			switch (uri.net) {
+ 			case 'grpc':
+ 				config.grpc_servicename = uri.path;
+@@ -523,10 +665,19 @@ function parse_uri(uri) {
+ 			}
+ 
+ 			break;
++		default:
++			if (length(uri) > 1)
++				log(sprintf('Skipping a link of unsupported type: %s.', uri[0]));
+ 		}
+ 	}
+ 
+ 	if (!isEmpty(config)) {
++		const mask = unsupported_mask(params ? params.fm : uri.fm, config.type);
++		if (mask) {
++			log(sprintf('Its server needs the finalmask %s of Xray, skipping unsupported %s node: %s.', mask, config.type, config.label || config.address));
++			return null;
++		}
++
+ 		if (config.address)
+ 			config.address = replace(config.address, /\[|\]/g, '');
+ 
+@@ -571,7 +722,7 @@ function main() {
+ 			/* base64, or the links as they are; a line with a http(s) link
+ 			 * alone is rather a message of the server */
+ 			nodes = decodeBase64Str(res) ||
+-				(match(res, /^(anytls|hy2|hysteria2?|socks[45]?[ah]?|ss|trojan|tuic|vless|vmess):\/\//) ? res : null);
++				(match(res, /^(anytls|hy2|hysteria2?|socks[45]?[ah]?|ss|trojan|tuic|vless|vmess|wg|wireguard):\/\//) ? res : null);
+ 			nodes = nodes ? split(trim(replace(nodes, / /g, '_')), '\n') : [];
+ 		}
+ 
+@@ -644,17 +795,18 @@ function main() {
+ 		} else {
+ 			/* All settings of the link are taken, also those the node did not
+ 			 * have. What the link has no value for may be of the user and
+-			 * stays, but not when the node is of another kind now. */
++			 * stays, but not when the node is of another kind now. An empty
++			 * value ('') is of the link: it says this is off now. */
+ 			const node = node_cache[cfg.grouphash][cfg['.name']],
+ 			      text = (v) => sprintf('%J', (type(v) === 'array') ? map(v, (x) => `${x}`) : `${v}`),
+ 			      other = length(filter([ 'type', 'transport', 'tls', 'tls_reality' ], (v) => (cfg[v] || '0') !== (node[v] || '0')));
+ 			map(keys(cfg), (v) => {
+-				if (substr(v, 0, 1) !== '.' && (!(v in node) || (other && node[v] == null)))
++				if (substr(v, 0, 1) !== '.' && (!(v in node) || node[v] === '' || (other && node[v] == null)))
+ 					uci.delete(uciconfig, cfg['.name'], v);
+ 			});
+ 			/* setting a list again would move it to the end of the section */
+ 			map(keys(node), (v) => {
+-				if (node[v] != null && (cfg[v] == null || text(node[v]) !== text(cfg[v])))
++				if (node[v] != null && node[v] !== '' && (cfg[v] == null || text(node[v]) !== text(cfg[v])))
+ 					uci.set(uciconfig, cfg['.name'], v, node[v]);
+ 			});
+ 			node.isExisting = true;
+@@ -667,7 +819,7 @@ function main() {
+ 
+ 			const nameHash = md5(node.label);
+ 			uci.set(uciconfig, nameHash, 'node');
+-			map(keys(node), (v) => uci.set(uciconfig, nameHash, v, node[v]));
++			map(keys(node), (v) => (node[v] === '') || uci.set(uciconfig, nameHash, v, node[v]));
+ 
+ 			added++;
+ 			log(sprintf('Adding node: %s.', node.label));
+-- 
+2.43.0
+

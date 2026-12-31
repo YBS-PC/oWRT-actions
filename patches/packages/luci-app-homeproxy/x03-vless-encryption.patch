@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 09:00:00 +0000
+Subject: [PATCH] feat(client): the encryption of VLESS (sing-box-extended)
+Build-If: variant=homeproxy sb=extended
+Requires: x02-reality-x25519mlkem768 098-share-link-settings
+
+A VLESS server of Xray-core can have keys of its own ("xray vlessenc",
+X25519 or ML-KEM-768). The client gets its part as "encryption" in the share
+link; it was dropped, and such a server refuses clients without it.
+sing-box-extended supports it, the official sing-box does not.
+
+- New field "VLESS encryption" (vless_encryption) of a VLESS node, empty by
+  default; share links and subscriptions fill it, encryption=none clears it.
+- The flow of a link is read without TLS too when there is an encryption.
+- singbox.uc and rpcd: core_has_vless_encryption() / hp_has_vless_encryption
+  ask the core with "sing-box check". With a core without it the node is
+  blocked with a log line, as one with an unknown transport.
+- Russian translation of the new strings.
+
+Nodes without it are written as before.
+
+Checked with Xray 26.12.22 and 26.12.31, the outbound the generator writes
+on sing-box-extended 2.7.6: ML-KEM-768 and X25519, native, xorpub and random,
+0-RTT and 1-RTT, over XHTTP (every mode, HTTP/3 too), WebSocket and TCP, with
+REALITY, TLS and without, with and without the vision flow.
+---
+ htdocs/luci-static/resources/view/homeproxy/node.js | 20 +++++++++++++++++++-
+ po/ru/homeproxy.po                                  | 12 ++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc       |  6 +++++-
+ root/etc/homeproxy/scripts/singbox.uc               |  8 ++++++++
+ root/etc/homeproxy/scripts/update_subscriptions.uc  | 16 +++++++++++++++-
+ root/usr/share/rpcd/ucode/luci.homeproxy            |  3 ++-
+ 6 files changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
+index 06b8efa..c750e9d 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/node.js
++++ b/htdocs/luci-static/resources/view/homeproxy/node.js
+@@ -249,6 +249,10 @@ function unsupportedMask(fm, type) {
+ 	return [fm?.tcp, fm?.udp].some((list) => Array.isArray(list) && list.some((m) => m?.type && !known.includes(m.type)));
+ }
+ 
++/* The encryption of VLESS ("xray vlessenc"): sing-box refuses the whole
++ * configuration with any other value */
++const vless_encryption_format = /^mlkem768x25519plus\.(native|xorpub|random)\.[01]rtt(\.[A-Za-z0-9_-]+)+$/;
++
+ function parseShareLink(uri, features) {
+ 	let config, url, params;
+ 
+@@ -547,7 +551,10 @@ function parseShareLink(uri, features) {
+ 				port: url.port || '80',
+ 				uuid: url.username,
+ 				transport: transportType(params.get('type')),
+-				vless_flow: ['tls', 'reality'].includes(params.get('security')) ? params.get('flow') : null
++				/* the flow works in the encryption of VLESS too, without TLS */
++				vless_flow: (['tls', 'reality'].includes(params.get('security')) || !['none', '', null].includes(params.get('encryption'))) ?
++					params.get('flow') : null,
++				vless_encryption: vless_encryption_format.test(params.get('encryption')) ? params.get('encryption') : null
+ 			};
+ 			parseTLS(config, (k) => params.get(k), params.get('security'), features);
+ 			switch (params.get('type')) {
+@@ -1147,6 +1154,17 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+ 	o.depends('type', 'vless');
+ 	o.modalonly = true;
+ 
++	o = s.option(form.Value, 'vless_encryption', _('VLESS encryption'),
++		_('The <code>encryption</code> value of the share link, for a server with keys of <code>xray vlessenc</code> (X25519 or ML-KEM-768). Empty: none. The server refuses clients without its key.') +
++		(features.hp_has_vless_encryption ? '' : '<br/>' + _('Not supported by this sing-box, sing-box-extended is needed.')));
++	o.placeholder = 'mlkem768x25519plus.native.0rtt.…';
++	o.depends('type', 'vless');
++	o.validate = function(section_id, value) {
++		return (!value || value === 'none' || vless_encryption_format.test(value)) ||
++			_('Expecting: %s').format(_('mlkem768x25519plus.<mode>.<0rtt or 1rtt>.<key>'));
++	}
++	o.modalonly = true;
++
+ 	o = s.option(form.Value, 'vmess_alterid', _('Alter ID'),
+ 		_('Legacy protocol support (VMess MD5 Authentication) is provided for compatibility purposes only, use of alterId > 1 is not recommended.'));
+ 	o.datatype = 'uinteger';
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 1a8c48c..e6c8f1f 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -5912,3 +5912,15 @@ msgstr "Отправляется серверу подписки в заголо
+ 
+ msgid "6 to 128 Latin letters, digits and signs without spaces"
+ msgstr "от 6 до 128 латинских букв, цифр и знаков без пробелов"
++
++msgid "VLESS encryption"
++msgstr "Шифрование VLESS"
++
++msgid "The <code>encryption</code> value of the share link, for a server with keys of <code>xray vlessenc</code> (X25519 or ML-KEM-768). Empty: none. The server refuses clients without its key."
++msgstr "Значение <code>encryption</code> из ссылки, если на сервере включены ключи <code>xray vlessenc</code> (X25519 или ML-KEM-768). Пусто — без шифрования. Клиента без ключа такой сервер не примет."
++
++msgid "Not supported by this sing-box, sing-box-extended is needed."
++msgstr "Этот sing-box его не поддерживает, нужен sing-box-extended."
++
++msgid "mlkem768x25519plus.<mode>.<0rtt or 1rtt>.<key>"
++msgstr "mlkem768x25519plus.<режим>.<0rtt или 1rtt>.<ключ>"
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index b68cdd2..76b0c81 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
+ import {
+ 	drop_damaged, list_addressed, list_build, remote_sets, ruleset_links, set_addresses, set_file
+ } from 'ruleset';
+-import { core_check, core_has_reality_mlkem, core_has_xhttp, core_refused, core_supports } from 'singbox';
++import { core_check, core_has_reality_mlkem, core_has_vless_encryption, core_has_xhttp, core_refused, core_supports } from 'singbox';
+ 
+ const ubus = connect();
+ 
+@@ -675,6 +675,7 @@ function generate_outbound(node) {
+ 		heartbeat: strToTime(node.tuic_heartbeat),
+ 		/* VLESS / VMess */
+ 		flow: node.vless_flow,
++		encryption: (node.type === 'vless' && !(node.vless_encryption in [ null, '', 'none' ])) ? node.vless_encryption : null,
+ 		alter_id: strToInt(node.vmess_alterid),
+ 		security: vmess_cipher(node),
+ 		global_padding: strToBool(node.vmess_global_padding),
+@@ -2408,6 +2409,9 @@ for (let i, o in config.outbounds) {
+ 		what = `type ${o.type}`;
+ 	else if (o.transport?.type && !(o.transport.type in known_transports))
+ 		what = `transport ${o.transport.type}` + ((o.transport.type === 'xhttp') ? ' (needs sing-box-extended)' : '');
++	/* without it the server closes every connection */
++	else if (o.type === 'vless' && o.encryption && !core_has_vless_encryption())
++		what = 'the encryption of VLESS (needs sing-box-extended)';
+ 
+ 	if (what) {
+ 		foreign_warn(`Outbound ${o.tag}`, `${what} is not supported here, its traffic is blocked`);
+diff --git a/root/etc/homeproxy/scripts/singbox.uc b/root/etc/homeproxy/scripts/singbox.uc
+index a9fcd89..9eb0518 100644
+--- a/root/etc/homeproxy/scripts/singbox.uc
++++ b/root/etc/homeproxy/scripts/singbox.uc
+@@ -75,6 +75,14 @@ export function core_has_xhttp() {
+ 		'"uuid":"00000000-0000-0000-0000-000000000000","transport":{"type":"xhttp","x_padding_bytes":"100-1000"}}]}');
+ };
+ 
++/* The encryption of VLESS itself (Xray-core 25.9.5+, "xray vlessenc"):
++ * sing-box-extended has it, the official sing-box does not */
++export function core_has_vless_encryption() {
++	return core_supports('vless-encryption', '{"outbounds":[{"type":"vless","tag":"probe","server":"127.0.0.1","server_port":1,' +
++		'"uuid":"00000000-0000-0000-0000-000000000000",' +
++		'"encryption":"mlkem768x25519plus.native.0rtt._ppTnvjqijpY4h-5qg1_Er_oV1ROQzyPhRMz1O9hVgE"}]}');
++};
++
+ /* REALITY servers of Xray-core 26.9.8 and newer refuse a ClientHello without
+  * the X25519MLKEM768 key share. sing-box strips it; sing-box-extended 2.7.2+
+  * keeps it with "support_x25519mlkem768" (older servers may refuse it, so it
+diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
+index 902b2e6..1adec59 100755
+--- a/root/etc/homeproxy/scripts/update_subscriptions.uc
++++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
+@@ -278,6 +278,18 @@ function parse_xhttp(config, params) {
+ 	}
+ }
+ 
++/* The encryption of VLESS in a link ("xray vlessenc"), '' for none. Any other
++ * value is left out: sing-box refuses the whole configuration with it. */
++function vless_encryption(value, url) {
++	if (value in [ null, '', 'none' ])
++		return '';
++	if (match(value, /^mlkem768x25519plus\.(native|xorpub|random)\.[01]rtt(\.[A-Za-z0-9_-]+)+$/))
++		return value;
++
++	log(sprintf('Ignoring the invalid encryption of node: %s.', url.hash ? urldecode(url.hash) : url.hostname));
++	return '';
++}
++
+ function parse_uri(uri) {
+ 	let config, url, params;
+ 
+@@ -601,7 +613,9 @@ function parse_uri(uri) {
+ 				port: url.port,
+ 				uuid: url.username,
+ 				transport: transport_type(params.type),
+-				vless_flow: ((params.security in ['tls', 'reality']) ? params.flow : null) || ''
++				/* the flow works in the encryption of VLESS too, without TLS */
++				vless_flow: ((params.security in ['tls', 'reality'] || !(params.encryption in [ null, '', 'none' ])) ? params.flow : null) || '',
++				vless_encryption: vless_encryption(params.encryption, url)
+ 			};
+ 			parse_tls(config, params, params.security);
+ 			switch(params.type) {
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index cddd7b0..69f1040 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -14,7 +14,7 @@ import { adguard_pausable, adguard_pause, adguard_paused, adguard_resume } from
+ import { adguard_find, adguard_is, adguard_status, adguard_text } from '/etc/homeproxy/scripts/adguard.uc';
+ import { fetch_state } from '/etc/homeproxy/scripts/fetch.uc';
+ import { lan_has_ipv6, ruleset_links, set_status } from '/etc/homeproxy/scripts/ruleset.uc';
+-import { core_has_reality_mlkem, core_has_xhttp } from '/etc/homeproxy/scripts/singbox.uc';
++import { core_has_reality_mlkem, core_has_vless_encryption, core_has_xhttp } from '/etc/homeproxy/scripts/singbox.uc';
+ 
+ /* Kanged from ucode/luci */
+ function shellquote(s) {
+@@ -1835,6 +1835,7 @@ const methods = {
+ 			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
+ 			features.hp_has_xhttp = core_has_xhttp();
+ 			features.hp_has_reality_mlkem = core_has_reality_mlkem();
++			features.hp_has_vless_encryption = core_has_vless_encryption();
+ 
+ 			return features;
+ 		}
+-- 
+2.43.0
+
