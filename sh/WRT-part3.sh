@@ -917,12 +917,13 @@ fi
 #   1. cargo собирает бинарник под архитектуру устройства — Rust раннера
 #      (rustup), компоновщик rust-lld из toolchain, настройки из
 #      .cargo/config.toml автора, как в его CI;
-#   2. скрипт автора собирает из бинарника .ipk с теми же файлами, что в его
+#   2. npm раннера собирает панель (ui/), как в CI автора; к предупреждению
+#      о выключенном входе в неё дописывается пометка;
+#   3. скрипт автора собирает из них .ipk с теми же файлами, что в его
 #      релизах (служба, панель, пункт меню LuCI, /lib/upgrade/keep.d);
-#   3. файлы этого .ipk и его скрипт удаления (prerm) становятся пакетом
+#   4. файлы этого .ipk и его скрипт удаления (prerm) становятся пакетом
 #      tachyon в package/tachyon2: он ставится в образ как обычный пакет
-#      OpenWrt (виден в apk, удаляется «apk del tachyon»); в его main.js к
-#      предупреждению о выключенном входе в панель дописывается пометка.
+#      OpenWrt (виден в apk, удаляется «apk del tachyon»).
 # Скрипты установки автора не нужны: при сборке образа они сразу выходят,
 # службу включает сама сборка. Зависимости — команды, которые вызывает
 # tachyon, и модули ядра из его init-скрипта. Архитектуры mips не
@@ -932,8 +933,9 @@ fi
 if [ "$VARIANT" = "tachyon2" ]; then
     T2_SRC=./feeds/tachyon2
     T2_PKG=./package/tachyon2
-    if [ ! -f "$T2_SRC/Cargo.toml" ] || [ ! -f "$T2_SRC/tools/build_openwrt_pkg.py" ] || [ ! -f "$T2_SRC/openwrt/tachyon.init" ]; then
-        echo "::error title=tachyon 2::Нет исходников tachyon 2 в $T2_SRC (Cargo.toml, tools/build_openwrt_pkg.py, openwrt/tachyon.init)"
+    if [ ! -f "$T2_SRC/Cargo.toml" ] || [ ! -f "$T2_SRC/tools/build_openwrt_pkg.py" ] || [ ! -f "$T2_SRC/openwrt/tachyon.init" ] \
+            || [ ! -f "$T2_SRC/ui/package-lock.json" ]; then
+        echo "::error title=tachyon 2::Нет исходников tachyon 2 в $T2_SRC (Cargo.toml, tools/build_openwrt_pkg.py, openwrt/tachyon.init, ui/package-lock.json)"
         exit 1
     fi
     if grep -qs '^фид tachyon2:' "$GITHUB_WORKSPACE/patch_drift.txt"; then
@@ -973,12 +975,33 @@ if [ "$VARIANT" = "tachyon2" ]; then
             echo "::error title=tachyon 2::На раннере нет rustup (Rust нужен для сборки tachyon 2)"
             exit 1
         fi
+        if ! command -v npm >/dev/null 2>&1; then
+            echo "::error title=tachyon 2::На раннере нет npm (Node.js нужен для сборки панели tachyon 2)"
+            exit 1
+        fi
         if ! rustup toolchain install stable --profile minimal --no-self-update >/dev/null \
                 || ! rustup target add --toolchain stable "$T2_TRIPLE" >/dev/null; then
             echo "::error title=tachyon 2::Не удалось установить Rust stable с целью $T2_TRIPLE"
             exit 1
         fi
         echo ">>> tachyon 2: $T2_VER ($(git -C "$T2_SRC" rev-parse --short HEAD 2>/dev/null)), $(rustc +stable --version), цель $T2_TRIPLE"
+        # Панель: к предупреждению автора о выключенном входе дописывается пометка о страницах
+        # сайтов (DNS rebinding). Текст — в исходнике ui/; изменился — панель без пометки.
+        T2_WARN="$T2_SRC/ui/src/features/settings/widgets/InterfaceWidgets.tsx"
+        if [ -f "$T2_WARN" ] && python3 -I -c 'import sys; p, r0, r1, e0, e1 = sys.argv[1:]; s = open(p, encoding="utf-8").read(); done = r1 in s and e1 in s; ok = done or (s.count(r0) == 1 and s.count(e0) == 1); ok and not done and open(p, "w", encoding="utf-8").write(s.replace(r0, r0 + r1).replace(e0, e0 + e1)); sys.exit(0 if ok else 1)' \
+                "$T2_WARN" \
+                "Внимание: вход без пароля открывает управление маршрутизацией всем устройствам в сети." \
+                " Это касается и страниц сайтов в браузере на устройстве локальной сети: через подмену DNS (DNS rebinding) такая страница может читать и менять настройки панели." \
+                "Warning: disabling authentication exposes routing controls to every device on the network." \
+                " This includes pages of other sites opened in a browser on a local network device: through DNS rebinding such a page can read and change the panel settings."; then
+            echo "   > tachyon 2: пометка о DNS rebinding добавлена к предупреждению о выключенном входе"
+        else
+            echo "::notice title=tachyon 2::Текст предупреждения о выключенном входе в панели изменился — пометка не добавлена"
+        fi
+        if ! (cd "$T2_SRC/ui" && npm ci --no-audit --no-fund && npm run build) || [ ! -f "$T2_SRC/ui/dist/index.html" ]; then
+            echo "::error title=tachyon 2::Панель (ui/) не собралась, Node $(node --version 2>/dev/null)"
+            exit 1
+        fi
         # GIT_DIR=/nonexistent: build.rs автора не записывает в бинарник коммит фида —
         # он не совпадает с коммитом релиза, и панель предлагала бы пакет автора той же версии.
         if ! (cd "$T2_SRC" && GIT_DIR=/nonexistent TACHYON_BUILD_VERSION="$T2_VER" cargo +stable build --release --locked --target "$T2_TRIPLE"); then
@@ -991,7 +1014,7 @@ if [ "$VARIANT" = "tachyon2" ]; then
         if ! SOURCE_DATE_EPOCH=$(git -C "$T2_SRC" log -1 --format=%ct 2>/dev/null || date +%s) \
                 python3 "$T2_SRC/tools/build_openwrt_pkg.py" --bin "$T2_BIN" --arch "$T2_ARCH" --version "$T2_VER" \
                     --init "$T2_SRC/openwrt/tachyon.init" \
-                    --views-dir "$T2_SRC/luci-app-tachyon/htdocs/luci-static/resources/view/tachyon" \
+                    --views-dir "$T2_SRC/ui/dist" \
                     --launcher-js "$T2_SRC/openwrt/launcher.js" \
                     --launcher-menu "$T2_SRC/openwrt/tachyon-launcher.menu.json" \
                     --launcher-acl "$T2_SRC/openwrt/tachyon-launcher.acl.json" \
@@ -1005,22 +1028,10 @@ if [ "$VARIANT" = "tachyon2" ]; then
                 || ! tar -xzf "$T2_TMP/ipk/data.tar.gz" -C "$T2_PKG/files/root" \
                 || ! tar -xzf "$T2_TMP/ipk/control.tar.gz" -C "$T2_TMP/ctl" \
                 || [ ! -x "$T2_PKG/files/root/usr/bin/tachyon" ] || [ ! -f "$T2_PKG/files/root/etc/init.d/tachyon" ] \
+                || [ ! -f "$T2_PKG/files/root/usr/share/tachyon/ui/index.html" ] \
                 || [ ! -f "$T2_TMP/ctl/prerm" ]; then
-            echo "::error title=tachyon 2::В пакете автора нет /usr/bin/tachyon, /etc/init.d/tachyon или prerm"
+            echo "::error title=tachyon 2::В пакете автора нет /usr/bin/tachyon, /etc/init.d/tachyon, панели (/usr/share/tachyon/ui) или prerm"
             exit 1
-        fi
-        # Панель: к предупреждению автора о выключенном входе дописывается пометка о страницах
-        # сайтов (DNS rebinding). Текст — в собранном main.js; изменился — пакет без пометки.
-        T2_MAIN="$T2_PKG/files/root/www/luci-static/resources/view/tachyon/main.js"
-        if [ -f "$T2_MAIN" ] && python3 -I -c 'import sys; p, r0, r1, e0, e1 = sys.argv[1:]; s = open(p, encoding="utf-8").read(); done = r1 in s and e1 in s; ok = done or (s.count(r0) == 1 and s.count(e0) == 1); ok and not done and open(p, "w", encoding="utf-8").write(s.replace(r0, r0 + r1).replace(e0, e0 + e1)); sys.exit(0 if ok else 1)' \
-                "$T2_MAIN" \
-                "При отключённой защите любой клиент в локальной сети сможет открывать панель без ввода пароля." \
-                " Это касается и страниц сайтов в браузере на устройстве локальной сети: через подмену DNS (DNS rebinding) такая страница может читать и менять настройки панели." \
-                "When disabled, any client on the local network can open the panel without entering a password." \
-                " This includes pages of other sites opened in a browser on a local network device: through DNS rebinding such a page can read and change the panel settings."; then
-            echo "   > tachyon 2: пометка о DNS rebinding добавлена к предупреждению о выключенном входе"
-        else
-            echo "::notice title=tachyon 2::Текст предупреждения о выключенном входе в main.js изменился — пометка не добавлена"
         fi
         # Makefile: файлы — как в .ipk автора, prerm — его скрипт ($ для make удваивается)
         # shellcheck disable=SC2016  # $(...) — текст Makefile, не подстановка shell
@@ -1053,8 +1064,8 @@ T2EOF
             printf '%s\n' 'endef' '' '$(eval $(call BuildPackage,tachyon))'
         } > "$T2_PKG/Makefile"
         echo "   > tachyon 2: пакет tachyon $T2_PKGVER-r1 в $T2_PKG ($(du -k "$T2_BIN" | cut -f1) КБ бинарник, $(find "$T2_PKG/files/root" -type f | wc -l) файлов)"
-        # target/ cargo (сотни мегабайт) в сборке OpenWrt не нужен
-        rm -rf "$T2_SRC/target" "$T2_TMP"
+        # target/ cargo (сотни мегабайт) и пакеты npm в сборке OpenWrt не нужны
+        rm -rf "$T2_SRC/target" "$T2_SRC/ui/node_modules" "$T2_SRC/ui/dist" "$T2_TMP"
     fi
 fi
 

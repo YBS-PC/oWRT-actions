@@ -119,7 +119,7 @@
 | `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`ca364e3`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/ca364e322c52f99135da03d5a255566d807aac3d) | 30.12.2026 |
 | `feeds/podkop/` | [itdoginfo/podkop](https://github.com/itdoginfo/podkop) | [`c654bf5`](https://github.com/itdoginfo/podkop/commit/c654bf5da75309754e3fb63b9441981db65fff68) | 24.10.2026 |
 | `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `legacy` | [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) | 03.12.2026 |
-| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`4ba7840`](https://github.com/Dushnilin/tachyon/commit/4ba78401aa069a652307b85718d9a2ef94ddb55a) | 18.12.2026 |
+| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`8d3bc7e`](https://github.com/Dushnilin/tachyon/commit/8d3bc7e941edc1c9a12f9346bfb64469dbbef38f) | 31.12.2026 |
 | `packages/luci-app-commands/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`fab54ab`](https://github.com/openwrt/luci/commit/fab54ab5f11b0d8018876436bed6b9d0bd6f7b19) | 29.12.2026 |
 | `packages/luci-app-filemanager/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
 | `packages/luci-base/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`8faf40f`](https://github.com/openwrt/luci/commit/8faf40f247e9d91a10af9f0465bc60cb9971af08) | 23.12.2026 |
@@ -669,13 +669,13 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 ### tachyon 2 — `feeds/tachyon2/` (1)
 
 Вариант `tachyon2`: ветка `main` [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon)
-(2.0.4). Это программа на Rust: служба и веб-панель в одном
-бинарнике `/usr/bin/tachyon`, без ucode и UCI. Настройки лежат в
+(2.0.5). Это программа на Rust: служба с веб-панелью
+(`/usr/bin/tachyon` и страницы в `/usr/share/tachyon/ui`), без ucode и UCI. Настройки лежат в
 `/etc/tachyon/tachyon.yaml` (прежние `/etc/config/tachyon` и `tachyon.json`
 переносятся туда), панель работает на порту 1680, а в LuCI есть только пункт,
 который её открывает. Пакета OpenWrt в ветке нет, поэтому фид `tachyon2`
 даёт только исходники и место для патчей. Пакет `tachyon` собирает
-`sh/WRT-part3.sh`: cargo раннера и скрипт автора
+`sh/WRT-part3.sh`: cargo и npm раннера (npm собирает панель) и скрипт автора
 `tools/build_openwrt_pkg.py` (те же файлы и скрипт удаления, что в пакетах
 его релизов). Ядро — как у `tachyon`: `sb=default` кладёт в образ ядро по
 умолчанию (артефакт шифруется), любое другое значение job setup заменяет
@@ -687,10 +687,10 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 адресов локальной сети, в том числе запросы страниц сайтов, открытых в
 браузере на устройстве этой сети (DNS rebinding). Патча на это нет, но
 `sh/WRT-part3.sh` дописывает об этом пометку к предупреждению панели при
-выключенном входе (строка в собранном `main.js` автора; если автор её
-изменит, пакет собирается без пометки, в журнале — `::notice`).
+выключенном входе (строка в исходнике панели `ui/`; если автор её
+изменит, панель собирается без пометки, в журнале — `::notice`).
 
-Патчи сняты с коммита [`4ba7840`](https://github.com/Dushnilin/tachyon/commit/4ba78401aa069a652307b85718d9a2ef94ddb55a) от 18.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`8d3bc7e`](https://github.com/Dushnilin/tachyon/commit/8d3bc7e941edc1c9a12f9346bfb64469dbbef38f) от 31.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **002. Настройка «TCP BBR».** Включённая (по умолчанию), она загружала
   `sch_fq` и ставила `net.core.default_qdisc=fq` (`fq_codel` — только если
