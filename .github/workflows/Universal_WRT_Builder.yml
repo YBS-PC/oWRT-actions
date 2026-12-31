@@ -2194,7 +2194,8 @@ jobs:
         fi
         CFG_HASH=$(grep -E '^(# )?CONFIG_(TARGET_(BOARD|SUBTARGET|ARCH_PACKAGES|SUFFIX|OPTIMIZATION|CPU_TYPE|INITRAMFS_COMPRESSION_)|ARCH|CPU_TYPE|GCC_|BINUTILS_|LIBC|MUSL|GLIBC|USE_|EXTRA_|SOFT_FLOAT|SSP_|TOOLCHAIN|EXTERNAL_TOOLCHAIN|BUILD_ALL_HOST_TOOLS|CCACHE|DWARVES|SDK|INSTALL_GDB|INSTALL_GCCGO|GDB|NASM|SJLJ_|USES_|KERNEL_GIT|PACKAGE_kmod-b43|BRCMSMAC)' .config | sort | sha256sum | cut -c1-16)
         TREE_HASH=$(git diff HEAD -- tools toolchain | sha256sum | cut -c1-16)
-        HOST_HASH=$( { echo "${{ inputs.runner_os }}"; gcc -dumpfullversion; ldd --version | head -n1; python3 --version; } 2>&1 | sha256sum | cut -c1-12)
+        # sed, а не head: head закрывает канал раньше, и «Broken pipe» от ldd иногда попадал в ключ
+        HOST_HASH=$( { echo "${{ inputs.runner_os }}"; gcc -dumpfullversion; ldd --version | sed -n 1p; python3 --version; } 2>&1 | sha256sum | cut -c1-12)
         SRC=$([[ "$REPO_URL" == *immortalwrt* ]] && echo immortalwrt || echo openwrt)
         KEY="tc-v1-${SRC}-${KERNEL_PATH//\//-}-${TC_NAME}-$(git rev-parse --short=12 HEAD)-${CFG_HASH}-${TREE_HASH}-${HOST_HASH}"
         echo "key=$KEY" >> "$GITHUB_OUTPUT"
