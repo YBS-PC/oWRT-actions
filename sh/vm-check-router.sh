@@ -75,6 +75,7 @@ UCI
     mkdir -p /tmp/inet /tmp/netns-lan
     echo "vm-check" > /tmp/inet/index.html
     head -c 65536 /dev/zero > /tmp/inet/64k
+    printf '%s\n' 'fl=1' 'ip=192.0.2.1' 'loc=NL' > /tmp/inet/trace
     printf '%s\n' '! Title: vm-check' '||ads.example^' '@@||ok.ads.example^' > /tmp/inet/list.txt
     ip netns exec inet uhttpd -p $OUTIP:80 -h /tmp/inet
     # --local: на AAAA — пустой ответ, а не REFUSED
@@ -172,6 +173,30 @@ set homeproxy.rr_own.enabled='1'
 set homeproxy.rr_own.mode='default'
 add_list homeproxy.rr_own.rule_set='rs_own'
 set homeproxy.rr_own.outbound='r_fb'
+set homeproxy.rr_in=routing_rule
+set homeproxy.rr_in.label='Порт прокси'
+set homeproxy.rr_in.enabled='1'
+set homeproxy.rr_in.mode='default'
+set homeproxy.rr_in.inbound='proxy'
+add_list homeproxy.rr_in.domain='site.example'
+set homeproxy.rr_in.action='reject'
+set homeproxy.n_awg=node
+set homeproxy.n_awg.label='AmneziaWG'
+set homeproxy.n_awg.type='wireguard'
+set homeproxy.n_awg.address='$OUTIP'
+set homeproxy.n_awg.port='51820'
+add_list homeproxy.n_awg.wireguard_local_address='10.99.0.2/32'
+set homeproxy.n_awg.wireguard_private_key='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+set homeproxy.n_awg.wireguard_peer_public_key='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+set homeproxy.n_awg.wireguard_amnezia='Jc = 4
+Jmin = 40
+Jmax = 70
+S1 = 20
+H1 = 100-200'
+set homeproxy.r_awg=routing_node
+set homeproxy.r_awg.label='Узел AmneziaWG'
+set homeproxy.r_awg.enabled='1'
+set homeproxy.r_awg.node='n_awg'
 commit homeproxy
 UCI
 }
@@ -193,6 +218,23 @@ dns_ok() {
 pages_ok() {
     _page=$(lan curl -s -m 10 http://site.example/ 2>&1); _node=$(lan curl -s -m 20 http://node.example/ 2>&1)
     [ "$_page" = vm-check ] && [ "$_node" = vm-check ]
+}
+# Кнопка «Внешний адрес всех»: настоящий сайт отсюда недоступен, вместо него
+# своя страница
+exit_ok() {
+    HP_NODE_TEST=/tmp/exit.json HP_NODE_TEST_PORT=5347 HP_NODE_TEST_NODES=n_socks \
+        ucode -S /etc/homeproxy/scripts/generate_client.uc >/dev/null 2>&1
+    echo 'direct-out exit' | sh /etc/homeproxy/scripts/node_test.sh /tmp/exit.json 5347 "http://$OUTIP/trace" /tmp/exit.out
+    _exit=$(cat /tmp/exit.out)
+    _dead=$(ubus call luci.homeproxy node_test '{"nodes":["n_socks"],"kind":"exit"}' | jsonfilter -e '@.results.n_socks.error')
+    [ "$_exit" = 'direct-out exit 0 192.0.2.1 NL' ] && [ -n "$_dead" ]
+}
+# Правило для порта прокси запрещает site.example только там (клиенту LAN он
+# открывается, см. pages_ok), остальное через порт идёт по другим правилам
+inbound_ok() {
+    _in=$(curl -s -m 10 --noproxy '' -x "socks5h://127.0.0.1:5330" http://site.example/ 2>&1)
+    _other=$(curl -s -m 20 --noproxy '' -x "socks5h://127.0.0.1:5330" http://node.example/ 2>&1)
+    [ "$_in" != vm-check ] && [ "$_other" = vm-check ]
 }
 journal_ok() {
     ask site.example >/dev/null; ask ads.example >/dev/null
@@ -295,6 +337,17 @@ service() {
     elif ! grep -qE 'inbound/(redirect|tproxy|tun|mixed)' $RUN/sing-box-c.log; then no "Соединение клиента LAN" "прошло мимо sing-box"
     elif [ "$_node" != vm-check ]; then no "Соединение клиента LAN" "через группу Fallback не открылась (первый узел не отвечает): $_node"
     else yes "Соединение клиента LAN" "идёт через sing-box, группа Fallback перешла на второй узел"; fi
+
+    if wait_for 10 inbound_ok; then yes "Правило по входу" "действует только на порт прокси"
+    else no "Правило по входу" "через порт прокси — site.example: $_in, node.example: $_other"; fi
+
+    # Без sing-box-extended (не скачался) трафик такого узла блокируется
+    if ! ubus call luci.homeproxy singbox_get_features | grep -q '"hp_has_amnezia": true'; then note "узел AmneziaWG не проверен: ядро его не умеет"
+    elif [ "$(jsonfilter -i $RUN/sing-box-c.json -e '@.endpoints[0].amnezia.h1')" = 100-200 ]; then yes "Узел AmneziaWG" "настройки дошли до sing-box, он их принял"
+    else no "Узел AmneziaWG" "настроек нет в конфигурации sing-box"; fi
+
+    if exit_ok; then yes "Внешний адрес узла" "адрес и страна прочитаны, узел без ответа отмечен"
+    else no "Внешний адрес узла" "ответ сайта: $_exit, узел без ответа: $_dead"; fi
 
     if wait_for 20 journal_ok; then yes "Журнал DNS" "запросы и блокировки записаны"
     else no "Журнал DNS" "нет записи о запросе или блокировке"; fi

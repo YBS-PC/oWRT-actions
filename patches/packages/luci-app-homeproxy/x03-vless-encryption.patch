@@ -34,10 +34,10 @@ REALITY, TLS and without, with and without the vision flow.
  6 files changed, 61 insertions(+), 4 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index 06b8efa..c750e9d 100644
+index e5b8d8f..f2e6a17 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
-@@ -249,6 +249,10 @@ function unsupportedMask(fm, type) {
+@@ -266,6 +266,10 @@ function unsupportedMask(fm, type) {
  	return [fm?.tcp, fm?.udp].some((list) => Array.isArray(list) && list.some((m) => m?.type && !known.includes(m.type)));
  }
  
@@ -48,7 +48,7 @@ index 06b8efa..c750e9d 100644
  function parseShareLink(uri, features) {
  	let config, url, params;
  
-@@ -547,7 +551,10 @@ function parseShareLink(uri, features) {
+@@ -564,7 +568,10 @@ function parseShareLink(uri, features) {
  				port: url.port || '80',
  				uuid: url.username,
  				transport: transportType(params.get('type')),
@@ -60,7 +60,7 @@ index 06b8efa..c750e9d 100644
  			};
  			parseTLS(config, (k) => params.get(k), params.get('security'), features);
  			switch (params.get('type')) {
-@@ -1147,6 +1154,17 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+@@ -1169,6 +1176,17 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
  	o.depends('type', 'vless');
  	o.modalonly = true;
  
@@ -79,13 +79,13 @@ index 06b8efa..c750e9d 100644
  		_('Legacy protocol support (VMess MD5 Authentication) is provided for compatibility purposes only, use of alterId > 1 is not recommended.'));
  	o.datatype = 'uinteger';
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 1a8c48c..e6c8f1f 100644
+index c5f9d9d..16ac261 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -5912,3 +5912,15 @@ msgstr "Отправляется серверу подписки в заголо
+@@ -5936,3 +5936,15 @@ msgstr "Порт прокси (%s)"
  
- msgid "6 to 128 Latin letters, digits and signs without spaces"
- msgstr "от 6 до 128 латинских букв, цифр и знаков без пробелов"
+ msgid "Redirected traffic"
+ msgstr "Перехваченный трафик"
 +
 +msgid "VLESS encryption"
 +msgstr "Шифрование VLESS"
@@ -99,7 +99,7 @@ index 1a8c48c..e6c8f1f 100644
 +msgid "mlkem768x25519plus.<mode>.<0rtt or 1rtt>.<key>"
 +msgstr "mlkem768x25519plus.<режим>.<0rtt или 1rtt>.<ключ>"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index cca7f30..e4cf824 100755
+index 7c3e1e0..78d0b32 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
@@ -119,7 +119,7 @@ index cca7f30..e4cf824 100755
  		alter_id: strToInt(node.vmess_alterid),
  		security: vmess_cipher(node),
  		global_padding: strToBool(node.vmess_global_padding),
-@@ -2414,6 +2415,9 @@ for (let i, o in config.outbounds) {
+@@ -2426,6 +2427,9 @@ for (let i, o in config.outbounds) {
  		what = `type ${o.type}`;
  	else if (o.transport?.type && !(o.transport.type in known_transports))
  		what = `transport ${o.transport.type}` + ((o.transport.type === 'xhttp') ? ' (needs sing-box-extended)' : '');
@@ -183,7 +183,7 @@ index 902b2e6..1adec59 100755
  			parse_tls(config, params, params.security);
  			switch(params.type) {
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index cddd7b0..69f1040 100644
+index 33ee47c..b9052ac 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -14,7 +14,7 @@ import { adguard_pausable, adguard_pause, adguard_paused, adguard_resume } from
@@ -195,7 +195,7 @@ index cddd7b0..69f1040 100644
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1835,6 +1835,7 @@ const methods = {
+@@ -1842,6 +1842,7 @@ const methods = {
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = core_has_xhttp();
  			features.hp_has_reality_mlkem = core_has_reality_mlkem();

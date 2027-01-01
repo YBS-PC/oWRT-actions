@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 01 Jan 2027 18:10:00 +0000
+Subject: [PATCH] feat(client): routing rules by inbound
+Requires: 015-foreign-settings 019-missing-rule-sets 074-self-check
+
+New field "Inbound" of a routing rule (inbound), empty by default: any, as
+before. "proxy" is the proxy port (infra.mixed_port: HTTP and SOCKS5, for
+programs where a proxy is set by hand), "lan" all redirected traffic. So the
+connections to the proxy port can have a node of their own.
+
+A rule with a value the generator does not know is left out with a log line:
+without the condition it would take far more than meant. "Check a domain" is
+about redirected traffic, and the rules without effect of the self-check know
+the field already.
+
+Without the field the configuration is the same as before.
+---
+ htdocs/luci-static/resources/view/homeproxy/client.js |  7 +++++++
+ po/ru/homeproxy.po                                    | 15 +++++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc         | 12 ++++++++++++
+ root/etc/homeproxy/scripts/report.uc                  |  2 +-
+ 4 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index bc0509b..0326f72 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -1027,6 +1027,13 @@ return view.extend({
+ 		so.depends('protocol', 'ssh');
+ 		so.modalonly = true;
+ 
++		so = ss.taboption('field_other', form.ListValue, 'inbound', _('Inbound'),
++			_('Where the connection comes from. The proxy port is HTTP and SOCKS5 on the address of the router, for programs where a proxy is set by hand; downloads of homeproxy itself (rule sets) may come there too. Redirected: all other traffic of LAN and of the router.'));
++		so.value('', _('Any'));
++		so.value('proxy', _('Proxy port (%s)').format(uci.get(data[0], 'infra', 'mixed_port') || '5330'));
++		so.value('lan', _('Redirected traffic'));
++		so.modalonly = true;
++
+ 		so = ss.taboption('field_other', form.ListValue, 'network', _('Network'));
+ 		so.value('tcp', _('TCP'));
+ 		so.value('udp', _('UDP'));
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index 9d8ba31..bf46c98 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -5906,3 +5906,18 @@ msgstr "Внешний адрес всех"
+ 
+ msgid "The address and the country sites see for a connection through the node. Asked from www.cloudflare.com through each node, only with this button. A server that sends sites different ways may show another address to another site."
+ msgstr "Адрес и страна, которые видят сайты при соединении через узел. Запрашиваются у www.cloudflare.com через каждый узел, только по этой кнопке. Если сервер отправляет разные сайты разными путями, другой сайт может увидеть другой адрес."
++
++msgid "Inbound"
++msgstr "Вход"
++
++msgid "Where the connection comes from. The proxy port is HTTP and SOCKS5 on the address of the router, for programs where a proxy is set by hand; downloads of homeproxy itself (rule sets) may come there too. Redirected: all other traffic of LAN and of the router."
++msgstr "Откуда пришло соединение. Порт прокси — HTTP и SOCKS5 на адресе роутера, для программ, где прокси указан вручную; через него могут идти и загрузки самого homeproxy (наборы правил). Перехваченный трафик — весь остальной трафик LAN и самого роутера."
++
++msgid "Any"
++msgstr "Любой"
++
++msgid "Proxy port (%s)"
++msgstr "Порт прокси (%s)"
++
++msgid "Redirected traffic"
++msgstr "Перехваченный трафик"
+diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
+index 265354d..7c0ba39 100755
+--- a/root/etc/homeproxy/scripts/generate_client.uc
++++ b/root/etc/homeproxy/scripts/generate_client.uc
+@@ -1893,10 +1893,21 @@ if (!isEmpty(main_node)) {
+ 			strategy: domain_strategy
+ 		});
+ 
++	/* The inbounds a routing rule can ask for */
++	const rule_inbounds = {
++		proxy: [ 'mixed-in' ],
++		lan: [ 'redirect-in', 'tproxy-in', 'tun-in' ]
++	};
+ 	uci.foreach(uciconfig, uciroutingrule, (cfg) => {
+ 		if (cfg.enabled !== '1')
+ 			return null;
+ 
++		/* without its condition the rule would take far more than meant */
++		if (!isEmpty(cfg.inbound) && (type(cfg.inbound) !== 'string' || !rule_inbounds[cfg.inbound])) {
++			foreign_warn(rule_user('Routing rule', cfg), 'its inbound is not known here, the rule is left out');
++			return null;
++		}
++
+ 		const rule_set = get_ruleset(cfg, 'Routing rule');
+ 		if (rule_set === false)
+ 			return null;
+@@ -1908,6 +1919,7 @@ if (!isEmpty(main_node)) {
+ 		      resolve = (cfg.action === 'resolve');
+ 
+ 		const route_rule = {
++			inbound: cfg.inbound ? rule_inbounds[cfg.inbound] : null,
+ 			ip_version: strToInt(cfg.ip_version),
+ 			protocol: cfg.protocol,
+ 			client: cfg.client,
+diff --git a/root/etc/homeproxy/scripts/report.uc b/root/etc/homeproxy/scripts/report.uc
+index dad488f..761fce6 100644
+--- a/root/etc/homeproxy/scripts/report.uc
++++ b/root/etc/homeproxy/scripts/report.uc
+@@ -20,7 +20,7 @@ const WORDS = [ 'nil', 'same', 'urltest', 'fallback', 'direct-out', 'block-out',
+ /* What the messages of homeproxy itself have in quotes besides names */
+ const SAID = [ 'Name: value', 'name address', 'name RCODE', 'Disable DNS cache', 'Disable cache expire' ];
+ 
+-const SHOWN = ` enabled type mode action invert network protocol ip_version ip_is_private source_ip_is_private
++const SHOWN = ` enabled type mode action invert inbound network protocol ip_version ip_is_private source_ip_is_private
+ 	query_type format log_level update_interval bind_interface udp_timeout tcpip_stack endpoint_independent_nat
+ 	routing_mode proxy_mode ipv6_support routing_port bypass_cn_traffic listen_interfaces lan_proxy_mode
+ 	restart_guard skip_broken reload_in_place auto_rollback auto_rollback_time node_history connections traffic rule_hints
+-- 
+2.43.0
+

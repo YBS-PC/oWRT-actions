@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 01 Jan 2027 18:00:00 +0000
+Subject: [PATCH] feat: the exit address of nodes
+Requires: 046-node-delay-test
+
+The delay test tells that a node answers, not where its connections come out.
+
+"Exit address of all" above a table of nodes asks www.cloudflare.com through
+each of them, in the sing-box of the delay test, and shows the address and the
+country the answer names (rpcd node_test, the new kind "exit"). Nothing is
+asked without the button. A server that sends sites different ways may show
+another address to another site, the button says so.
+---
+ .../luci-static/resources/view/homeproxy/node.js   | 26 ++++++++++++++++++++--
+ po/ru/homeproxy.po                                 |  9 ++++++++
+ root/etc/homeproxy/scripts/node_test.sh            | 11 +++++++++
+ root/usr/share/rpcd/ucode/luci.homeproxy           | 13 ++++++++---
+ 4 files changed, 54 insertions(+), 5 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
+index c12bb3a..b923749 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/node.js
++++ b/htdocs/luci-static/resources/view/homeproxy/node.js
+@@ -28,6 +28,15 @@ const callNodeTest = rpc.declare({
+ 
+ let nodeDelays = {};
+ 
++/* "NL" in the language of the page */
++function countryName(code) {
++	try {
++		return code ? new Intl.DisplayNames([ document.documentElement.lang || 'en' ], { type: 'region' }).of(code) : '';
++	} catch (e) {
++		return code;
++	}
++}
++
+ function delayContent(sid) {
+ 	const d = nodeDelays[sid];
+ 	if (!d)
+@@ -57,6 +66,10 @@ function delayContent(sid) {
+ 		} else
+ 			parts.push(bad('HTTP ' + ((d.http_error === 'timeout') ? _('timeout') : _('failed'))));
+ 	}
++	if ('ip' in d)
++		parts.push((d.ip != null) ? E('span', { 'title': countryName(d.country) },
++			[ _('exit:'), ' ', E('code', {}, '%h'.format(d.ip)), d.country ? ' ' + d.country : '' ]) :
++			bad(_('exit:') + ' ' + ((d.ip_error === 'timeout') ? _('timeout') : _('failed'))));
+ 	return E('span', { 'style': 'display: inline-flex; flex-wrap: wrap; gap: 0 .6em;' }, parts);
+ }
+ 
+@@ -65,7 +78,7 @@ function updateDelayCells() {
+ 		dom.content(el, delayContent(el.getAttribute('data-hp-delay'))));
+ }
+ 
+-/* kinds: 'tcp', 'http'; 20 nodes a call */
++/* kinds: 'tcp', 'http', 'exit'; 20 nodes a call */
+ function runNodeTests(sids, kinds) {
+ 	sids = sids.filter((sid) => uci.get('homeproxy', sid));
+ 	if (!sids.length)
+@@ -73,7 +86,7 @@ function runNodeTests(sids, kinds) {
+ 	for (let sid of sids) {
+ 		nodeDelays[sid] = Object.assign({}, nodeDelays[sid] || {}, { busy: true });
+ 		for (let k of kinds) {
+-			delete nodeDelays[sid][k];
++			delete nodeDelays[sid][(k === 'exit') ? 'ip' : k];
+ 			if (k === 'http')
+ 				delete nodeDelays[sid].real;
+ 		}
+@@ -102,6 +115,10 @@ function runNodeTests(sids, kinds) {
+ 						d.tcp = r.tcp ?? null;
+ 						d.ping = r.ping ?? null;
+ 						d.tcp_error = r.error;
++					} else if (k === 'exit') {
++						d.ip = r.ip ?? null;
++						d.country = r.country;
++						d.ip_error = r.error;
+ 					} else {
+ 						d.http = r.http ?? null;
+ 						d.real = r.real ?? null;
+@@ -753,6 +770,11 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+ 				'class': 'btn cbi-button cbi-button-action',
+ 				'click': ui.createHandlerFn(this, () => runNodeTests(cfgsections, [ 'http' ]))
+ 			}, [ _('HTTP and real delay of all') ]),
++			E('button', {
++				'class': 'btn cbi-button cbi-button-action',
++				'title': _('The address and the country sites see for a connection through the node. Asked from www.cloudflare.com through each node, only with this button. A server that sends sites different ways may show another address to another site.'),
++				'click': ui.createHandlerFn(this, () => runNodeTests(cfgsections, [ 'exit' ]))
++			}, [ _('Exit address of all') ]),
+ 			E('small', {}, _('TCP: a connection to the server of the node, without its protocol; for a node over UDP (Hysteria, TUIC, WireGuard) an ICMP ping of the server instead. HTTP: a request through the node with a new connection, the handshake of the node too (as URLTest measures). Real: the same request again over that connection, the time of data through the node. From the router, not from a client; the nodes need not be in use.'))
+ 		]);
+ 		const add = (el) => {
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index e3071e4..9d8ba31 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -5897,3 +5897,12 @@ msgstr "Отправляется серверу подписки в заголо
+ 
+ msgid "6 to 128 Latin letters, digits and signs without spaces"
+ msgstr "от 6 до 128 латинских букв, цифр и знаков без пробелов"
++
++msgid "exit:"
++msgstr "выход:"
++
++msgid "Exit address of all"
++msgstr "Внешний адрес всех"
++
++msgid "The address and the country sites see for a connection through the node. Asked from www.cloudflare.com through each node, only with this button. A server that sends sites different ways may show another address to another site."
++msgstr "Адрес и страна, которые видят сайты при соединении через узел. Запрашиваются у www.cloudflare.com через каждый узел, только по этой кнопке. Если сервер отправляет разные сайты разными путями, другой сайт может увидеть другой адрес."
+diff --git a/root/etc/homeproxy/scripts/node_test.sh b/root/etc/homeproxy/scripts/node_test.sh
+index 964e2e4..065905e 100644
+--- a/root/etc/homeproxy/scripts/node_test.sh
++++ b/root/etc/homeproxy/scripts/node_test.sh
+@@ -18,6 +18,9 @@
+ #                               request with a new connection (the handshake
+ #                               of the node too), the second one over it;
+ #                               no second one after a first without an answer
++#   <tag> exit                  <url> once through the node: a page of lines
++#                               "name=value" with the address (ip) and the
++#                               country (loc) the request came from
+ # The result file gets "<tag> <test> <curl exit code> <curl values>".
+ 
+ CONF="$1"
+@@ -66,6 +69,14 @@ while read -r tag kind host hport; do
+ 		) &
+ 		PIDS="$PIDS $!"
+ 		;;
++	exit)
++		(
++			r="$(curl -fs --noproxy '' --max-time 8 --max-filesize 4096 -x "socks5h://$tag:$tag@127.0.0.1:$PORT" "$URL")"
++			code="$?"
++			echo "$tag exit $code $(echo "$r" | sed -n 's/^ip=//p') $(echo "$r" | sed -n 's/^loc=//p')" >> "$OUT"
++		) &
++		PIDS="$PIDS $!"
++		;;
+ 	esac
+ done
+ 
+diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
+index 3ce9933..d084eee 100644
+--- a/root/usr/share/rpcd/ucode/luci.homeproxy
++++ b/root/usr/share/rpcd/ucode/luci.homeproxy
+@@ -523,6 +523,8 @@ function snapshots_state() {
+  * configuration with the nodes (HP_NODE_TEST), node_test.sh runs it in a
+  * sing-box of its own and measures through it. One test at a time. */
+ const NODE_TEST_URL = 'https://www.gstatic.com/generate_204';
++/* answers with the address and the country of the one who asks */
++const NODE_EXIT_URL = 'https://www.cloudflare.com/cdn-cgi/trace';
+ const NODE_TEST_UDP = [ 'hysteria', 'hysteria2', 'tuic', 'wireguard' ];
+ 
+ function node_test_config(file, port, nodes) {
+@@ -1345,7 +1347,7 @@ const methods = {
+ 		call: function(req) {
+ 			const kind = req.args?.kind;
+ 			let nodes = filter(req.args?.nodes || [], (n) => type(n) === 'string' && match(n, /^[A-Za-z0-9_]+$/));
+-			if (!(kind in [ 'tcp', 'http' ]) || !length(nodes) || length(nodes) > 40)
++			if (!(kind in [ 'tcp', 'http', 'exit' ]) || !length(nodes) || length(nodes) > 40)
+ 				return { result: false, error: 'bad request' };
+ 			if (!access('/usr/bin/curl'))
+ 				return { result: false, error: 'no curl' };
+@@ -1402,10 +1404,10 @@ const methods = {
+ 					if (kind === 'tcp')
+ 						push(tests, `${tag} tcp ${replace(cfg.address || '', /[\[\] \t]/g, '')} ${int(cfg.port) || 0}`);
+ 					else
+-						push(tests, `${tag} http`);
++						push(tests, `${tag} ${kind}`);
+ 				}
+ 				writefile(`${lock}/tests`, join('\n', tests) + '\n');
+-				system(`sh ${HP_DIR}/scripts/node_test.sh ${shellquote(file)} ${port} ${shellquote(NODE_TEST_URL)} ` +
++				system(`sh ${HP_DIR}/scripts/node_test.sh ${shellquote(file)} ${port} ${shellquote((kind === 'exit') ? NODE_EXIT_URL : NODE_TEST_URL)} ` +
+ 					`${lock}/result < ${lock}/tests`);
+ 
+ 				for (let l in split(readfile(`${lock}/result`) || '', '\n')) {
+@@ -1427,6 +1429,11 @@ const methods = {
+ 							http: int(+f[4] * 1000 + 0.5),
+ 							real: good(f[5]) ? int(+f[6] * 1000 + 0.5) : null
+ 						} : { http: null, real: null, error: (code === 28) ? 'timeout' : 'failed' };
++					} else if (f[1] === 'exit') {
++						results[m[1]] = iptoarr(f[3] || '') ? {
++							ip: f[3],
++							country: match(f[4] || '', /^[A-Z][A-Z]$/) ? f[4] : null
++						} : { ip: null, error: (code === 28) ? 'timeout' : 'failed' };
+ 					}
+ 				}
+ 				for (let n in ok)
+-- 
+2.43.0
+

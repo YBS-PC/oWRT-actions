@@ -56,10 +56,10 @@ share, 25.12 to 26.9.7 take both, newer ones refuse a client without it.
  6 files changed, 74 insertions(+), 4 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index fb4e88d..06b8efa 100644
+index aa78f1f..e5b8d8f 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
-@@ -210,7 +210,11 @@ function parseECH(config, ech) {
+@@ -227,7 +227,11 @@ function parseECH(config, ech) {
  }
  
  /* TLS and REALITY of a link: VLESS, Trojan and VMess (the same names in its
@@ -72,7 +72,7 @@ index fb4e88d..06b8efa 100644
  function parseTLS(config, get, security, features) {
  	const reality = (security === 'reality');
  
-@@ -220,6 +224,8 @@ function parseTLS(config, get, security, features) {
+@@ -237,6 +241,8 @@ function parseTLS(config, get, security, features) {
  	config.tls_reality = reality ? '1' : '0';
  	config.tls_reality_public_key = get('pbk') ? decodeURIComponent(get('pbk')) : null;
  	config.tls_reality_short_id = get('sid');
@@ -81,7 +81,7 @@ index fb4e88d..06b8efa 100644
  	config.tls_utls = (config.tls === '1') ? utlsFingerprint(get('fp'), reality, features) : null;
  	if (config.tls === '1' && !reality) {
  		if (['allowInsecure', 'insecure'].some((k) => ['1', 'true'].includes(String(get(k)))))
-@@ -1619,6 +1625,13 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+@@ -1641,6 +1647,13 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
  		o.password = true;
  		o.depends('tls_reality', '1');
  		o.modalonly = true;
@@ -95,7 +95,7 @@ index fb4e88d..06b8efa 100644
  	}
  	/* TLS config end */
  
-@@ -1729,6 +1742,7 @@ return view.extend({
+@@ -1751,6 +1764,7 @@ return view.extend({
  								let allow_insecure = uci.get(data[0], 'subscription', 'allow_insecure');
  								let packet_encoding = uci.get(data[0], 'subscription', 'packet_encoding');
  								let imported_node = 0;
@@ -104,7 +104,7 @@ index fb4e88d..06b8efa 100644
  									let config = parseShareLink(l, features);
  									if (config) {
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index e3071e4..1a8c48c 100644
+index bf46c98..c5f9d9d 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -3682,6 +3682,21 @@ msgstr "без изменений"
@@ -130,7 +130,7 @@ index e3071e4..1a8c48c 100644
  msgid "Local DNS records"
  msgstr "Локальные DNS-записи"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 3c303e4..cca7f30 100755
+index 51d224b..7c3e1e0 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
@@ -232,7 +232,7 @@ index 098d1db..902b2e6 100755
  		for (let node in nodes) {
  			let config;
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
-index 8ecd504..cddd7b0 100644
+index 694e137..33ee47c 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy
 +++ b/root/usr/share/rpcd/ucode/luci.homeproxy
 @@ -14,7 +14,7 @@ import { adguard_pausable, adguard_pause, adguard_paused, adguard_resume } from
@@ -244,7 +244,7 @@ index 8ecd504..cddd7b0 100644
  
  /* Kanged from ucode/luci */
  function shellquote(s) {
-@@ -1834,6 +1834,7 @@ const methods = {
+@@ -1841,6 +1841,7 @@ const methods = {
  			features.hp_has_tproxy = hasKernelModule('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
  			features.hp_has_tun = hasKernelModule('tun.ko') || access('/etc/modules.d/30-tun');
  			features.hp_has_xhttp = core_has_xhttp();
