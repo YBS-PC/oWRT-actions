@@ -10,16 +10,16 @@ The delay test tells that a node answers, not where its connections come out.
 each of them, in the sing-box of the delay test, and shows the address and the
 country the answer names (rpcd node_test, the new kind "exit"). Nothing is
 asked without the button. A server that sends sites different ways may show
-another address to another site, the button says so.
+another address to another site, the text beside the button says so.
 ---
- .../luci-static/resources/view/homeproxy/node.js   | 26 ++++++++++++++++++++--
- po/ru/homeproxy.po                                 |  9 ++++++++
+ .../luci-static/resources/view/homeproxy/node.js   | 28 +++++++++++++++++++---
+ po/ru/homeproxy.po                                 |  9 +++++++
  root/etc/homeproxy/scripts/node_test.sh            | 11 +++++++++
- root/usr/share/rpcd/ucode/luci.homeproxy           | 13 ++++++++---
- 4 files changed, 54 insertions(+), 5 deletions(-)
+ root/usr/share/rpcd/ucode/luci.homeproxy           | 13 +++++++---
+ 4 files changed, 55 insertions(+), 6 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index c12bb3a..b923749 100644
+index c12bb3a..bb7bb0e 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
 @@ -28,6 +28,15 @@ const callNodeTest = rpc.declare({
@@ -78,20 +78,22 @@ index c12bb3a..b923749 100644
  					} else {
  						d.http = r.http ?? null;
  						d.real = r.real ?? null;
-@@ -753,6 +770,11 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+@@ -753,7 +770,12 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
  				'class': 'btn cbi-button cbi-button-action',
  				'click': ui.createHandlerFn(this, () => runNodeTests(cfgsections, [ 'http' ]))
  			}, [ _('HTTP and real delay of all') ]),
+-			E('small', {}, _('TCP: a connection to the server of the node, without its protocol; for a node over UDP (Hysteria, TUIC, WireGuard) an ICMP ping of the server instead. HTTP: a request through the node with a new connection, the handshake of the node too (as URLTest measures). Real: the same request again over that connection, the time of data through the node. From the router, not from a client; the nodes need not be in use.'))
 +			E('button', {
 +				'class': 'btn cbi-button cbi-button-action',
-+				'title': _('The address and the country sites see for a connection through the node. Asked from www.cloudflare.com through each node, only with this button. A server that sends sites different ways may show another address to another site.'),
 +				'click': ui.createHandlerFn(this, () => runNodeTests(cfgsections, [ 'exit' ]))
 +			}, [ _('Exit address of all') ]),
- 			E('small', {}, _('TCP: a connection to the server of the node, without its protocol; for a node over UDP (Hysteria, TUIC, WireGuard) an ICMP ping of the server instead. HTTP: a request through the node with a new connection, the handshake of the node too (as URLTest measures). Real: the same request again over that connection, the time of data through the node. From the router, not from a client; the nodes need not be in use.'))
++			E('small', {}, _('TCP: a connection to the server of the node, without its protocol; for a node over UDP (Hysteria, TUIC, WireGuard) an ICMP ping of the server instead. HTTP: a request through the node with a new connection, the handshake of the node too (as URLTest measures). Real: the same request again over that connection, the time of data through the node. From the router, not from a client; the nodes need not be in use.')),
++			E('small', {}, _('Exit address: the address and the country sites see for a connection through the node, asked from www.cloudflare.com through each node, only with this button. A server that sends sites different ways may show another address to another site.'))
  		]);
  		const add = (el) => {
+ 			if (el && el.firstChild)
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index e3071e4..9d8ba31 100644
+index e3071e4..6d2731f 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -5897,3 +5897,12 @@ msgstr "Отправляется серверу подписки в заголо
@@ -105,8 +107,8 @@ index e3071e4..9d8ba31 100644
 +msgid "Exit address of all"
 +msgstr "Внешний адрес всех"
 +
-+msgid "The address and the country sites see for a connection through the node. Asked from www.cloudflare.com through each node, only with this button. A server that sends sites different ways may show another address to another site."
-+msgstr "Адрес и страна, которые видят сайты при соединении через узел. Запрашиваются у www.cloudflare.com через каждый узел, только по этой кнопке. Если сервер отправляет разные сайты разными путями, другой сайт может увидеть другой адрес."
++msgid "Exit address: the address and the country sites see for a connection through the node, asked from www.cloudflare.com through each node, only with this button. A server that sends sites different ways may show another address to another site."
++msgstr "Внешний адрес — адрес и страна, которые видят сайты при соединении через узел. Запрашивается у www.cloudflare.com через каждый узел, только по этой кнопке. Если сервер отправляет разные сайты разными путями, другой сайт может увидеть другой адрес."
 diff --git a/root/etc/homeproxy/scripts/node_test.sh b/root/etc/homeproxy/scripts/node_test.sh
 index 964e2e4..065905e 100644
 --- a/root/etc/homeproxy/scripts/node_test.sh

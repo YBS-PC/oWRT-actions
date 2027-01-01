@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 01 Jan 2027 21:00:00 +0000
+Subject: [PATCH] fix: the status of the service at once
+Requires: 027-adguard-rule-sets 068-skip-broken-entries
+
+"HomeProxy (sing-box v...) RUNNING" came some seconds after the page. LuCI
+calls at once only the first function given to poll: this was the one of the
+status, until the column "Traffic" (097) asked before it. The others wait for
+the next round, up to 5 s.
+
+The status is asked for together with the other data of the page and is there
+as soon as the page is, whatever else is polled. The same on the page of the
+server. It is renewed every 5 s as before.
+---
+ htdocs/luci-static/resources/view/homeproxy/client.js | 19 +++++++++++--------
+ htdocs/luci-static/resources/view/homeproxy/server.js | 18 ++++++++++--------
+ 2 files changed, 21 insertions(+), 16 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index f3479b8..53d095a 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -254,7 +254,8 @@ return view.extend({
+ 			uci.load('homeproxy'),
+ 			hp.getBuiltinFeatures(),
+ 			network.getHostHints(),
+-			L.resolveDefault(callAdguardStatus(), {})
++			L.resolveDefault(callAdguardStatus(), {}),
++			getServiceStatus()
+ 		]);
+ 	},
+ 
+@@ -309,12 +310,14 @@ return view.extend({
+ 
+ 		s = m.section(form.TypedSection);
+ 		s.render = function () {
+-			poll.add(function () {
+-				return L.resolveDefault(getServiceStatus()).then((res) => {
+-					let view = document.getElementById('service_status');
+-					view.innerHTML = renderStatus(res, features.version);
+-				});
+-			});
++			/* the first status comes with the page: the poll may wait for its
++			 * next round (5 s) */
++			const service_status = E('p', { id: 'service_status' }, renderStatus(data[4], features.version));
++			poll.add(() => getServiceStatus().then((res) => {
++				/* kept for a form that is drawn again */
++				data[4] = res;
++				service_status.innerHTML = renderStatus(res, features.version);
++			}));
+ 			const switched_off = E('div');
+ 			const update = () => L.resolveDefault(callSwitchedOff(), {}).then((res) => {
+ 				dom.content(switched_off, renderSwitchedOff(res));
+@@ -326,7 +329,7 @@ return view.extend({
+ 			poll.add(update);
+ 
+ 			return E('div', { class: 'cbi-section', id: 'status_bar' }, [
+-					E('p', { id: 'service_status' }, _('Collecting data...')),
++					service_status,
+ 					switched_off
+ 			]);
+ 		}
+diff --git a/htdocs/luci-static/resources/view/homeproxy/server.js b/htdocs/luci-static/resources/view/homeproxy/server.js
+index bc31014..a196f99 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/server.js
++++ b/htdocs/luci-static/resources/view/homeproxy/server.js
+@@ -118,7 +118,8 @@ return view.extend({
+ 	load() {
+ 		return Promise.all([
+ 			uci.load('homeproxy'),
+-			hp.getBuiltinFeatures()
++			hp.getBuiltinFeatures(),
++			getServiceStatus()
+ 		]);
+ 	},
+ 
+@@ -131,15 +132,16 @@ return view.extend({
+ 
+ 		s = m.section(form.TypedSection);
+ 		s.render = function() {
+-			poll.add(() => {
+-				return L.resolveDefault(getServiceStatus()).then((res) => {
+-					let view = document.getElementById('service_status');
+-					view.innerHTML = renderStatus(res, features.version);
+-				});
+-			});
++			/* the first status comes with the page */
++			const service_status = E('p', { id: 'service_status' }, renderStatus(data[2], features.version));
++			poll.add(() => getServiceStatus().then((res) => {
++				/* kept for a form that is drawn again */
++				data[2] = res;
++				service_status.innerHTML = renderStatus(res, features.version);
++			}));
+ 
+ 			return E('div', { class: 'cbi-section', id: 'status_bar' }, [
+-					E('p', { id: 'service_status' }, _('Collecting data...'))
++					service_status
+ 			]);
+ 		}
+ 
+-- 
+2.43.0
+

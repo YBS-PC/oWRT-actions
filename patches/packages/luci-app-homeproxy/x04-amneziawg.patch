@@ -42,7 +42,7 @@ settings gets no answer from the same server.
  5 files changed, 279 insertions(+), 9 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index f2e6a17..c3cadfd 100644
+index e89c1f8..d6e41ad 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
 @@ -700,6 +700,99 @@ function parseShareLink(uri, features) {
@@ -230,10 +230,10 @@ index f2e6a17..c3cadfd 100644
  							if (confs.length)
  								input_links = input_links.filter((l) => l.match(/^\s*[\w+.-]+:\/\//));
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 16ac261..b6a8f23 100644
+index c5c856c..ad51971 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -5948,3 +5948,33 @@ msgstr "Этот sing-box его не поддерживает, нужен sing-
+@@ -5924,3 +5924,33 @@ msgstr "Этот sing-box его не поддерживает, нужен sing-
  
  msgid "mlkem768x25519plus.<mode>.<0rtt or 1rtt>.<key>"
  msgstr "mlkem768x25519plus.<режим>.<0rtt или 1rtt>.<ключ>"

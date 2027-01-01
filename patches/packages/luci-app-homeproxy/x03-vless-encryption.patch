@@ -34,7 +34,7 @@ REALITY, TLS and without, with and without the vision flow.
  6 files changed, 61 insertions(+), 4 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index e5b8d8f..f2e6a17 100644
+index 36a2318..e89c1f8 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
 @@ -266,6 +266,10 @@ function unsupportedMask(fm, type) {
@@ -79,10 +79,10 @@ index e5b8d8f..f2e6a17 100644
  		_('Legacy protocol support (VMess MD5 Authentication) is provided for compatibility purposes only, use of alterId > 1 is not recommended.'));
  	o.datatype = 'uinteger';
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index c5f9d9d..16ac261 100644
+index 435e860..c5c856c 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -5936,3 +5936,15 @@ msgstr "Порт прокси (%s)"
+@@ -5912,3 +5912,15 @@ msgstr "Порт прокси (%s)"
  
  msgid "Redirected traffic"
  msgstr "Перехваченный трафик"

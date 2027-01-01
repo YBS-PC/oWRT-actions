@@ -1,0 +1,487 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 01 Jan 2027 21:10:00 +0000
+Subject: [PATCH] fix: hints that were wrong, out of date or said nothing
+Requires: 045-dns-journal-options
+
+Texts only, the settings and the configuration are the same.
+
+- Wrong: "Cipher suites" told about elliptic curves, "Default DNS strategy"
+  about the address of a server, the DNS journal about 1000 queries (the
+  number is an option since 045).
+- Said only the name of the field again: test tolerance, idle timeout, early
+  data, update interval of a rule set, "Disable dns cache" of a DNS rule.
+- Left something out: connections to ports that are not in "Routing ports" go
+  past sing-box, conditions by process see only programs of the router, what
+  "Block" of the journal does without a rule set, seconds as the unit.
+- Russian: the same, one spelling of "cache", three clumsy sentences.
+---
+ .../luci-static/resources/view/homeproxy/client.js |  32 +++---
+ .../luci-static/resources/view/homeproxy/node.js   |   4 +-
+ .../luci-static/resources/view/homeproxy/server.js |   6 +-
+ po/ru/homeproxy.po                                 | 112 ++++++++-------------
+ 4 files changed, 62 insertions(+), 92 deletions(-)
+
+diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
+index 53d095a..84e772b 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/client.js
++++ b/htdocs/luci-static/resources/view/homeproxy/client.js
+@@ -404,7 +404,7 @@ return view.extend({
+ 		o.depends('main_node', 'fallback');
+ 
+ 		o = s.taboption('routing', form.Value, 'main_urltest_tolerance', _('Test tolerance'),
+-			_('The test tolerance in milliseconds.') + '<br/>' +
++			_('In milliseconds. While the node in use answers, the group goes over to another one only when that is faster by more than this. 0 is the same as empty.') + '<br/>' +
+ 			_('Up to 50000: sing-box adds it to the delay in 16 bits, larger values wrap around.'));
+ 		o.datatype = 'range(0,50000)';
+ 		o.placeholder = '50';
+@@ -435,7 +435,7 @@ return view.extend({
+ 		o.depends('main_udp_node', 'urltest');
+ 
+ 		o = s.taboption('routing', form.Value, 'main_udp_urltest_tolerance', _('Test tolerance'),
+-			_('The test tolerance in milliseconds.') + '<br/>' +
++			_('In milliseconds. While the node in use answers, the group goes over to another one only when that is faster by more than this. 0 is the same as empty.') + '<br/>' +
+ 			_('Up to 50000: sing-box adds it to the delay in 16 bits, larger values wrap around.'));
+ 		o.datatype = 'range(0,50000)';
+ 		o.placeholder = '50';
+@@ -571,7 +571,7 @@ return view.extend({
+ 		}
+ 
+ 		o = s.taboption('routing', form.Value, 'routing_port', _('Routing ports'),
+-			_('Specify target ports to be proxied. Multiple ports must be separated by commas.'));
++			_('Specify target ports to be proxied. Multiple ports must be separated by commas. Connections to other ports go past sing-box, no routing rule applies to them (not so for the devices in the gaming mode).'));
+ 		o.value('', _('All ports'));
+ 		o.value('common', _('Common ports only (bypass P2P traffic)'));
+ 		o.validate = function(section_id, value) {
+@@ -888,7 +888,7 @@ return view.extend({
+ 		so.modalonly = true;
+ 
+ 		so = ss.option(form.Value, 'urltest_tolerance', _('Test tolerance'),
+-			_('The test tolerance in milliseconds.') + '<br/>' +
++			_('In milliseconds. While the node in use answers, the group goes over to another one only when that is faster by more than this. 0 is the same as empty.') + '<br/>' +
+ 			_('Up to 50000: sing-box adds it to the delay in 16 bits, larger values wrap around.'));
+ 		so.datatype = 'range(0,50000)';
+ 		so.placeholder = '50';
+@@ -896,7 +896,7 @@ return view.extend({
+ 		so.modalonly = true;
+ 
+ 		so = ss.option(form.Value, 'urltest_idle_timeout', _('Idle timeout'),
+-			_('The idle timeout in seconds.'));
++			_('In seconds. When no new connection has come to the group for this long, its nodes are no longer tested, until the next one.'));
+ 		so.datatype = 'uinteger';
+ 		so.placeholder = '1800';
+ 		so.depends('node', 'urltest');
+@@ -1269,15 +1269,15 @@ return view.extend({
+ 		so.modalonly = true;
+ 
+ 		so = ss.taboption('fields_process', form.DynamicList, 'process_name', _('Process name'),
+-			_('Match process name.'));
++			_('Match process name. Only for programs of the router itself: it does not know those of the devices.'));
+ 		so.modalonly = true;
+ 
+ 		so = ss.taboption('fields_process', form.DynamicList, 'process_path', _('Process path'),
+-			_('Match process path.'));
++			_('Match process path. Only for programs of the router itself.'));
+ 		so.modalonly = true;
+ 
+ 		so = ss.taboption('fields_process', form.DynamicList, 'process_path_regex', _('Process path (regex)'),
+-			_('Match process path using regular expression.'));
++			_('Match process path using regular expression. Only for programs of the router itself.'));
+ 		so.modalonly = true;
+ 		/* Routing rules end */
+ 
+@@ -1288,7 +1288,7 @@ return view.extend({
+ 
+ 		ss = o.subsection;
+ 		so = ss.option(form.ListValue, 'default_strategy', _('Default DNS strategy'),
+-			_('The DNS strategy for resolving the domain name in the address.'));
++			_('Which addresses DNS gives: with "IPv4 only" a query for IPv6 addresses gets an empty answer, with "IPv6 only" one for IPv4 addresses does. A DNS rule may have a strategy of its own, but what is refused here it usually does not allow again.'));
+ 		for (let i in hp.dns_strategy)
+ 			so.value(i, hp.dns_strategy[i]);
+ 
+@@ -1435,10 +1435,10 @@ return view.extend({
+ 			_('Queries of DNS service discovery (<code>b._dns-sd._udp.</code>, <code>lb._dns-sd._udp.</code> and the like, also for the reverse zones of the addresses of a device) get NXDOMAIN at once, before all DNS rules. Devices ask them for every domain and address they have, and the DNS servers have nothing for them. Service discovery in LAN (mDNS) does not use the DNS server and is not affected. Reverse lookups of LAN addresses go to dnsmasq anyway when the DNS server of LAN is on.'));
+ 
+ 		so = ss.option(form.Flag, 'journal', _('DNS journal'),
+-			_('Keep the last 1000 DNS queries of the clients with the DNS rule that decided, on the page DNS Status, with buttons that add a rule for the domain. sing-box then writes its debug log for it (through the Clash API, on 127.0.0.1 when it is not set), which costs some CPU. Through dnsmasq every query comes from the router; the clients are seen when sing-box is the DNS server of LAN.'));
++			_('Keep the last DNS queries of the clients (how many: "Size of the DNS journal" below) with the DNS rule that decided, on the page DNS Status, with buttons that add a rule for the domain. sing-box then writes its debug log for it (through the Clash API, on 127.0.0.1 when it is not set), which costs some CPU. Through dnsmasq every query comes from the router; the clients are seen when sing-box is the DNS server of LAN.'));
+ 
+ 		so = ss.option(form.ListValue, 'journal_ruleset', _('Rule set for blocking'),
+-			_('The button "Block" of the DNS journal adds the domain here. By default: the first rule set of the type "Rules in the settings" of a DNS rule that blocks.'));
++			_('The button "Block" of the DNS journal adds the domain here. By default: the first rule set of the type "Rules in the settings" of a DNS rule that blocks; when there is none, the button makes a rule set and a DNS rule "DNS journal: blocked".'));
+ 		so.value('', _('Default'));
+ 		so.load = function(section_id) {
+ 			delete this.keylist;
+@@ -1797,7 +1797,7 @@ return view.extend({
+ 		so.modalonly = true;
+ 
+ 		so = ss.taboption('field_other', form.Flag, 'dns_disable_cache', _('Disable dns cache'),
+-			_('Disable cache and save cache in this query.'));
++			_('The answers to the queries of this rule are neither taken from the cache nor kept in it.'));
+ 		so.depends('action', 'route');
+ 		so.depends('action', 'route-options');
+ 		so.modalonly = true;
+@@ -1917,15 +1917,15 @@ return view.extend({
+ 		so.modalonly = true;
+ 
+ 		so = ss.taboption('fields_process', form.DynamicList, 'process_name', _('Process name'),
+-			_('Match process name.'));
++			_('Match process name. Only for programs of the router itself: it does not know those of the devices.'));
+ 		so.modalonly = true;
+ 
+ 		so = ss.taboption('fields_process', form.DynamicList, 'process_path', _('Process path'),
+-			_('Match process path.'));
++			_('Match process path. Only for programs of the router itself.'));
+ 		so.modalonly = true;
+ 
+ 		so = ss.taboption('fields_process', form.DynamicList, 'process_path_regex', _('Process path (regex)'),
+-			_('Match process path using regular expression.'));
++			_('Match process path using regular expression. Only for programs of the router itself.'));
+ 		so.modalonly = true;
+ 		/* DNS rules end */
+ 		/* Custom routing settings end */
+@@ -2109,7 +2109,7 @@ return view.extend({
+ 		so.depends({ 'type': 'list', 'list_url': /./ });
+ 
+ 		so = ss.option(form.Value, 'update_interval', _('Update interval'),
+-			_('Update interval of rule set.'));
++			_('For example <code>12h</code> or <code>1d</code>. The rule set is downloaded again when its copy is older than this; HomeProxy looks once an hour.'));
+ 		so.placeholder = '1d';
+ 		so.depends('type', 'remote');
+ 		so.depends({ 'type': 'list', 'list_url': /./ });
+diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
+index bb7bb0e..0eef449 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/node.js
++++ b/htdocs/luci-static/resources/view/homeproxy/node.js
+@@ -1242,7 +1242,7 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+ 	o.modalonly = true;
+ 
+ 	o = s.option(form.Value, 'websocket_early_data', _('Early data'),
+-		_('Allowed payload size is in the request.'));
++		_('How many bytes of data may go along with the request that opens the connection. Empty or 0: off.'));
+ 	o.datatype = 'uinteger';
+ 	o.value('2048');
+ 	o.depends('transport', 'ws');
+@@ -1433,7 +1433,7 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+ 	o.modalonly = true;
+ 
+ 	o = s.option(hp.CBIStaticList, 'tls_cipher_suites', _('Cipher suites'),
+-		_('The elliptic curves that will be used in an ECDHE handshake, in preference order. If empty, the default will be used.'));
++		_('The cipher suites allowed for TLS 1.0–1.2. If empty, the default will be used. TLS 1.3 takes its own: <code>TLS_AES_...</code> and <code>TLS_CHACHA20_...</code> of the list change nothing, and with only these chosen TLS 1.2 does not work.'));
+ 	for (let i of hp.tls_cipher_suites)
+ 		o.value(i);
+ 	o.depends('tls', '1');
+diff --git a/htdocs/luci-static/resources/view/homeproxy/server.js b/htdocs/luci-static/resources/view/homeproxy/server.js
+index a196f99..f40358c 100644
+--- a/htdocs/luci-static/resources/view/homeproxy/server.js
++++ b/htdocs/luci-static/resources/view/homeproxy/server.js
+@@ -481,7 +481,7 @@ return view.extend({
+ 		o.modalonly = true;
+ 
+ 		o = s.option(form.Value, 'websocket_early_data', _('Early data'),
+-			_('Allowed payload size is in the request.'));
++			_('How many bytes of data may go along with the request that opens the connection. Empty or 0: off.'));
+ 		o.datatype = 'uinteger';
+ 		o.value('2048');
+ 		o.depends('transport', 'ws');
+@@ -586,7 +586,7 @@ return view.extend({
+ 		o.modalonly = true;
+ 
+ 		o = s.option(hp.CBIStaticList, 'tls_cipher_suites', _('Cipher suites'),
+-			_('The elliptic curves that will be used in an ECDHE handshake, in preference order. If empty, the default will be used.'));
++			_('The cipher suites allowed for TLS 1.0–1.2. If empty, the default will be used. TLS 1.3 takes its own: <code>TLS_AES_...</code> and <code>TLS_CHACHA20_...</code> of the list change nothing, and with only these chosen TLS 1.2 does not work.'));
+ 		for (let i of hp.tls_cipher_suites)
+ 			o.value(i);
+ 		o.depends('tls', '1');
+@@ -739,7 +739,7 @@ return view.extend({
+ 		o.modalonly = true;
+ 
+ 		o = s.option(form.Value, 'tls_reality_max_time_difference', _('Max time difference'),
+-			_('The maximum time difference between the server and the client.'));
++			_('The maximum time difference between the server and the client, in seconds.'));
+ 		o.depends('tls_reality', '1');
+ 		o.modalonly = true;
+ 
+diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
+index d3f3411..f40bc6b 100644
+--- a/po/ru/homeproxy.po
++++ b/po/ru/homeproxy.po
+@@ -28,9 +28,7 @@ msgstr "4 или 6. Без ограничений, если пусто."
+ msgid ""
+ "<code>%s</code> will be temporarily overwritten to <code>%s</code> after 50 "
+ "triggers in 30s if not enabled."
+-msgstr ""
+-"<code>%s</code> будет временно переключён на <code>%s</code> после 50 "
+-"срабатываний за 30 с., если не включено."
++msgstr "Если не включено, после 50 срабатываний за 30 с <code>%s</code> временно заменяется на <code>%s</code>."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/node.js:967
+ msgid ""
+@@ -162,8 +160,8 @@ msgstr ""
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/node.js:948
+ #: htdocs/luci-static/resources/view/homeproxy/server.js:482
+-msgid "Allowed payload size is in the request."
+-msgstr "Допустимый размер полезной нагрузки указан в запросе."
++msgid "How many bytes of data may go along with the request that opens the connection. Empty or 0: off."
++msgstr "Сколько байт данных можно передать сразу в запросе, который открывает соединение. Пусто или 0 — выключено."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js:95
+ msgid "Already at the latest version."
+@@ -572,11 +570,11 @@ msgstr "Отключить (сервис)"
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:787
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:899
+ msgid "Disable DNS cache"
+-msgstr "Отключить кэш DNS"
++msgstr "Отключить кеш DNS"
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:788
+ msgid "Disable DNS cache in this query."
+-msgstr "Отключить кэш DNS для этого запроса."
++msgstr "Отключить кеш DNS для этого запроса."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/server.js:670
+ msgid "Disable HTTP challenge"
+@@ -596,16 +594,16 @@ msgid "Disable UDP domain unmapping"
+ msgstr "Отключить UDP domain unmapping"
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:1182
+-msgid "Disable cache and save cache in this query."
+-msgstr "Отключить кэш и сохранить кэш в этом запросе."
++msgid "The answers to the queries of this rule are neither taken from the cache nor kept in it."
++msgstr "Ответы на запросы этого правила не берутся из кеша и не сохраняются в нём."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:901
+ msgid "Disable cache expire"
+-msgstr "Отключить истечение срока кэша"
++msgstr "Отключить истечение срока кеша"
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:1181
+ msgid "Disable dns cache"
+-msgstr "Отключить кэш DNS"
++msgstr "Отключить кеш DNS"
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/node.js:670
+ #: htdocs/luci-static/resources/view/homeproxy/server.js:322
+@@ -1262,7 +1260,7 @@ msgstr ""
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:904
+ msgid "Independent cache per server"
+-msgstr "Независимый кэш для каждого сервера"
++msgstr "Независимый кеш для каждого сервера"
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js:137
+ msgid "Info"
+@@ -1427,7 +1425,7 @@ msgid ""
+ "Make each DNS server's cache independent for special purposes. If enabled, "
+ "will slightly degrade performance."
+ msgstr ""
+-"Сделать кэш каждого DNS-сервера независимым для специальных целей. При "
++"Сделать кеш каждого DNS-сервера независимым для специальных целей. При "
+ "включении производительность незначительно снизится."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/server.js:331
+@@ -1491,18 +1489,18 @@ msgstr "Сопоставлять частный исходный IP"
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:859
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:1297
+-msgid "Match process name."
+-msgstr "Сопоставлять имя процесса."
++msgid "Match process name. Only for programs of the router itself: it does not know those of the devices."
++msgstr "Сопоставлять имя процесса. Только для программ самого роутера: какая программа работает на устройстве, он не знает."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:867
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:1305
+-msgid "Match process path using regular expression."
+-msgstr "Сопоставлять путь процесса по регулярному выражению."
++msgid "Match process path using regular expression. Only for programs of the router itself."
++msgstr "Сопоставлять путь процесса по регулярному выражению. Только для программ самого роутера."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:863
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:1301
+-msgid "Match process path."
+-msgstr "Сопоставлять путь процесса."
++msgid "Match process path. Only for programs of the router itself."
++msgstr "Сопоставлять путь процесса. Только для программ самого роутера."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:1096
+ msgid "Match query type."
+@@ -2367,12 +2365,8 @@ msgstr ""
+ "получен в течение указанного таймаута, соединение будет закрыто."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:265
+-msgid ""
+-"Specify target ports to be proxied. Multiple ports must be separated by "
+-"commas."
+-msgstr ""
+-"Укажите целевые порты для проксирования. Несколько портов должны быть "
+-"разделены запятыми."
++msgid "Specify target ports to be proxied. Multiple ports must be separated by commas. Connections to other ports go past sing-box, no routing rule applies to them (not so for the devices in the gaming mode)."
++msgstr "Укажите целевые порты для проксирования. Несколько портов должны быть разделены запятыми. Соединения с другими портами идут мимо sing-box, правила маршрутизации на них не действуют (кроме устройств в игровом режиме)."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:913
+ msgid "Store RDRC"
+@@ -2498,9 +2492,7 @@ msgstr "Фрагментация записей TLS"
+ msgid ""
+ "Tag of a another server to resolve the domain name in the address. Required "
+ "if address contains domain."
+-msgstr ""
+-"Тег другого сервера для резолвинга доменного имени в адресе. Обязателен если "
+-"адрес содержит домен."
++msgstr "Тег другого сервера для резолвинга доменного имени в адресе. Обязателен, если адрес содержит домен."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:1028
+ msgid "Tag of an outbound for connecting to the dns server."
+@@ -2565,8 +2557,8 @@ msgid "The ACME CA provider to use."
+ msgstr "Используемый провайдер CA для ACME."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:878
+-msgid "The DNS strategy for resolving the domain name in the address."
+-msgstr "Стратегия DNS для резолвинга доменного имени в адресе."
++msgid "Which addresses DNS gives: with \"IPv4 only\" a query for IPv6 addresses gets an empty answer, with \"IPv6 only\" one for IPv4 addresses does. A DNS rule may have a strategy of its own, but what is refused here it usually does not allow again."
++msgstr "Какие адреса отдаёт DNS: с «Только IPv4» запрос адреса IPv6 получает пустой ответ, с «Только IPv6» — запрос адреса IPv4. У DNS-правила может быть своя стратегия, но запрет, заданный здесь, она обычно не снимает."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/node.js:664
+ #: htdocs/luci-static/resources/view/homeproxy/server.js:308
+@@ -2651,12 +2643,8 @@ msgstr "Стратегия домена для резолвинга доменн
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/node.js:1186
+ #: htdocs/luci-static/resources/view/homeproxy/server.js:587
+-msgid ""
+-"The elliptic curves that will be used in an ECDHE handshake, in preference "
+-"order. If empty, the default will be used."
+-msgstr ""
+-"Эллиптические кривые, используемые при рукопожатии ECDHE, в порядке "
+-"предпочтения. Если пусто, будут использованы значения по умолчанию."
++msgid "The cipher suites allowed for TLS 1.0–1.2. If empty, the default will be used. TLS 1.3 takes its own: <code>TLS_AES_...</code> and <code>TLS_CHACHA20_...</code> of the list change nothing, and with only these chosen TLS 1.2 does not work."
++msgstr "Наборы шифров, разрешённые для TLS 1.0–1.2. Если пусто, используются наборы по умолчанию. TLS 1.3 выбирает сам: <code>TLS_AES_...</code> и <code>TLS_CHACHA20_...</code> из списка ничего не меняют, а если выбраны только они, TLS 1.2 не работает."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/server.js:613
+ msgid ""
+@@ -2675,8 +2663,8 @@ msgstr ""
+ "может автоматически определить время ожидания."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:554
+-msgid "The idle timeout in seconds."
+-msgstr "Таймаут простоя в секундах."
++msgid "In seconds. When no new connection has come to the group for this long, its nodes are no longer tested, until the next one."
++msgstr "В секундах. Если через группу столько времени не открывалось новых соединений, её узлы больше не проверяются — до следующего соединения."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/node.js:851
+ msgid ""
+@@ -2700,8 +2688,8 @@ msgstr ""
+ "разрешено открывать узлу."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/server.js:740
+-msgid "The maximum time difference between the server and the client."
+-msgstr "Максимальная разница во времени между сервером и клиентом."
++msgid "The maximum time difference between the server and the client, in seconds."
++msgstr "Максимальная разница во времени между сервером и клиентом, в секундах."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/node.js:1170
+ #: htdocs/luci-static/resources/view/homeproxy/server.js:571
+@@ -2771,8 +2759,8 @@ msgstr "Интервал тестирования в секундах."
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:145
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:174
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:547
+-msgid "The test tolerance in milliseconds."
+-msgstr "Допуск теста в миллисекундах."
++msgid "In milliseconds. While the node in use answers, the group goes over to another one only when that is faster by more than this. 0 is the same as empty."
++msgstr "В миллисекундах. Пока текущий узел отвечает, группа переходит на другой, только если тот быстрее больше чем на это время. 0 — то же, что пусто."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/node.js:880
+ #: htdocs/luci-static/resources/view/homeproxy/server.js:465
+@@ -2798,9 +2786,7 @@ msgstr ""
+ msgid ""
+ "This is the TUIC port of the UDP over TCP protocol, designed to provide a "
+ "QUIC stream based UDP relay mode that TUIC does not provide."
+-msgstr ""
+-"Это порт TUIC протокола UDP over TCP, разработанный для обеспечения режима "
+-"ретрансляции UDP на основе потока QUIC, которого TUIC не предоставляет."
++msgstr "Вариант протокола UDP over TCP для TUIC: UDP передаётся в потоках QUIC, чего сам TUIC не умеет."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:188
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:223
+@@ -2948,8 +2934,8 @@ msgid "Update interval"
+ msgstr "Интервал обновления"
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js:1393
+-msgid "Update interval of rule set."
+-msgstr "Интервал обновления набора правил."
++msgid "For example <code>12h</code> or <code>1d</code>. The rule set is downloaded again when its copy is older than this; HomeProxy looks once an hour."
++msgstr "Например, <code>12h</code> или <code>1d</code>. Набор скачивается заново, когда его копия старше; HomeProxy проверяет это раз в час."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/node.js:1525
+ msgid "Update nodes from subscriptions"
+@@ -3500,19 +3486,8 @@ msgid "HomeProxy reloads to take the new rule set."
+ msgstr "HomeProxy перезапускается, чтобы подключить новый набор правил."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+-msgid ""
+-"Keep the last 1000 DNS queries of the clients with the DNS rule that "
+-"decided, on the page DNS Status, with buttons that add a rule for the "
+-"domain. sing-box then writes its debug log for it (through the Clash API, on "
+-"127.0.0.1 when it is not set), which costs some CPU. Through dnsmasq every "
+-"query comes from the router; the clients are seen when sing-box is the DNS "
+-"server of LAN."
+-msgstr ""
+-"Хранить последние 1000 DNS-запросов клиентов с DNS-правилом, которое их "
+-"решило, на странице «Состояние DNS», с кнопками, добавляющими правило для "
+-"домена. Для этого sing-box пишет отладочный журнал (через Clash API; если он "
+-"не задан — на 127.0.0.1), это немного нагружает процессор. Через dnsmasq все "
+-"запросы приходят от роутера; клиенты видны, когда sing-box — DNS-сервер LAN."
++msgid "Keep the last DNS queries of the clients (how many: \"Size of the DNS journal\" below) with the DNS rule that decided, on the page DNS Status, with buttons that add a rule for the domain. sing-box then writes its debug log for it (through the Clash API, on 127.0.0.1 when it is not set), which costs some CPU. Through dnsmasq every query comes from the router; the clients are seen when sing-box is the DNS server of LAN."
++msgstr "Хранить последние DNS-запросы клиентов (сколько — в поле «Размер журнала DNS» ниже) с DNS-правилом, которое их решило, на странице «Состояние DNS», с кнопками, добавляющими правило для домена. Для этого sing-box пишет отладочный журнал (через Clash API; если он не задан — на 127.0.0.1), это немного нагружает процессор. Через dnsmasq все запросы приходят от роутера; клиенты видны, когда sing-box — DNS-сервер LAN."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "No queries."
+@@ -3527,13 +3502,8 @@ msgid "Rule set for blocking"
+ msgstr "Набор правил для блокировки"
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/client.js
+-msgid ""
+-"The button \"Block\" of the DNS journal adds the domain here. By default: "
+-"the first rule set of the type \"Rules in the settings\" of a DNS rule that "
+-"blocks."
+-msgstr ""
+-"Сюда кнопка «Блокировать» журнала DNS добавляет домен. По умолчанию — "
+-"первый набор типа «Правила в настройках» у DNS-правила, которое блокирует."
++msgid "The button \"Block\" of the DNS journal adds the domain here. By default: the first rule set of the type \"Rules in the settings\" of a DNS rule that blocks; when there is none, the button makes a rule set and a DNS rule \"DNS journal: blocked\"."
++msgstr "Сюда кнопка «Блокировать» журнала DNS добавляет домен. По умолчанию — первый набор типа «Правила в настройках» у DNS-правила, которое блокирует; если такого нет, кнопка создаёт набор и DNS-правило «DNS journal: blocked»."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "Time"
+@@ -5197,11 +5167,11 @@ msgstr ""
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "DNS cache"
+-msgstr "Кэш DNS"
++msgstr "Кеш DNS"
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "Of sing-box and of dnsmasq. The devices keep a cache of their own."
+-msgstr "У sing-box и у dnsmasq. У самих устройств есть ещё свой кэш."
++msgstr "У sing-box и у dnsmasq. У самих устройств есть ещё свой кеш."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid ""
+@@ -5221,14 +5191,14 @@ msgstr "sing-box не отвечает. Причина — в журналах 
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid "Only the cache of dnsmasq: sing-box does not run."
+-msgstr "Очищен только кэш dnsmasq: sing-box не работает."
++msgstr "Очищен только кеш dnsmasq: sing-box не работает."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+ msgid ""
+ "Only the cache of dnsmasq: sing-box clears its own one with the DNS journal, "
+ "the history of node switches or the Clash API on."
+ msgstr ""
+-"Очищен только кэш dnsmasq: у sing-box его можно очистить, когда включён "
++"Очищен только кеш dnsmasq: у sing-box его можно очистить, когда включён "
+ "журнал DNS, история переключений узлов или Clash API."
+ 
+ #: htdocs/luci-static/resources/view/homeproxy/status.js
+-- 
+2.43.0
+

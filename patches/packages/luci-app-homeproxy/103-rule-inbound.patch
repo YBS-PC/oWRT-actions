@@ -16,24 +16,27 @@ the field already.
 
 Without the field the configuration is the same as before.
 ---
- htdocs/luci-static/resources/view/homeproxy/client.js |  7 +++++++
- po/ru/homeproxy.po                                    | 15 +++++++++++++++
- root/etc/homeproxy/scripts/generate_client.uc         | 12 ++++++++++++
- root/etc/homeproxy/scripts/report.uc                  |  2 +-
- 4 files changed, 35 insertions(+), 1 deletion(-)
+ .../luci-static/resources/view/homeproxy/client.js  | 10 ++++++++++
+ po/ru/homeproxy.po                                  | 21 +++++++++++++++++++++
+ root/etc/homeproxy/scripts/generate_client.uc       | 12 ++++++++++++
+ root/etc/homeproxy/scripts/report.uc                |  2 +-
+ 4 files changed, 44 insertions(+), 1 deletion(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/client.js b/htdocs/luci-static/resources/view/homeproxy/client.js
-index bc0509b..0326f72 100644
+index bc0509b..f3479b8 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/client.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/client.js
-@@ -1027,6 +1027,13 @@ return view.extend({
+@@ -1027,6 +1027,16 @@ return view.extend({
  		so.depends('protocol', 'ssh');
  		so.modalonly = true;
  
++		const mixed_port = uci.get(data[0], 'infra', 'mixed_port') || '5330';
 +		so = ss.taboption('field_other', form.ListValue, 'inbound', _('Inbound'),
-+			_('Where the connection comes from. The proxy port is HTTP and SOCKS5 on the address of the router, for programs where a proxy is set by hand; downloads of homeproxy itself (rule sets) may come there too. Redirected: all other traffic of LAN and of the router.'));
++			_('Where the connection comes from. <b>Any</b>: the rule is for all traffic, as without this field.') + '<br/>' +
++			_('<b>Proxy port</b>: only programs where a proxy is set by hand: the address of the router, port %s, SOCKS5 or HTTP, without a password. So one program can go through a node of its own. Put such a rule above the others: the first one that matches is used. Downloads of rule sets by homeproxy itself may come through this port too.').format(mixed_port) + '<br/>' +
++			_('<b>Redirected traffic</b>: all the rest, the usual traffic of the devices and of the router itself.'));
 +		so.value('', _('Any'));
-+		so.value('proxy', _('Proxy port (%s)').format(uci.get(data[0], 'infra', 'mixed_port') || '5330'));
++		so.value('proxy', _('Proxy port (%s)').format(mixed_port));
 +		so.value('lan', _('Redirected traffic'));
 +		so.modalonly = true;
 +
@@ -41,19 +44,25 @@ index bc0509b..0326f72 100644
  		so.value('tcp', _('TCP'));
  		so.value('udp', _('UDP'));
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index 9d8ba31..bf46c98 100644
+index 6d2731f..d3f3411 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -5906,3 +5906,18 @@ msgstr "Внешний адрес всех"
+@@ -5906,3 +5906,24 @@ msgstr "Внешний адрес всех"
  
- msgid "The address and the country sites see for a connection through the node. Asked from www.cloudflare.com through each node, only with this button. A server that sends sites different ways may show another address to another site."
- msgstr "Адрес и страна, которые видят сайты при соединении через узел. Запрашиваются у www.cloudflare.com через каждый узел, только по этой кнопке. Если сервер отправляет разные сайты разными путями, другой сайт может увидеть другой адрес."
+ msgid "Exit address: the address and the country sites see for a connection through the node, asked from www.cloudflare.com through each node, only with this button. A server that sends sites different ways may show another address to another site."
+ msgstr "Внешний адрес — адрес и страна, которые видят сайты при соединении через узел. Запрашивается у www.cloudflare.com через каждый узел, только по этой кнопке. Если сервер отправляет разные сайты разными путями, другой сайт может увидеть другой адрес."
 +
 +msgid "Inbound"
 +msgstr "Вход"
 +
-+msgid "Where the connection comes from. The proxy port is HTTP and SOCKS5 on the address of the router, for programs where a proxy is set by hand; downloads of homeproxy itself (rule sets) may come there too. Redirected: all other traffic of LAN and of the router."
-+msgstr "Откуда пришло соединение. Порт прокси — HTTP и SOCKS5 на адресе роутера, для программ, где прокси указан вручную; через него могут идти и загрузки самого homeproxy (наборы правил). Перехваченный трафик — весь остальной трафик LAN и самого роутера."
++msgid "Where the connection comes from. <b>Any</b>: the rule is for all traffic, as without this field."
++msgstr "Откуда пришло соединение. <b>Любой</b> — правило действует на весь трафик, как и без этого поля."
++
++msgid "<b>Proxy port</b>: only programs where a proxy is set by hand: the address of the router, port %s, SOCKS5 or HTTP, without a password. So one program can go through a node of its own. Put such a rule above the others: the first one that matches is used. Downloads of rule sets by homeproxy itself may come through this port too."
++msgstr "<b>Порт прокси</b> — только программы, где вручную указан прокси: адрес роутера, порт %s, SOCKS5 или HTTP, без пароля. Так одну программу можно отправить через отдельный узел. Поставьте такое правило выше остальных: срабатывает первое подходящее. Через этот порт могут идти и загрузки наборов правил самого homeproxy."
++
++msgid "<b>Redirected traffic</b>: all the rest, the usual traffic of the devices and of the router itself."
++msgstr "<b>Перехваченный трафик</b> — всё остальное: обычный трафик устройств и самого роутера."
 +
 +msgid "Any"
 +msgstr "Любой"

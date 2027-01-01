@@ -97,7 +97,7 @@ Xray 26.12.22 and every XHTTP setting of its panel form.
  5 files changed, 457 insertions(+), 12 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index b923749..aa78f1f 100644
+index 0eef449..1dce95f 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
 @@ -146,14 +146,44 @@ function allowInsecureConfirm(ev, _section_id, value) {

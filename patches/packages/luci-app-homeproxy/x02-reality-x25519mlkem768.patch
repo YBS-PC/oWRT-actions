@@ -56,7 +56,7 @@ share, 25.12 to 26.9.7 take both, newer ones refuse a client without it.
  6 files changed, 74 insertions(+), 4 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index aa78f1f..e5b8d8f 100644
+index 1dce95f..36a2318 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
 @@ -227,7 +227,11 @@ function parseECH(config, ech) {
@@ -104,10 +104,10 @@ index aa78f1f..e5b8d8f 100644
  									let config = parseShareLink(l, features);
  									if (config) {
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index bf46c98..c5f9d9d 100644
+index f40bc6b..435e860 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
-@@ -3682,6 +3682,21 @@ msgstr "без изменений"
+@@ -3652,6 +3652,21 @@ msgstr "без изменений"
  #: htdocs/luci-static/resources/view/homeproxy/client.js
  msgid "updated"
  msgstr "обновлён"

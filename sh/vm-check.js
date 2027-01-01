@@ -130,6 +130,9 @@ function pages(node, path, out) {
 				return !v || (v.children.length > 0 && !v.querySelector(':scope > .spinning'));
 			}, null, { timeout: WAIT });
 			const ms = Date.now() - t;
+			// Строка состояния homeproxy — вместе со страницей, а не через круг опроса LuCI (5 с)
+			if (await page.evaluate(() => document.querySelector('#service_status:not(:has(strong))') != null))
+				add('строка состояния службы пуста');
 			await settle(700);
 			for (const a of await alerts())
 				add(`сообщение: ${a}`);
