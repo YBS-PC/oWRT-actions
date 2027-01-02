@@ -114,12 +114,12 @@
 | `feeds/internetdetector/` | [gSpotx2f/luci-app-internet-detector](https://github.com/gSpotx2f/luci-app-internet-detector) | [`9841b91`](https://github.com/gSpotx2f/luci-app-internet-detector/commit/9841b91e434304f2121109c2d2c4fd4b17676ee1) | 02.12.2026 |
 | `feeds/luciappbandix/` | [timsaya/luci-app-bandix](https://github.com/timsaya/luci-app-bandix) | [`108369b`](https://github.com/timsaya/luci-app-bandix/commit/108369b8da05f01296a3ed0210a2ab60809712e5) | 27.10.2026 |
 | `feeds/luciappbandixplus/` | [timsaya/luci-app-bandix-plus](https://github.com/timsaya/luci-app-bandix-plus) | [`c4f002f`](https://github.com/timsaya/luci-app-bandix-plus/commit/c4f002f74f3a0f4aeb79fb5d35f5a7bbd3392a1f) | 21.10.2026 |
-| `feeds/luciappxray/` | [yichya/luci-app-xray](https://github.com/yichya/luci-app-xray) | [`4d5a6fd`](https://github.com/yichya/luci-app-xray/commit/4d5a6fd7fc4d2fbbcd7f70f1319da06b91ec1d56) | 22.09.2026 |
+| `feeds/luciappxray/` | [yichya/luci-app-xray](https://github.com/yichya/luci-app-xray) | [`5f94371`](https://github.com/yichya/luci-app-xray/commit/5f943719973aadccae7f8dfcf72854eed3a257ac) | 23.12.2026 |
 | `feeds/netshift/` | [yandexru45/netshift](https://github.com/yandexru45/netshift) | [`ff76a7b`](https://github.com/yandexru45/netshift/commit/ff76a7b314f47381bcf309ae24b99bb7a000ec51) | 20.12.2026 |
-| `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`ca364e3`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/ca364e322c52f99135da03d5a255566d807aac3d) | 30.12.2026 |
+| `feeds/passwall2/` | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) | [`031f84f`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/031f84f6d04a628ddfbd3526fe9c59ac6f9b08b7) | 01.01.2027 |
 | `feeds/podkop/` | [itdoginfo/podkop](https://github.com/itdoginfo/podkop) | [`c654bf5`](https://github.com/itdoginfo/podkop/commit/c654bf5da75309754e3fb63b9441981db65fff68) | 24.10.2026 |
 | `feeds/tachyon/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `legacy` | [`6f93c36`](https://github.com/Dushnilin/tachyon/commit/6f93c36e8bc61286f94051aedd24e481868b51ce) | 03.12.2026 |
-| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`8d3bc7e`](https://github.com/Dushnilin/tachyon/commit/8d3bc7e941edc1c9a12f9346bfb64469dbbef38f) | 31.12.2026 |
+| `feeds/tachyon2/` | [Dushnilin/tachyon](https://github.com/Dushnilin/tachyon), ветка `main` | [`b379bf6`](https://github.com/Dushnilin/tachyon/commit/b379bf6e4c407017e1516d46b67972df07c612ee) | 02.01.2027 |
 | `packages/luci-app-commands/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`fab54ab`](https://github.com/openwrt/luci/commit/fab54ab5f11b0d8018876436bed6b9d0bd6f7b19) | 29.12.2026 |
 | `packages/luci-app-filemanager/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`397a3fe`](https://github.com/openwrt/luci/commit/397a3fe3ec07ed6a9c7860fbd3acaffd7682ef33) | 05.12.2026 |
 | `packages/luci-base/` | [openwrt/luci](https://github.com/openwrt/luci), ветка `openwrt-25.12` | [`8faf40f`](https://github.com/openwrt/luci/commit/8faf40f247e9d91a10af9f0465bc60cb9971af08) | 23.12.2026 |
@@ -519,7 +519,7 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 
 Вариант `xray`, фид [yichya/luci-app-xray](https://github.com/yichya/luci-app-xray).
 
-Патчи сняты с коммита [`4d5a6fd`](https://github.com/yichya/luci-app-xray/commit/4d5a6fd7fc4d2fbbcd7f70f1319da06b91ec1d56) от 22.09.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`5f94371`](https://github.com/yichya/luci-app-xray/commit/5f943719973aadccae7f8dfcf72854eed3a257ac) от 23.12.2026 (файл `BASE`): на нём серия ложится точно.
 
 - **001. DNS-сервер без порта и пустой FakeDNS.** Если DNS-сервер указан
   без порта (`8.8.8.8`), подставляется стандартный порт 53. Раньше
@@ -547,7 +547,7 @@ forkop 2.0 переписан почти целиком. 001 автор внёс
 
 Вариант `passwall`, фид [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2).
 
-Патчи сняты с коммита [`ca364e3`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/ca364e322c52f99135da03d5a255566d807aac3d) от 30.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`031f84f`](https://github.com/Openwrt-Passwall/openwrt-passwall2/commit/031f84f6d04a628ddfbd3526fe9c59ac6f9b08b7) от 01.01.2027 (файл `BASE`): на нём серия ложится точно.
 
 - **001. Соединения после перезапуска.** Пока passwall2 перезапускается,
   правил нет, и новые соединения из сети уходят напрямую. После запуска
@@ -690,7 +690,7 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
 выключенном входе (строка в исходнике панели `ui/`; если автор её
 изменит, панель собирается без пометки, в журнале — `::notice`).
 
-Патчи сняты с коммита [`8d3bc7e`](https://github.com/Dushnilin/tachyon/commit/8d3bc7e941edc1c9a12f9346bfb64469dbbef38f) от 31.12.2026 (файл `BASE`): на нём серия ложится точно.
+Патчи сняты с коммита [`b379bf6`](https://github.com/Dushnilin/tachyon/commit/b379bf6e4c407017e1516d46b67972df07c612ee) от 02.01.2027 (файл `BASE`): на нём серия ложится точно.
 
 - **002. Настройка «TCP BBR».** Включённая (по умолчанию), она загружала
   `sch_fq` и ставила `net.core.default_qdisc=fq` (`fq_codel` — только если
@@ -2108,14 +2108,18 @@ zapret, zapret2 и ByeDPI остаются, их настройки копиру
   x01: в официальном sing-box этого нет. *Опция* у узла WireGuard: «Настройки
   AmneziaWG», по умолчанию пусто — строки файла конфигурации, начиная с `Jc`.
   - «Импорт ссылок» (091) заполняет поле сам: из файла `.conf` или из ссылки
-    `vpn://` приложения AmneziaVPN, если в ней есть такая конфигурация.
+    `vpn://` приложения AmneziaVPN или панели 3x-ui, если в ней есть такая
+    конфигурация.
+  - Из подписки берутся ссылки `vpn://` 3x-ui. Ссылка AmneziaVPN сжата, на
+    роутере её распаковать нечем: она пропускается с записью в журнале.
   - Если в файле нет `MTU`, ставится 1280: пакеты с добавками длиннее обычных.
   - Если ядро этого не умеет, импорт объясняет причину, а готовый узел
     блокирует свой трафик с записью в журнале, остальные работают.
   - Неверные значения форма и импорт не принимают. Если такое попало в
     настройки иначе, блокируется трафик только этого узла: без проверки
     sing-box с ним не запустился бы совсем.
-  - Проверены соединения с сервером amneziawg-go: настройки версий 1, 2 и 3.
+  - Проверены соединения с сервером amneziawg-go (настройки версий 1, 2 и 3) и
+    с подключениями AmneziaWG в 3x-ui, взятыми из её подписки.
 
 ### Re:HomeProxy — `packages/luci-app-re-homeproxy/` (6)
 

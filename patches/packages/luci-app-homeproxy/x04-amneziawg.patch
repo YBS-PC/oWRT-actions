@@ -15,7 +15,10 @@ sing-box-extended has these settings, the official sing-box does not.
   Jc to I5 of versions 1 to 2 and the settings of version 3. Values are
   checked in the form.
 - The import takes them from a .conf, and from a vpn:// link of AmneziaVPN
-  the configuration in it. Without an MTU in the file it is 1280: the padding
+  the configuration in it. Also from a vpn:// link of 3x-ui, which has the
+  file as plain text, and from a subscription such links are taken too.
+  Those of AmneziaVPN are packed, ucode has nothing to unpack them: left out
+  there with a log line. Without an MTU in the file it is 1280: the padding
   makes packets larger than the default of sing-box expects.
 - "sing-box check" does not see every wrong value (overlapping headers, a tag
   it does not know, small padding with header protection), sing-box stops at
@@ -34,18 +37,19 @@ ranges, S3, S4 and I1, of version 3 with header protection, content padding
 and random trailers, and a plain WireGuard server. A node without the
 settings gets no answer from the same server.
 ---
- .../luci-static/resources/view/homeproxy/node.js   | 140 +++++++++++++++++++--
+ .../luci-static/resources/view/homeproxy/node.js   | 147 ++++++++++++++++++++-
  po/ru/homeproxy.po                                 |  30 +++++
- root/etc/homeproxy/scripts/generate_client.uc      | 106 +++++++++++++++-
+ root/etc/homeproxy/scripts/generate_client.uc      | 106 ++++++++++++++-
  root/etc/homeproxy/scripts/singbox.uc              |   9 ++
+ root/etc/homeproxy/scripts/update_subscriptions.uc |  79 ++++++++++-
  root/usr/share/rpcd/ucode/luci.homeproxy           |   3 +-
- 5 files changed, 279 insertions(+), 9 deletions(-)
+ 6 files changed, 364 insertions(+), 10 deletions(-)
 
 diff --git a/htdocs/luci-static/resources/view/homeproxy/node.js b/htdocs/luci-static/resources/view/homeproxy/node.js
-index e89c1f8..d6e41ad 100644
+index e89c1f8..31f3cf1 100644
 --- a/htdocs/luci-static/resources/view/homeproxy/node.js
 +++ b/htdocs/luci-static/resources/view/homeproxy/node.js
-@@ -700,6 +700,99 @@ function parseShareLink(uri, features) {
+@@ -700,6 +700,106 @@ function parseShareLink(uri, features) {
  	return config;
  }
  
@@ -54,7 +58,7 @@ index e89c1f8..d6e41ad 100644
 + * range, the tags of a packet, a key, on or off. The same rules
 + * as in the generator: sing-box does not start with a wrong one. */
 +const amnezia_settings = {
-+	Jc: 128, Jmin: 1280, Jmax: 1280, S1: 1280, S2: 1280, S3: 1280, S4: 1280,
++	Jc: 128, Jmin: 65535, Jmax: 65535, S1: 1552, S2: 1608, S3: 1636, S4: 1280,
 +	H1: 'range', H2: 'range', H3: 'range', H4: 'range',
 +	I1: 'packet', I2: 'packet', I3: 'packet', I4: 'packet', I5: 'packet',
 +	HeaderProtectionKey: 'key', ContentPaddingAddition: 'range',
@@ -62,7 +66,7 @@ index e89c1f8..d6e41ad 100644
 +	KeepaliveTimeout: 'range', MaxHandshakeAttempts: 'range',
 +	RandomTrailers: 'flag', DisableCookies: 'flag'
 +};
-+const amnezia_packet = /^(\s*<(b\s+0x([0-9a-fA-F]{2})+|(r|rc|rd)\s+\d{1,4}|c|t)>)+$/;
++const amnezia_packet = /^(\s*<(b\s+0x([0-9a-fA-F]{2})+|(r|rc|rd)\s+\d{1,5}|c|t)>)+$/;
 +
 +function amneziaRange(value) {
 +	const m = value.match(/^(\d{1,10})(?:-(\d{1,10}))?$/), range = m ? [ +m[1], +(m[2] ?? m[1]) ] : null;
@@ -74,13 +78,13 @@ index e89c1f8..d6e41ad 100644
 +	case 'range':
 +		return !!amneziaRange(value);
 +	case 'packet':
-+		return amnezia_packet.test(value) && [...value.matchAll(/<r[cd]?\s+(\d+)>/g)].every((tag) => +tag[1] <= 1280);
++		return amnezia_packet.test(value) && [...value.matchAll(/<r[cd]?\s+(\d+)>/g)].every((tag) => +tag[1] <= 65535);
 +	case 'key':
 +		return /^[A-Za-z0-9+\/]{42}[AEIMQUYcgkosw480]=$/.test(value);
 +	case 'flag':
 +		return /^(0|1|on|off|true|false|yes|no)$/i.test(value);
 +	default:
-+		return /^\d{1,4}$/.test(value) && +value <= kind;
++		return /^\d{1,5}$/.test(value) && +value <= kind;
 +	}
 +}
 +
@@ -111,19 +115,26 @@ index e89c1f8..d6e41ad 100644
 +	return null;
 +}
 +
-+/* A vpn:// link of AmneziaVPN: JSON, packed by qCompress (4 bytes of length,
-+ * then zlib) or not, in base64url. Its containers have the configuration file
-+ * of the client as text: returns that of the default one, else of the first
-+ * one with it, its name above. */
++/* A vpn:// link, base64url of one of two: the configuration file of the client
++ * as it is, its name in the comment above [Peer] (3x-ui), or JSON, packed by
++ * qCompress (4 bytes of length, then zlib) or not (AmneziaVPN). The containers
++ * of the JSON have that file as text: returns that of the default one, else of
++ * the first one with it, its name above. */
 +const vpn_link = /^\s*vpn:\/\//i;
 +async function readVpnLink(link) {
 +	const raw = Uint8Array.from(atob(link.replace(vpn_link, '').replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
++	const plain = new TextDecoder().decode(raw);
++	if (/^\s*\[Interface\]/i.test(plain)) {
++		const name = plain.match(/^[ \t]*#[ \t]*(\S.*?)\s*\n\s*\[Peer\]/im);
++		return (name ? '# Name = ' + name[1] + '\n' : '') + plain;
++	}
++
 +	let data;
 +	try {
 +		/* Response alone is a class of LuCI here */
 +		data = await new window.Response(new Blob([ raw.subarray(4) ]).stream().pipeThrough(new DecompressionStream('deflate'))).json();
 +	} catch(e) {
-+		data = JSON.parse(new TextDecoder().decode(raw));
++		data = JSON.parse(plain);
 +	}
 +
 +	const list = Array.isArray(data.containers) ? data.containers : [];
@@ -145,7 +156,7 @@ index e89c1f8..d6e41ad 100644
  /* Configurations of WireGuard ([Interface], [Peer]): one or several, with the
   * name in "# Name = ..." above. A node has one server and gets all traffic
   * the routing rules send to it: DNS, AllowedIPs, ListenPort and the commands
-@@ -752,11 +845,19 @@ function parseWireGuardConf(text, features) {
+@@ -752,11 +852,19 @@ function parseWireGuardConf(text, features) {
  			return fail(_('there is no Address or a wrong one'));
  		if (port < 1 || port > 65535)
  			return fail(_('the Endpoint is wrong'));
@@ -168,7 +179,7 @@ index e89c1f8..d6e41ad 100644
  			return fail(_('it is for AmneziaWG (S1, H1 and so on): a WireGuard node does not connect to such a server'));
  
  		const reserved = peer.reserved || own.reserved, mtu = parseInt(own.mtu?.[0]), keepalive = parseInt(peer.persistentkeepalive?.[0]);
-@@ -771,7 +872,10 @@ function parseWireGuardConf(text, features) {
+@@ -771,7 +879,10 @@ function parseWireGuardConf(text, features) {
  				wireguard_peer_public_key: peer.publickey[0],
  				wireguard_pre_shared_key: peer.presharedkey?.[0] || null,
  				wireguard_reserved: (reserved?.length === 3 && reserved.every((v) => /^\d+$/.test(v) && +v < 256)) ? reserved : null,
@@ -180,7 +191,7 @@ index e89c1f8..d6e41ad 100644
  				wireguard_persistent_keepalive_interval: (keepalive > 0 && keepalive <= 65535) ? String(keepalive) : null
  			}
  		};
-@@ -1443,6 +1547,21 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
+@@ -1443,6 +1554,21 @@ function renderNodeSettings(section, data, features, main_node, routing_mode, di
  	o.datatype = 'uinteger';
  	o.depends('type', 'wireguard');
  	o.modalonly = true;
@@ -202,15 +213,15 @@ index e89c1f8..d6e41ad 100644
  	/* Wireguard config end */
  
  	/* Mux config start */
-@@ -1758,6 +1877,7 @@ return view.extend({
+@@ -1758,6 +1884,7 @@ return view.extend({
  			ui.showModal(_('Import share links'), [
  				E('p', _('Support Hysteria, Shadowsocks, Trojan, v2rayN (VMess), and XTLS (VLESS) online configuration delivery standard.')),
  				E('p', _('A configuration of WireGuard ([Interface] and [Peer]) can be pasted too, or taken from its file. DNS and AllowedIPs of it are not used: the routing rules decide what goes to the node.')),
-+				features.hp_has_amnezia ? E('p', _('The same for AmneziaWG: its file or a <code>vpn://</code> link of AmneziaVPN.')) : '',
++				features.hp_has_amnezia ? E('p', _('The same for AmneziaWG: its file or a <code>vpn://</code> link of AmneziaVPN or 3x-ui.')) : '',
  				E('p', {}, [ file_el, E('button', { class: 'btn cbi-button', click: () => file_el.click() }, [ _('Choose .conf files...') ]) ]),
  				textarea.render(),
  				E('div', { class: 'right' }, [
-@@ -1768,9 +1888,15 @@ return view.extend({
+@@ -1768,9 +1895,15 @@ return view.extend({
  					'',
  					E('button', {
  						class: 'btn cbi-button-action',
@@ -230,7 +241,7 @@ index e89c1f8..d6e41ad 100644
  							if (confs.length)
  								input_links = input_links.filter((l) => l.match(/^\s*[\w+.-]+:\/\//));
 diff --git a/po/ru/homeproxy.po b/po/ru/homeproxy.po
-index c5c856c..ad51971 100644
+index c5c856c..586c273 100644
 --- a/po/ru/homeproxy.po
 +++ b/po/ru/homeproxy.po
 @@ -5924,3 +5924,33 @@ msgstr "Этот sing-box его не поддерживает, нужен sing-
@@ -253,8 +264,8 @@ index c5c856c..ad51971 100644
 +msgid "For a server with AmneziaWG: the lines of its configuration file from <code>Jc</code> on, one a line, such as <code>Jc = 4</code>, <code>S1 = 30</code>, <code>H1 = 100-200</code>. All but Jc, Jmin, Jmax and I1 to I5 have to be the same as on the server. Empty: plain WireGuard."
 +msgstr "Для сервера AmneziaWG: строки его файла конфигурации, начиная с <code>Jc</code>, каждая отдельно, например <code>Jc = 4</code>, <code>S1 = 30</code>, <code>H1 = 100-200</code>. Всё, кроме Jc, Jmin, Jmax и I1–I5, должно совпадать с сервером. Пусто — обычный WireGuard."
 +
-+msgid "The same for AmneziaWG: its file or a <code>vpn://</code> link of AmneziaVPN."
-+msgstr "То же для AmneziaWG: его файл или ссылка <code>vpn://</code> из AmneziaVPN."
++msgid "The same for AmneziaWG: its file or a <code>vpn://</code> link of AmneziaVPN or 3x-ui."
++msgstr "То же для AmneziaWG: его файл или ссылка <code>vpn://</code> из AmneziaVPN или 3x-ui."
 +
 +msgid "there is no configuration of WireGuard or AmneziaWG in it"
 +msgstr "в ней нет конфигурации WireGuard или AmneziaWG"
@@ -268,7 +279,7 @@ index c5c856c..ad51971 100644
 +msgid "S1 to S4 have to be 12 or more with HeaderProtectionKey"
 +msgstr "с HeaderProtectionKey значения S1–S4 должны быть не меньше 12"
 diff --git a/root/etc/homeproxy/scripts/generate_client.uc b/root/etc/homeproxy/scripts/generate_client.uc
-index 78d0b32..fdac3a0 100755
+index 78d0b32..6e5ace4 100755
 --- a/root/etc/homeproxy/scripts/generate_client.uc
 +++ b/root/etc/homeproxy/scripts/generate_client.uc
 @@ -24,7 +24,7 @@ import { fetch_all, fetch_running, fetch_state } from 'fetch';
@@ -290,8 +301,8 @@ index 78d0b32..fdac3a0 100755
 + * "sing-box check" does not look at all of it: sing-box stops at its start
 + * ("IPC error -22"), so a node with a wrong value is found here. */
 +const amnezia_settings = {
-+	jc: [ 'jc', 128 ], jmin: [ 'jmin', 1280 ], jmax: [ 'jmax', 1280 ],
-+	s1: [ 's1', 1280 ], s2: [ 's2', 1280 ], s3: [ 's3', 1280 ], s4: [ 's4', 1280 ],
++	jc: [ 'jc', 128 ], jmin: [ 'jmin', 65535 ], jmax: [ 'jmax', 65535 ],
++	s1: [ 's1', 1552 ], s2: [ 's2', 1608 ], s3: [ 's3', 1636 ], s4: [ 's4', 1280 ],
 +	h1: [ 'h1', 'range' ], h2: [ 'h2', 'range' ], h3: [ 'h3', 'range' ], h4: [ 'h4', 'range' ],
 +	i1: [ 'i1', 'packet' ], i2: [ 'i2', 'packet' ], i3: [ 'i3', 'packet' ], i4: [ 'i4', 'packet' ], i5: [ 'i5', 'packet' ],
 +	headerprotectionkey: [ 'header_protection_key', 'key' ],
@@ -317,10 +328,10 @@ index 78d0b32..fdac3a0 100755
 +	case 'range':
 +		return amnezia_range(value) ? value : null;
 +	case 'packet':
-+		if (!match(value, /^([ \t]*<(b[ \t]+0x([0-9a-fA-F][0-9a-fA-F])+|(r|rc|rd)[ \t]+[0-9]{1,4}|c|t)>)+$/))
++		if (!match(value, /^([ \t]*<(b[ \t]+0x([0-9a-fA-F][0-9a-fA-F])+|(r|rc|rd)[ \t]+[0-9]{1,5}|c|t)>)+$/))
 +			return null;
 +		for (let tag in match(value, /<r[cd]?[ \t]+([0-9]+)>/g))
-+			if (int(tag[1]) > 1280)
++			if (int(tag[1]) > 65535)
 +				return null;
 +		return value;
 +	case 'key':
@@ -329,7 +340,7 @@ index 78d0b32..fdac3a0 100755
 +		value = lc(value);
 +		return (value in [ '1', 'on', 'true', 'yes' ]) ? true : ((value in [ '0', 'off', 'false', 'no' ]) ? false : null);
 +	default:
-+		return (match(value, /^[0-9]{1,4}$/) && int(value) <= kind) ? int(value) : null;
++		return (match(value, /^[0-9]{1,5}$/) && int(value) <= kind) ? int(value) : null;
 +	}
 +}
 +
@@ -425,6 +436,110 @@ index 9eb0518..4ab69d5 100644
  /* REALITY servers of Xray-core 26.9.8 and newer refuse a ClientHello without
   * the X25519MLKEM768 key share. sing-box strips it; sing-box-extended 2.7.2+
   * keeps it with "support_x25519mlkem768" (older servers may refuse it, so it
+diff --git a/root/etc/homeproxy/scripts/update_subscriptions.uc b/root/etc/homeproxy/scripts/update_subscriptions.uc
+index 1adec59..e96c84d 100755
+--- a/root/etc/homeproxy/scripts/update_subscriptions.uc
++++ b/root/etc/homeproxy/scripts/update_subscriptions.uc
+@@ -290,6 +290,62 @@ function vless_encryption(value, url) {
+ 	return '';
+ }
+ 
++/* The settings AmneziaWG has on top of WireGuard, the generator checks them */
++const amnezia_settings = [ 'Jc', 'Jmin', 'Jmax', 'S1', 'S2', 'S3', 'S4', 'H1', 'H2', 'H3', 'H4',
++	'I1', 'I2', 'I3', 'I4', 'I5', 'HeaderProtectionKey', 'ContentPaddingAddition', 'RekeyAfterTime', 'RekeyTimeout',
++	'RejectAfterTime', 'KeepaliveTimeout', 'MaxHandshakeAttempts', 'RandomTrailers', 'DisableCookies' ];
++
++/* vpn://<configuration file of the client, base64url>: an AmneziaWG server of
++ * 3x-ui, the name is in the comment above [Peer]. Returns null for anything
++ * else: the links of AmneziaVPN are packed by zlib, which ucode does not have.
++ * The file is complete: what it does not have is off ('', not null). */
++function parse_vpn(payload) {
++	const text = decodeBase64Str(payload) || '';
++	if (!match(text, /^[ \t\r\n]*\[Interface\]/i))
++		return null;
++
++	const own = {}, peer = {};
++	let part, comment, label, servers = 0;
++	for (let line in split(text, '\n')) {
++		line = trim(line);
++		if (substr(line, 0, 1) === '#')
++			comment = trim(substr(line, 1));
++		line = replace(line, /[ \t]*[#;].*$/, '');
++		if (lc(line) === '[interface]')
++			part = own;
++		else if (lc(line) === '[peer]') {
++			part = peer;
++			label = comment;
++			servers++;
++		} else {
++			const option = match(line, /^([A-Za-z0-9]+)[ \t]*=[ \t]*(.*)$/);
++			if (part && option)
++				part[lc(option[1])] = option[2];
++		}
++	}
++
++	/* a node has one server, with two it is left out as an invalid one */
++	const server = (servers === 1) ? match(peer.endpoint || '', /^(.+):([0-9]+)$/) : null,
++	      amnezia = filter(amnezia_settings, (k) => length(own[lc(k)])),
++	      keepalive = int(match(peer.persistentkeepalive || '', /^[0-9]{1,5}/)?.[0]),
++	      mtu = int(match(own.mtu || '', /^[0-9]{1,5}$/)?.[0]);
++	return {
++		label: label || null,
++		type: 'wireguard',
++		address: server?.[1],
++		port: server?.[2],
++		wireguard_local_address: map(filter(split(own.address || '', /[ \t]*,[ \t]*/), length), (a) =>
++			match(a, /\//) ? a : a + (match(a, /:/) ? '/128' : '/32')),
++		wireguard_private_key: own.privatekey,
++		wireguard_peer_public_key: peer.publickey,
++		wireguard_pre_shared_key: peer.presharedkey || '',
++		/* the padding makes packets larger than the default of sing-box expects */
++		wireguard_mtu: (mtu >= 576 && mtu <= 9000) ? `${mtu}` : (length(amnezia) ? '1280' : ''),
++		wireguard_amnezia: join('\n', map(amnezia, (k) => `${k} = ${own[lc(k)]}`)),
++		wireguard_persistent_keepalive_interval: (keepalive > 0 && keepalive <= 65535) ? `${keepalive}` : ''
++	};
++}
++
+ function parse_uri(uri) {
+ 	let config, url, params;
+ 
+@@ -588,6 +644,27 @@ function parse_uri(uri) {
+ 				wireguard_persistent_keepalive_interval: params.keepalive
+ 			};
+ 
++			break;
++		case 'vpn':
++			params = {};
++			config = parse_vpn(uri[1]);
++			if (!config) {
++				log('Skipping a vpn link without a configuration file in it: a link of AmneziaVPN can be imported on the page of the nodes.');
++				return null;
++			}
++
++			if (!sing_features.with_wireguard || !sing_features.with_gvisor || (config.wireguard_amnezia && !sing_features.hp_has_amnezia)) {
++				log(sprintf('Skipping unsupported %s node: %s.', uri[0], config.label || config.address));
++				return null;
++			}
++
++			if (length(filter([ config.wireguard_private_key, config.wireguard_peer_public_key, config.wireguard_pre_shared_key || null ],
++			    (k, i) => (k || i < 2) && !match(k || '', /^[A-Za-z0-9+\/]{43}=$/))) || !length(config.wireguard_local_address) ||
++			    length(filter(config.wireguard_local_address, (a) => !validation('cidr', a)))) {
++				log(sprintf('Skipping invalid %s node: %s.', uri[0], config.label || config.address));
++				return null;
++			}
++
+ 			break;
+ 		case 'vless':
+ 			/* https://github.com/XTLS/Xray-core/discussions/716 */
+@@ -837,7 +914,7 @@ function main() {
+ 			/* base64, or the links as they are; a line with a http(s) link
+ 			 * alone is rather a message of the server */
+ 			nodes = decodeBase64Str(res) ||
+-				(match(res, /^(anytls|hy2|hysteria2?|socks[45]?[ah]?|ss|trojan|tuic|vless|vmess|wg|wireguard):\/\//) ? res : null);
++				(match(res, /^(anytls|hy2|hysteria2?|socks[45]?[ah]?|ss|trojan|tuic|vless|vmess|vpn|wg|wireguard):\/\//) ? res : null);
+ 			nodes = nodes ? split(trim(replace(nodes, / /g, '_')), '\n') : [];
+ 		}
+ 
 diff --git a/root/usr/share/rpcd/ucode/luci.homeproxy b/root/usr/share/rpcd/ucode/luci.homeproxy
 index b9052ac..2d5fc2d 100644
 --- a/root/usr/share/rpcd/ucode/luci.homeproxy

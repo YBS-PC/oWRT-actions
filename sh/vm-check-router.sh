@@ -284,6 +284,14 @@ vless://11111111-2222-4333-8444-555555555555@sub.example.com:443?$_q#Sub1%7C$1
 trojan://vm-check@sub.example.com:444?security=reality&sni=example.com&pbk=tqhSkeDR6jsqC-BYCnZWBrdL33g705ba8tV5-ZboWTM&type=tcp#Sub2
 hysteria2://vm-check@sub.example.com:445?sni=example.com&obfs=salamander&obfs-password=a+b&mport=5000-6000#Sub3
 SUB
+    # Ссылка AmneziaWG из 3x-ui: файл конфигурации в base64
+    if ubus call luci.homeproxy singbox_get_features | grep -q '"hp_has_amnezia": true'; then
+        printf '%s\n' '[Interface]' 'PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' \
+            'Address = 10.99.0.2/32' 'MTU = 1380' 'S1 = 46' 'H1 = 100-200' '' '# Sub4' '[Peer]' \
+            'PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' 'Endpoint = sub.example.com:446' |
+            ucode -e 'import { stdin } from "fs"; print("vpn://", replace(b64enc(stdin.read("all")), /=+$/, ""), "\n");' \
+            >> /www/vm-check-sub.txt
+    fi
     /etc/homeproxy/scripts/update_subscriptions.uc >/dev/null 2>&1
 }
 sub_node() { u show homeproxy | sed -n "s/^homeproxy\.\(.*\)\.label='$1'\$/\1/p" | head -n 1; }
@@ -292,13 +300,16 @@ sub_node() { u show homeproxy | sed -n "s/^homeproxy\.\(.*\)\.label='$1'\$/\1/p"
 subscription() {
     u set homeproxy.subscription.update_via_proxy='1'
     u add_list homeproxy.subscription.subscription_url='http://127.0.0.1/vm-check-sub.txt'; u commit homeproxy
-    sub_update 50GB; _n1=$(sub_node 'Sub1|50GB'); _n2=$(sub_node Sub2); _n3=$(sub_node Sub3); _bad=
+    sub_update 50GB; _n1=$(sub_node 'Sub1|50GB'); _n2=$(sub_node Sub2); _n3=$(sub_node Sub3); _n4=$(sub_node Sub4); _bad=
     if [ -z "$_n1" ] || [ -z "$_n2" ] || [ -z "$_n3" ]; then _bad=" узлы не добавлены;"
     else
         [ -z "$(sub_node Message)" ] || _bad="$_bad сообщение сервера стало узлом;"
         case $(u get "homeproxy.$_n1.vless_encryption") in mlkem768x25519plus.*) ;; *) _bad="$_bad нет шифрования VLESS;" ;; esac
         [ "$(u get "homeproxy.$_n2.tls_reality")" = 1 ] || _bad="$_bad нет REALITY у Trojan;"
         [ "$(u get "homeproxy.$_n3.hysteria_obfs_password")$(u get "homeproxy.$_n3.hysteria_hopping_port")" = 'a b5000:6000' ] || _bad="$_bad не те obfs или порты Hysteria2;"
+        if grep -q '^vpn:' /www/vm-check-sub.txt; then
+            [ "$(u get "homeproxy.$_n4.wireguard_amnezia" | tr '\n' ' ')" = 'S1 = 46 H1 = 100-200 ' ] || _bad="$_bad нет настроек AmneziaWG;"
+        fi
         u set homeproxy.r_sub=routing_node; u set homeproxy.r_sub.label='Подписка'; u set homeproxy.r_sub.enabled='1'
         u set homeproxy.r_sub.node="$_n1"; u commit homeproxy
         sub_update 43GB
@@ -307,7 +318,7 @@ subscription() {
     fi
     if [ -z "$_bad" ]; then yes "Подписка homeproxy" "настройки ссылок на месте, узел с новым именем остаётся"
     else no "Подписка homeproxy" "не так:$_bad $(grep SUBSCRIBE $RUN/homeproxy.log | tail -n 3 | cut -d']' -f2- | tr '\n' ' ')"; fi
-    u delete homeproxy.r_sub; for _n in $_n1 $_n2 $_n3; do u delete "homeproxy.$_n"; done
+    u delete homeproxy.r_sub; for _n in $_n1 $_n2 $_n3 $_n4; do u delete "homeproxy.$_n"; done
     u delete homeproxy.subscription.subscription_url; u commit homeproxy; rm -f /www/vm-check-sub.txt
 }
 hp_log() { grep -iE 'error|unable to|fatal|not found' $RUN/homeproxy.log 2>/dev/null | tail -n 3 | tr '\n' ' '; }
